@@ -57,6 +57,9 @@ pub mod dialog {
         pub fn set_file_name(self, _name: impl Into<String>) -> Self {
             self
         }
+        pub fn set_directory(self, _dir: impl AsRef<std::path::Path>) -> Self {
+            self
+        }
         pub fn pick_file(self) -> Option<PathBuf> {
             next().into_iter().next()
         }
@@ -292,23 +295,47 @@ impl Harness {
         self.key_with(key, Modifiers::NONE);
     }
 
+    /// Open a page by its old tab name or its rail label. Every page is an
+    /// item of the rail tree; a sub-mode is one more click in the header.
     fn tab(&mut self, label: &str) {
         match label {
-            "Fighter Pack" => {
-                self.click("Mission Tasking");
-                self.click("Automatic fighters");
+            "Fighter Pack" => self.nav("Automatic Fighters"),
+            "Exclusive Activation" | "Exclusive" => {
+                self.nav("Activation");
+                self.click("Exclusive");
             }
-            "Exclusive Activation" => {
-                self.click("Mission Tasking");
-                self.click("Exclusive plans");
+            "Air Tasking" | "Mission Tasking" => self.nav("Air Support Library"),
+            "Airfield" => self.nav("Airfields"),
+            "Order of battle" => {
+                self.nav("Template");
+                self.click("2 · Order of battle");
             }
-            "Air Tasking" => {
-                self.click("Mission Tasking");
-                self.click("Tasking");
+            "Harvester" => {
+                self.nav("Airfields");
+                self.click("Harvester");
             }
-            "Airfield" => self.click("Airfields"),
-            other => self.click(other),
+            "Airfield Scramble" => {
+                self.nav("Airfields");
+                self.click("Scramble");
+            }
+            "Activation Scramble" => {
+                self.nav("Activation");
+                self.click("Scramble");
+            }
+            other => self.nav(other),
         }
+    }
+
+    /// Click a rail tree item. Pages repeat some of those words (the Forces
+    /// overview names Template), so only the rail's buttons count.
+    fn nav(&mut self, label: &str) {
+        let node = self
+            .nodes
+            .iter()
+            .find(|n| n.label == label && n.role == Role::Button && n.rect.right() <= shell::RAIL_W + 1.0)
+            .cloned()
+            .unwrap_or_else(|| panic!("no rail item {label:?}. Labels: {:?}", self.labels()));
+        self.click_at(node.rect.center());
     }
 
     /// Step until the map can draw and the background folder parse has been
@@ -381,14 +408,7 @@ fn rail_and_ctrl_numbers_switch_every_tab() {
         h.tab(label);
         assert!(h.app.mode == mode, "rail {label}");
     }
-    for (i, key) in [
-        Key::Num1,
-        Key::Num2,
-        Key::Num3,
-        Key::Num4,
-        Key::Num5,
-        Key::Num6,
-    ]
+    for (i, key) in [Key::Num1, Key::Num2, Key::Num3]
     .into_iter()
     .enumerate()
     {
@@ -415,11 +435,14 @@ fn every_tab_has_a_primary_button_with_its_shortcut() {
     let mut h = Harness::new("primary");
     for (mode, label) in MODES {
         h.tab(label);
-        let primary = match mode {
-            AppMode::Map => "Generate Base Map",
+        let primary = match h.app.work_mode() {
+            AppMode::Map | AppMode::Forces => "Generate Base Map",
+            AppMode::Settings => "Save Settings",
             AppMode::Mission => "Create Mission",
+            AppMode::Template | AppMode::Recon => "Export Group",
             _ => "Generate File",
         };
+        let _ = mode;
         let n = h.find(primary);
         assert!(
             n.rect.height() >= 28.0,
@@ -510,18 +533,79 @@ fn load_mission_button_restores_a_utility_file() {
         h.app.custom_front_xz.is_empty(),
         "the group in the mission replaces the map front"
     );
+    let mark = crate::frontlines::mark_on_or_before(8, 6, 1952);
+    assert_eq!(
+        h.app.front_t, mark as f32,
+        "the file date sets the Map strip"
+    );
+    assert_eq!(h.app.mission.date_override, Some((8, 6, 1952)));
+    h.settle();
+    assert_eq!(
+        h.app.mission.date_override,
+        Some((8, 6, 1952)),
+        "the file's day stays after the strip moves to its mark"
+    );
     assert!(matches!(
         h.app.status,
         Status::Info(ref text) if text.contains("Furball.mission") && text.contains("Loaded base map")
     ));
 }
 
+#[test]
+fn map_date_overrides_the_mission_date_and_not_the_reverse() {
+    use crate::frontlines::{Season, TIMELINE};
+
+    let mut h = Harness::new("missiondate");
+    h.tab("Mission");
+    let front_t = h.app.front_t;
+    h.app.mission.date_override = Some((3, 12, 1951));
+    h.settle();
+    assert_eq!(
+        h.app.front_t, front_t,
+        "a Mission date leaves the front alone"
+    );
+    let scene = h.app.mission_scene();
+    assert_eq!((scene.day, scene.month, scene.year), (3, 12, 1951));
+    assert_eq!(
+        scene.season,
+        Season::Winter,
+        "the Mission date sets the season"
+    );
+    assert_eq!(scene.prefix(), "wi");
+
+    h.app.front_t = front_t + 1.0;
+    h.settle();
+    let mark = TIMELINE[front_t as usize + 1];
+    let scene = h.app.mission_scene();
+    assert_eq!(h.app.mission.date_override, None);
+    assert_eq!(
+        (scene.day, scene.month, scene.year),
+        (mark.day, mark.month, mark.year)
+    );
+    assert_eq!(scene.season, mark.season);
+}
+
 // ── Template ──────────────────────────────────────────────────────────────
 
 /// "+ Add" sits at the right end of each model row.
 fn add_model(h: &mut Harness, model: &str) {
+    formation(h);
     let row = h.find(&format!("Model {model}"));
     h.click_at(Pos2::new(row.rect.right() - 20.0, row.rect.center().y));
+}
+
+/// Template sub-mode 1: models on the left, the formation in the middle.
+fn formation(h: &mut Harness) {
+    if h.app.tpl_view != TplView::Formation {
+        h.click("1 · Formation");
+    }
+}
+
+/// Template sub-mode 2: the order tree, with the selection on the right.
+fn battle(h: &mut Harness) {
+    if h.app.tpl_view != TplView::Battle {
+        h.click("2 · Order of battle");
+    }
 }
 
 #[test]
@@ -535,6 +619,7 @@ fn template_add_select_remove_undo_reset_and_generate() {
     assert_eq!(h.app.tpl_seats[2].unit.label(), "Il-10");
 
     // Select card 1: the right panel shows the unit.
+    battle(&mut h);
     h.click("Unit card 1");
     assert!(matches!(h.app.tpl_select, Some(TplSelect::Seat(0))));
     assert!(h.has("SELECTED · UNIT 1"), "{:?}", h.labels());
@@ -590,6 +675,7 @@ fn template_mission_menu_adds_a_cap() {
     let mut h = Harness::new("mission");
     h.tab("Template");
     add_model(&mut h, "F-51D");
+    battle(&mut h);
     h.click("Unit card 1");
     h.click("+ Mission ▾");
     h.click("CAP");
@@ -615,6 +701,7 @@ fn template_cards_reorder_by_drag() {
     for m in ["F-51D", "Il-10", "B-29 (simple)"] {
         add_model(&mut h, m);
     }
+    battle(&mut h);
     let c3 = h.find("Unit card 3").rect;
     let c1 = h.find("Unit card 1").rect;
     h.drag(c3.center(), Pos2::new(c1.center().x, c1.top() + 4.0));
@@ -696,8 +783,8 @@ fn template_preview_shows_the_highlighted_model_before_add() {
         "the description stays above Models"
     );
     assert!(
-        about.rect.bottom() < h.find("Unit card 1").rect.top(),
-        "the order of battle does not repeat it"
+        !h.has("Unit card 1"),
+        "the order of battle is its own sub-mode, so it does not repeat it"
     );
     assert!(h.has("Change Model"));
     assert!(
@@ -942,7 +1029,9 @@ fn template_models_stay_selectable_on_a_short_window() {
     h.screen = Vec2::new(1280.0, 800.0);
     h.settle();
     h.tab("Template");
-    let tree_top = h.screen.y - shell::STATUS_H - 360.0;
+    // Formation has no order tree under the columns any more (it has its own
+    // sub-mode), so the list only has to stay above the status bar.
+    let tree_top = h.screen.y - shell::STATUS_H;
     let planes = h.find("Planes");
     assert!(
         planes.rect.bottom() < tree_top,
@@ -1028,11 +1117,13 @@ fn template_card_meta_tree_hint_and_selection_grid() {
         skill_name(seat.skill),
         if k == 1 { "order" } else { "orders" }
     );
+    assert!(h.has("Add to Template"));
+    battle(&mut h);
     assert!(h.has(&meta), "{meta:?} in {:?}", h.labels());
     assert!(h.has("UNIT → OnSpawned → orders. ‹ › or drag a chip left and right."));
-    assert!(h.has("Add to Template"));
 
     // Nothing selected: the inspector is the template settings, including Zone In.
+    formation(&mut h);
     h.app.tpl_select = None;
     h.settle();
     assert!(h.has("Placement & Checkzones"), "{:?}", h.labels());
@@ -1045,7 +1136,9 @@ fn template_card_meta_tree_hint_and_selection_grid() {
     assert!(!h.has("Change Model"));
 
     // Seat fields: labels in a 96 px column, controls to the right of it.
+    battle(&mut h);
     h.click("Unit card 1");
+    formation(&mut h);
     assert!(h.has("Change Model"));
     assert!(
         h.has("Placement & Checkzones"),
@@ -1072,6 +1165,7 @@ fn template_remove_order_selects_its_unit() {
     let mut h = Harness::new("tplrmorder");
     h.tab("Template");
     add_model(&mut h, "F-51D");
+    battle(&mut h);
     h.click("+ Order ▾");
     h.click("Goto WP");
     h.click("+ Order ▾");
@@ -1112,6 +1206,7 @@ fn template_copy_attributes_needs_a_unit_and_undoes() {
 
     h.app.tpl_seats[0].skill = 4;
     h.app.tpl_seats[1].skill = 1;
+    battle(&mut h);
     h.click("Unit card 1");
     h.click("Copy attributes to all");
     assert_eq!(h.app.tpl_seats[1].skill, 4);
@@ -1125,6 +1220,7 @@ fn template_unit_menu_duplicates_and_deletes() {
     let mut h = Harness::new("tplmenu");
     h.tab("Template");
     add_model(&mut h, "F-51D");
+    battle(&mut h);
     h.click_at_with(
         h.find("Unit card 1").rect.center(),
         PointerButton::Secondary,
@@ -1175,7 +1271,7 @@ fn army_add_retype_remove_undo_and_generate() {
     dialog::answer(vec![a, b]);
     h.click("Add templates…");
     assert_eq!(h.app.recon_slots.len(), 2, "{}", h.status());
-    assert!(h.has("COPY MIX"), "center shows the copy mix");
+    assert!(h.has("ARMY MIX"), "center shows the army mix");
 
     // Type buttons on card 1 (left panel; the right panel has the import picker).
     let supply = h
@@ -1200,7 +1296,7 @@ fn army_add_retype_remove_undo_and_generate() {
 
     let out = h.out("army.Group");
     dialog::answer(vec![out.clone()]);
-    h.click("Generate File");
+    h.click("Export Group");
     assert_group_file(&out);
 }
 
@@ -1217,7 +1313,7 @@ fn army_rework_detects_copies() {
     assert!(!h.app.recon_rework.is_empty(), "{}", h.status());
     let detected: usize = h.app.recon_rework.iter().filter_map(|s| s.detected).sum();
     assert_eq!(detected, 72);
-    assert!(h.has("COPY MIX") && h.has("On map"));
+    assert!(h.has("ARMY MIX") && h.has("On map"));
     // The same randomizer label in both submodes.
     h.click("Spawn all copies (no randomizer)");
     assert!(h.app.recon_strip_randomizer);
@@ -1287,13 +1383,19 @@ fn army_cards_mix_block_import_row_and_settings() {
             .any(|l| l.contains("confirm the group is valid"))
     );
 
-    // COPY MIX is its own block below the parking grid.
+    // ARMY MIX holds every count control, above the parking grid.
     let grid = h.find_prefix("PARKING GRID").rect;
-    let mix = h.find("COPY MIX").rect;
-    assert!(
-        mix.top() > grid.bottom() + 40.0,
-        "COPY MIX sits at the bottom"
-    );
+    let mix = h.find("ARMY MIX").rect;
+    assert!(mix.bottom() < grid.top(), "ARMY MIX sits above the grid");
+    let ratio = h.find("Activate ratio").rect;
+    let total = h.find("Templates to create").rect;
+    let influence = h.find("Influence").rect;
+    for (name, r) in [("ratio", ratio), ("total", total), ("influence", influence)] {
+        assert!(
+            r.top() > mix.top() && r.bottom() < grid.top(),
+            "{name} is inside the mix block"
+        );
+    }
 
     // Activate ratio shows a percent value.
     assert!(h.has("Activate ratio"));
@@ -1460,7 +1562,10 @@ fn fighter_preview_sentence_table_and_empty_state() {
     let flights = crate::flights::preview_flights(&h.app.fighter_flight_config());
     let (low, high) = GroupGeneratorApp::flight_element_altitudes(&flights[0].seats);
     let high = high.expect("a complete 4-ship has a high pair");
-    assert!(h.has(&format!("{} / {} m", group_digits(low), group_digits(high))));
+    // Both elements are editable fields, low then high.
+    for alt in [low, high] {
+        assert!(h.has(&format!("{alt:.0} m")), "{alt} in {:?}", h.labels());
+    }
     assert_eq!(
         GroupGeneratorApp::flight_element_altitudes(&flights[2].seats).1,
         None
@@ -1824,7 +1929,7 @@ fn map_export_places_only_airfields_kept_on_the_airfield_tab() {
     );
 
     h.tab("Airfield");
-    let right = |node: &Node| node.rect.left() > SCREEN.x - 290.0;
+    let right = |node: &Node| in_airbase_list(node);
     let removes: Vec<_> = h.all("Remove").into_iter().filter(&right).collect();
     let suwon_row = h
         .all("Suwon")
@@ -1860,6 +1965,244 @@ fn map_export_places_only_airfields_kept_on_the_airfield_tab() {
         "removing the airfield on the Airfield tab leaves it out of the base map"
     );
     assert!(!text.contains("ExtraField"));
+}
+
+#[test]
+fn airfield_scramble_has_its_own_page_shows_on_activation_and_reaches_the_base_map() {
+    let kimpo = std::fs::read_to_string(format!(
+        "{}/assets/airfields/K-14_Kimpo_AF_601.Group",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let setup = |h: &mut Harness| {
+        let template = PathBuf::from(&h.app.map_template_dir);
+        let db = PathBuf::from(&h.app.harvest_db_dir);
+        std::fs::create_dir_all(&template).unwrap();
+        std::fs::create_dir_all(&db).unwrap();
+        std::fs::write(
+            template.join("landscape_Korea_Cities.Group"),
+            tiny_named_group("CitiesProvision"),
+        )
+        .unwrap();
+        std::fs::write(db.join("K-14_Kimpo_AF_601.Group"), &kimpo).unwrap();
+        h.app.front_aabb =
+            crate::mapclip::WorldAabb::from_corners(95_000.0, 255_000.0, 118_000.0, 285_000.0);
+        // Front north of Kimpo: the field is on the NATO side.
+        h.app.custom_front_xz = vec![(125_000.0, 0.0), (125_000.0, 499_200.0)];
+    };
+    let slot = |h: &Harness| {
+        h.app
+            .airbases
+            .iter()
+            .find(|s| s.path.to_string_lossy().contains("Kimpo"))
+            .expect("Kimpo slot")
+            .scramble
+            .clone()
+    };
+    let mut h = Harness::new("scramble_page");
+    setup(&mut h);
+    h.tab("Airfield");
+    assert!(
+        !h.has("Scramble from this airfield"),
+        "Airbases no longer carries the scramble settings"
+    );
+    h.click("Scramble");
+    assert!(h.app.airfield_view == AirfieldView::Scramble);
+    for label in [
+        "SCRAMBLE AIRFIELDS",
+        "AIRCRAFT POOL",
+        "HOW MANY",
+        "Scramble from this airfield",
+    ] {
+        assert!(h.has(label), "{label}: {:?}", h.labels());
+    }
+    assert!(!slot(&h).enabled, "off until asked for");
+    assert_eq!(
+        slot(&h).types[0].id,
+        "f86a5",
+        "a NATO field rolls NATO fighters"
+    );
+    h.click("Scramble from this airfield");
+    assert!(slot(&h).enabled);
+    assert!(h.has("Climb out past the runway end"), "{:?}", h.labels());
+    // Add the F-51D to the pool.
+    h.click("F-51D Mustang");
+    assert!(slot(&h).types.iter().any(|t| t.id == "f51d"));
+    let mut problems = layout_problems(&h, "Airfields › Scramble", 300.0, 330.0);
+
+    // Activation › Scramble lists it and holds the shared cap.
+    h.click("Activation › Scramble ›");
+    assert!(h.app.air_view == AirView::Scramble, "{:?}", h.labels());
+    assert!(h.has("Server load"), "{:?}", h.labels());
+    assert!(h.has("K-14 Kimpo AF"), "{:?}", h.labels());
+    assert!(h.has("NATO in the air together"), "{:?}", h.labels());
+    problems.extend(layout_problems(&h, "Activation › Scramble", 290.0, 290.0));
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+
+    h.tab("Map");
+    let out = h.out("scramble.Group");
+    dialog::answer(vec![out.clone()]);
+    h.click("Generate Base Map");
+    let text = std::fs::read_to_string(&out).unwrap_or_else(|_| panic!("{}", h.status()));
+    assert!(
+        text.contains("Name = \"Scramble alert zone\";"),
+        "{}",
+        h.status()
+    );
+    assert!(text.contains("Name = \"Scramble ramp 1 F-51D 1\";"));
+    assert!(
+        text.contains("Name = \"Scramble NATO Gate 1\";"),
+        "no Air Tasking: scrambles get their own Active at once pool"
+    );
+    let written = crate::parser::parse_il2_document(&text).unwrap();
+    let cfg = crate::scramble::read_scramble(&written).expect("scramble read back");
+    assert_eq!(cfg, slot(&h));
+
+    // A fresh session loading that base map gets the scramble back.
+    let mut h2 = Harness::new("scramble_load");
+    setup(&mut h2);
+    h2.tab("Map");
+    h2.click("Load base map…");
+    dialog::answer(vec![out]);
+    if h2.app.confirm.is_some() {
+        let confirm = h2
+            .all("Load…")
+            .into_iter()
+            .max_by(|a, b| a.rect.top().total_cmp(&b.rect.top()))
+            .unwrap();
+        h2.click_at(confirm.rect.center());
+    }
+    assert!(
+        h2.status().contains("1 airfield scramble"),
+        "{}",
+        h2.status()
+    );
+    assert_eq!(slot(&h2), cfg);
+}
+
+#[test]
+fn a_dprk_field_harvested_with_us_objects_turns_soviet_in_the_base_map() {
+    // The game's Yangsu-ri harvest: the airfield is DPRK (503) but every
+    // truck, bomb rack and fuel stack is a US object with Country 601.
+    let us = std::fs::read_to_string(format!(
+        "{}/assets/airfields/K-49_Yangsu-ri_AF_601.Group",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let mut root = crate::parser::parse_il2_document(&us).unwrap();
+    root.for_each_mut(&mut |e| {
+        if e.block_type == "Airfield" {
+            e.set_property("Country", "503");
+        }
+    });
+    let harvested = crate::serialize::serialize_group(&root);
+    assert!(crate::field_convert::wrong_side_objects(&root, false) > 100);
+    let mut h = Harness::new("field_convert");
+    let template = PathBuf::from(&h.app.map_template_dir);
+    let db = PathBuf::from(&h.app.harvest_db_dir);
+    std::fs::create_dir_all(&template).unwrap();
+    std::fs::create_dir_all(&db).unwrap();
+    std::fs::write(
+        template.join("landscape_Korea_Cities.Group"),
+        tiny_named_group("CitiesProvision"),
+    )
+    .unwrap();
+    std::fs::write(db.join("K-49_Yangsu-ri_AF_503.Group"), harvested).unwrap();
+    h.app.front_aabb =
+        crate::mapclip::WorldAabb::from_corners(90_000.0, 300_000.0, 115_000.0, 330_000.0);
+    // Front south of Yangsu-ri: the field is on the DPRK side.
+    h.app.custom_front_xz = vec![(80_000.0, 0.0), (80_000.0, 499_200.0)];
+    h.tab("Airfield");
+    let i = h
+        .app
+        .airbases
+        .iter()
+        .position(|s| s.path.to_string_lossy().contains("Yangsu"))
+        .expect("Yangsu-ri slot");
+    h.app.show_airbase(i);
+    h.settle();
+    assert!(
+        h.labels()
+            .iter()
+            .any(|l| l.contains("They become DPRK objects with Soviet models")),
+        "{:?}",
+        h.labels()
+    );
+    h.tab("Map");
+    let out = h.out("converted.Group");
+    dialog::answer(vec![out.clone()]);
+    h.click("Generate Base Map");
+    let text = std::fs::read_to_string(&out).unwrap_or_else(|_| panic!("{}", h.status()));
+    let written = crate::parser::parse_il2_document(&text).unwrap();
+    let mut us_objects = 0;
+    let mut dprk_objects = 0;
+    written.for_each(&mut |e| {
+        if e.block_type == "Plane" {
+            return;
+        }
+        match e.property("Country").and_then(|c| c.parse::<i32>().ok()) {
+            Some(601) => us_objects += 1,
+            Some(503) => dprk_objects += 1,
+            _ => {}
+        }
+    });
+    assert_eq!(us_objects, 0, "{}", h.status());
+    assert!(dprk_objects > 100);
+    assert!(!text.contains("static_car_gmccckw"));
+    assert!(!text.contains("static_munition_us_"));
+    assert!(text.contains("static_car_gaz63"));
+}
+
+/// The guard tests' rules on a page with content: controls stay inside the
+/// side panels, targets are at least 28 px, button labels stay on one line.
+fn layout_problems(h: &Harness, tab: &str, left_w: f32, right_w: f32) -> Vec<String> {
+    let mut out = Vec::new();
+    let left = (shell::RAIL_W, shell::RAIL_W + left_w);
+    let right = (SCREEN.x - right_w, SCREEN.x);
+    for n in &h.nodes {
+        if n.rect.width() <= 0.0 || n.rect.top() < shell::HEADER_H {
+            continue;
+        }
+        let control = matches!(
+            n.role,
+            Role::Button
+                | Role::CheckBox
+                | Role::ComboBox
+                | Role::Slider
+                | Role::SpinButton
+                | Role::TextInput
+        );
+        let x = n.rect.left();
+        let inside = |(a, b): (f32, f32)| x >= a - 0.5 && x < b;
+        if control && inside(left) && n.rect.right() > left.1 + 0.5 {
+            out.push(format!(
+                "{tab} left: {:?} ends at {}",
+                n.label,
+                n.rect.right()
+            ));
+        }
+        if control && right_w > 0.0 && inside(right) && n.rect.right() > right.1 + 0.5 {
+            out.push(format!(
+                "{tab} right: {:?} ends at {}",
+                n.label,
+                n.rect.right()
+            ));
+        }
+        let target = matches!(
+            n.role,
+            Role::Button | Role::CheckBox | Role::ComboBox | Role::Slider | Role::SpinButton
+        );
+        if target && !n.disabled && n.rect.height() < 27.5 {
+            out.push(format!(
+                "{tab}: {:?} {:?} {}px",
+                n.label,
+                n.role,
+                n.rect.height()
+            ));
+        }
+    }
+    collect_tall_buttons(h, tab, &mut out);
+    out
 }
 
 fn tiny_airfield_at(name: &str, x: &str, z: &str, country: &str) -> String {
@@ -1968,7 +2311,7 @@ fn airbases_in_the_map_area_mark_missing_data() {
         let mut hits: Vec<_> = h
             .all(label)
             .into_iter()
-            .filter(|node| node.rect.left() > SCREEN.x - 290.0)
+            .filter(|node| in_airbase_list(node))
             .collect();
         assert!(!hits.is_empty(), "no {label} in the airbases list");
         hits.sort_by(|a, b| a.rect.top().total_cmp(&b.rect.top()));
@@ -1976,7 +2319,7 @@ fn airbases_in_the_map_area_mark_missing_data() {
     };
     let notice_under = |row: &Node| {
         h.all("Data required").iter().any(|node| {
-            node.rect.left() > SCREEN.x - 290.0
+            in_airbase_list(node)
                 && node.rect.top() >= row.rect.bottom() - 2.0
                 && node.rect.top() < row.rect.bottom() + 30.0
         })
@@ -2025,10 +2368,11 @@ fn preloaded_airbase_can_be_removed_restored_and_added() {
     h.app.front_aabb =
         crate::mapclip::WorldAabb::from_corners(140_000.0, 140_000.0, 160_000.0, 160_000.0);
     h.app.custom_front_xz = vec![(148_000.0, 0.0), (148_000.0, 499_200.0)];
-    h.tab("Airfield");
+    h.tab("Harvester");
     assert!(h.has("Restore preloaded"));
     assert!(h.has("Add airbase…"));
-    let right = |node: &Node| node.rect.left() > SCREEN.x - 290.0;
+    h.click("Airbases");
+    let right = |node: &Node| in_airbase_list(node);
     let removes: Vec<_> = h.all("Remove").into_iter().filter(right).collect();
     let suwon = h
         .all("Suwon")
@@ -2068,7 +2412,9 @@ fn preloaded_airbase_can_be_removed_restored_and_added() {
         suwon_path.is_file(),
         "remove leaves the harvest file on disk"
     );
+    h.click("Harvester");
     h.click("Restore preloaded");
+    h.click("Airbases");
     assert!(h.has("Suwon"), "{:?}", h.labels());
     let extra = std::env::temp_dir().join(format!("il2_add_airbase_{}.Group", std::process::id()));
     std::fs::write(
@@ -2077,6 +2423,7 @@ fn preloaded_airbase_can_be_removed_restored_and_added() {
     )
     .unwrap();
     dialog::answer(vec![extra.clone()]);
+    h.click("Harvester");
     h.click("Add airbase…");
     assert!(h.has("Kimpo"), "{:?}", h.labels());
     let _ = std::fs::remove_file(&extra);
@@ -2351,7 +2698,7 @@ fn aircraft_copy_between_airfields() {
     h.app.custom_front_xz = vec![(148_000.0, 0.0), (148_000.0, 499_200.0)];
     h.tab("Airfield");
 
-    let right = |node: &Node| node.rect.left() > SCREEN.x - 290.0;
+    let right = |node: &Node| in_airbase_list(node);
     let click_base = |h: &mut Harness, name: &str| {
         let removes: Vec<_> = h.all("Remove").into_iter().filter(&right).collect();
         let row = h
@@ -2464,6 +2811,85 @@ fn aircraft_copy_between_airfields() {
     );
 }
 
+#[test]
+fn only_one_single_player_start_in_the_mission() {
+    let mut h = Harness::new("single_player_start");
+    let db = PathBuf::from(&h.app.harvest_db_dir);
+    std::fs::create_dir_all(&db).unwrap();
+    std::fs::write(
+        db.join("Suwon_601.Group"),
+        tiny_named_group_at("Suwon", "142000.000", "150000.000"),
+    )
+    .unwrap();
+    h.app.front_aabb =
+        crate::mapclip::WorldAabb::from_corners(140_000.0, 140_000.0, 160_000.0, 160_000.0);
+    h.app.custom_front_xz = vec![(148_000.0, 0.0), (148_000.0, 499_200.0)];
+    h.tab("Airfield");
+    let suwon = h
+        .all("Suwon")
+        .into_iter()
+        .find(in_airbase_list)
+        .expect("Suwon row");
+    h.click_at(suwon.rect.center());
+
+    h.click("Add aircraft");
+    h.click("F-51D Mustang · Normal · Engine running · unlimited");
+    h.click("Single player start");
+    assert!(h.app.field_planes[0].single_player);
+    h.settle();
+    let slot_flag = |h: &Harness| {
+        h.app
+            .airbases
+            .iter()
+            .find(|s| s.info.name == "Suwon")
+            .unwrap()
+            .planes
+            .iter()
+            .any(|p| p.single_player)
+    };
+    assert!(slot_flag(&h), "the airbase keeps it");
+    assert!(
+        h.has("F-51D Mustang · Normal · Engine running · unlimited · Single player start"),
+        "{:?}",
+        h.labels()
+    );
+
+    h.click("Add air start");
+    h.click("F-51D Mustang · Normal · 1500 m · unlimited");
+    h.click("Single player start");
+    assert!(h.app.air_starts[0].planes[0].single_player);
+    assert!(!slot_flag(&h), "ticking an air start clears the airbase");
+    assert!(h.app.field_planes.iter().all(|p| !p.single_player));
+    assert!(
+        matches!(&h.app.status, Status::Info(text) if text.contains("Removed from Suwon")),
+        "status names the airbase it was taken from"
+    );
+
+    // The air start's group writes the player; a second start cannot add one.
+    let mut other = crate::airstart::default_field("Other", false);
+    other.planes[0].single_player = true;
+    let placed = vec![
+        crate::airstart::PlacedAirStart {
+            field: h.app.air_starts[0].clone(),
+            x: 150_000.0,
+            z: 150_000.0,
+        },
+        crate::airstart::PlacedAirStart {
+            field: other,
+            x: 152_000.0,
+            z: 150_000.0,
+        },
+    ];
+    let group = crate::airstart::combined_group(&placed, &[0.0, 0.0]);
+    let mut players = 0;
+    group.for_each(&mut |e| {
+        if e.block_type == "Plane" && e.property("AILevel") == Some("0") && e.property("LinkTrId").is_some() {
+            players += 1;
+        }
+    });
+    assert_eq!(players, 1);
+}
+
 fn tiny_named_group(name: &str) -> String {
     tiny_named_group_at(name, "150000.000", "150000.000")
 }
@@ -2496,9 +2922,12 @@ fn airfield_load_side_and_generate() {
     dialog::answer(vec![repo("TemplateExamples/Airfield_Mess.Group")]);
     h.click("Load airfield…");
     assert!(h.app.airfield_info.is_some(), "{}", h.status());
+    h.click("Harvester");
     assert!(h.has("KEPT"));
+    h.click("Airbases");
     h.click("DPRK [1]");
     assert!(!h.app.airfield_western);
+    h.click("Harvester");
     assert!(h.has("RELINKED TO DPRK [1]"));
     let out = h.out("airfield.Group");
     dialog::answer(vec![out.clone()]);
@@ -2509,7 +2938,7 @@ fn airfield_load_side_and_generate() {
 #[test]
 fn airfield_harvest_file_and_watch() {
     let mut h = Harness::new("harvest");
-    h.tab("Airfield");
+    h.tab("Harvester");
     // Harvest a file… (the K13 package stands in for a _gen.mission).
     dialog::answer(vec![repo("TemplateExamples/K13 AFB_mp.Group")]);
     h.click("Harvest a file…");
@@ -2547,15 +2976,12 @@ fn airfield_harvest_file_and_watch() {
 #[test]
 fn airfield_panels_order_and_wording() {
     let mut h = Harness::new("airfield_panels");
-    h.tab("Airfield");
+    h.tab("Harvester");
     let get = h.find("GET THE FILE").rect.top();
     let harvest = h.find("HARVEST AUTOMATICALLY").rect.top();
-    let side = h.find("FRIENDLY PLANE COALITION").rect.top();
-    assert!(
-        get < harvest && harvest < side,
-        "Harvester rollup, then coalition"
-    );
-    assert!(h.has("Checkzone Logic"));
+    assert!(get < harvest, "one file first, then automatic harvest");
+    assert!(h.has("AIRFIELDS READY TO USE"));
+    assert!(h.has("Restore preloaded") && h.has("Refresh airbases") && h.has("Add airbase…"));
     assert!(
         h.has("Load a Freeflight airfield from _gen.mission, then generate the cleaned group.")
     );
@@ -2590,6 +3016,12 @@ fn airfield_panels_order_and_wording() {
     if let Some((x, z)) = info.origin_xz {
         assert!(h.has(&format!("{}, {}", group_digits(x), group_digits(z))));
     }
+    // Airbases sub-mode: the coalition sits above the field's spawn aircraft.
+    h.click("Airbases");
+    let side = h.find("Friendly plane coalition").rect.top();
+    let spawn = h.find("FIELD SPAWN").rect.top();
+    assert!(side < spawn, "coalition, then field spawn");
+    assert!(!h.has("GET THE FILE"), "the harvester has its own sub-mode");
     assert_eq!(country_name(601), "USA");
     assert_eq!(country_name(999), "country 999");
 }
@@ -2661,11 +3093,11 @@ fn every_placed_air_start_is_listed_on_the_right() {
     assert!(h.has("CAP North · 80°"), "{:?}", h.labels());
     assert!(h.has("CAP South · 0°"), "{:?}", h.labels());
     assert!(h.has("Reserve · NATO"), "{:?}", h.labels());
-    let hint = h.find("DPRK is north of the front and NATO is south. A country on the wrong side of that line is left out. A field inside a salient can be placed as NATO or as DPRK. With no front drawn, the line is the 38th parallel. Data required means that field has no runway group. Air starts are listed on the same side. Korea fields, under the list, are the sites in this area that still need a harvest.");
+    let hint = h.find("Fields in the map area. DPRK is north of the front and NATO south; a field in a salient can be either. Data required: no runway group yet — see Harvester.");
     let dprk = h
         .all("DPRK")
         .into_iter()
-        .filter(|node| node.rect.left() > SCREEN.x - 290.0)
+        .filter(|node| in_airbase_list(node))
         .min_by(|a, b| a.rect.top().total_cmp(&b.rect.top()))
         .expect("DPRK heading");
     assert!(
@@ -2679,7 +3111,7 @@ fn every_placed_air_start_is_listed_on_the_right() {
     let north_row = h
         .all("CAP North · 0°")
         .into_iter()
-        .find(|node| node.rect.left() > SCREEN.x - 290.0)
+        .find(|node| in_airbase_list(node))
         .expect("north air start");
     h.click_at(north_row.rect.center());
     assert_eq!(h.app.air_start_placed, Some(0));
@@ -2693,7 +3125,7 @@ fn every_placed_air_start_is_listed_on_the_right() {
     let turned = h
         .all("CAP North · 80°")
         .into_iter()
-        .find(|node| node.rect.left() > SCREEN.x - 290.0)
+        .find(|node| in_airbase_list(node))
         .expect("turned air start");
     h.click_at(turned.rect.center());
     assert_eq!(h.app.air_start_placed, Some(1));
@@ -2734,7 +3166,8 @@ fn each_tab_keeps_its_own_status() {
     h.tab("Airfield");
     assert_ne!(h.status(), "Fighter message", "a message stays on its tab");
     h.app.status = Status::Error("Airfield message".into());
-    h.key_with(Key::Num4, CTRL);
+    h.key_with(Key::Num1, CTRL);
+    h.tab("Fighter Pack");
     assert_eq!(h.status(), "Fighter message");
     h.tab("Airfield");
     assert_eq!(h.status(), "Airfield message");
@@ -2750,7 +3183,7 @@ fn a_second_identical_generate_marks_the_tab_saved() {
     add_model(&mut h, "F-51D");
     let out = h.out("tpl.Group");
     dialog::answer(vec![out.clone()]);
-    h.click("Generate File");
+    h.click("Export Group");
     assert_group_file(&out);
     assert!(!h.app.is_dirty(AppMode::Template));
     let first = h.status();
@@ -2759,7 +3192,7 @@ fn a_second_identical_generate_marks_the_tab_saved() {
     h.app.tpl_zone_in += 500.0;
     assert!(h.app.is_dirty(AppMode::Template));
     dialog::answer(vec![out.clone()]);
-    h.click("Generate File");
+    h.click("Export Group");
     assert_eq!(h.status(), first, "same message as the first Generate");
     assert!(
         !h.app.is_dirty(AppMode::Template),
@@ -2772,7 +3205,7 @@ fn a_second_identical_generate_marks_the_tab_saved() {
     h.settle();
     assert_eq!(h.status(), "", "the Generate message is gone after an edit");
     dialog::answer(Vec::new());
-    h.click("Generate File");
+    h.click("Export Group");
     assert_eq!(h.status(), "");
     assert!(h.app.is_dirty(AppMode::Template));
 }
@@ -2921,14 +3354,7 @@ fn map_tools_keys_escape_one_shot_objectives_and_tab_reset() {
     h.tab("Map");
     h.wait_for_map();
     let map = h.find("Korea map").rect;
-    for (i, key) in [
-        Key::Num1,
-        Key::Num2,
-        Key::Num3,
-        Key::Num4,
-        Key::Num5,
-        Key::Num6,
-    ]
+    for (i, key) in [Key::Num1, Key::Num2, Key::Num3]
     .into_iter()
     .enumerate()
     {
@@ -2981,7 +3407,7 @@ fn map_arrow_undo_redo_and_clear_undo() {
     // Clear objectives from the Forces dock, then Ctrl Z restores them.
     h.key(Key::Num5);
     h.click_at(map.center());
-    h.click("Forces");
+    h.click("Layers");
     let clear = h
         .all("Clear DPRK")
         .into_iter()
@@ -3184,7 +3610,7 @@ fn map_dock_tabs_all_render() {
     let mut h = Harness::new("dock");
     h.tab("Map");
     for (tab, marker) in [
-        ("Forces", "LAYERS"),
+        ("Layers", "LAYERS"),
         ("References 0", "Add reference groups…"),
         ("Terrain", "HEIGHT STORE"),
         ("Period", "DRAWN MARKS"),
@@ -3201,7 +3627,7 @@ fn interactive_widgets_are_at_least_28_px_tall() {
     let mut h = Harness::new("sizes");
     let mut small = Vec::new();
     let mut checked = 0;
-    for (_, label) in MODES {
+    for label in EVERY_PAGE {
         h.tab(label);
         for n in &h.nodes {
             let interactive = matches!(
@@ -3243,6 +3669,7 @@ fn template_tree_chip_selects_and_moves() {
     let mut h = Harness::new("tree");
     h.tab("Template");
     add_model(&mut h, "F-51D");
+    battle(&mut h);
     h.click("+ Order ▾");
     h.click("Goto WP");
     h.click("+ Order ▾");
@@ -3281,6 +3708,7 @@ fn template_report_arrow_leaves_its_command() {
     let mut h = Harness::new("reportmove");
     h.tab("Template");
     add_model(&mut h, "F-51D");
+    battle(&mut h);
     h.click("+ Order ▾");
     h.click("Take Off");
     h.click("+ Order ▾");
@@ -3325,48 +3753,85 @@ fn map_places_fighters_from_the_forces_dock() {
     h.tab("Map");
     h.wait_for_map();
     h.tab("Fighter Pack");
-    let place = h.find_prefix("PLACE ON THE MAP").rect;
+    assert!(!h.has_prefix("PLACE ON THE MAP"), "placing is Add to Forces now");
     let pack = h.find("PACK").rect;
+    let waves = h.find("Groups at once").rect;
     let types = h.find_prefix("AIRCRAFT TYPES").rect;
     assert!(
-        place.right() < types.left(),
-        "aircraft types is on the right ({:?} vs {:?})",
-        place,
-        types
+        pack.top() < waves.top() && waves.top() < types.top(),
+        "Groups at once sits in Pack, and the settings follow under it"
     );
-    assert!(
-        pack.right() < types.left() && place.top() < pack.top(),
-        "pack sits on the left under placement"
-    );
-    h.click("Place DPRK");
+    assert!((pack.left() - types.left()).abs() < 1.0, "one column");
+    h.click("Add to Forces");
     let n = h.app.map_fighters.as_ref().map_or(0, |l| l.spots.len());
     assert!(n > 0, "no fighters placed: {}", h.status());
-    h.click("Tasking");
-    assert!(
-        h.has_prefix("DPRK · "),
-        "placed list shows: {:?}",
-        h.labels()
-    );
-    assert!(!h.has("Place DPRK"), "placement stays on Automatic fighters");
-    h.click("Automatic fighters");
-    h.click("Clear DPRK");
+    h.tab("Forces");
+    assert!(h.has_prefix("DPRK · "), "card meta: {:?}", h.labels());
+    assert!(h.has("Reload position"));
+    let card_title = h
+        .all("Automatic Fighters")
+        .into_iter()
+        .find(|n| n.rect.left() > shell::RAIL_W + 1.0)
+        .expect("fighter card title");
+    let remove = h
+        .all("Remove")
+        .into_iter()
+        .min_by(|a, b| {
+            (a.rect.center().y - card_title.rect.center().y)
+                .abs()
+                .total_cmp(&(b.rect.center().y - card_title.rect.center().y).abs())
+        })
+        .expect("Remove on the card");
+    h.click_at(remove.rect.center());
     assert!(h.app.map_fighters.is_none());
     h.key_with(Key::Z, CTRL);
     assert_eq!(h.app.map_fighters.as_ref().map_or(0, |l| l.spots.len()), n);
+    h.click("Reload position");
+    assert!(h.app.map_fighters.is_some(), "{}", h.status());
+}
+
+#[test]
+fn fighter_flights_can_be_edited_in_the_preview() {
+    let mut h = Harness::new("fighteredit");
+    h.tab("Fighter Pack");
+    let sizes = |h: &Harness| crate::flights::preview_flights(&h.app.fighter_flight_config())
+        .iter()
+        .map(|f| f.seats.len())
+        .collect::<Vec<_>>();
+    let before = sizes(&h);
+    assert!(!h.has("Reset all flights"));
+    h.app.fighter_overrides = vec![crate::flights::FlightOverride {
+        size: Some(2),
+        low_m: Some(2500.0),
+        ..Default::default()
+    }];
+    h.settle();
+    let after = sizes(&h);
+    assert_eq!(after[0], 2);
+    assert_eq!(&after[1..], &before[1..]);
+    let flights = crate::flights::preview_flights(&h.app.fighter_flight_config());
+    assert_eq!(flights[0].seats[0].0, 2500.0);
+    assert!(h.has("Reset all flights"));
+    assert!(h.has("Reset"), "the edited flight has its own Reset");
+    h.click("Reset all flights");
+    assert!(h.app.fighter_overrides.is_empty());
 }
 
 #[test]
 fn tasking_library_opens_in_the_center() {
     let mut h = Harness::new("stagepackage");
-    h.tab("Mission Tasking");
-    let fighters = h.find("AUTOMATIC FIGHTERS").rect.top();
-    let library = h.find("AIR SUPPORT LIBRARY").rect.top();
-    let missions = h.find("MISSIONS").rect.top();
-    let units = h.find("UNITS").rect.top();
-    assert!(
-        fighters < library && library < missions && missions < units,
-        "column order fighters {fighters} library {library} missions {missions} units {units}"
-    );
+    h.tab("Forces");
+    for title in ["GROUND UNITS", "AIRCRAFT", "AUTOMATIC FIGHTERS", "AIR SUPPORT"] {
+        assert!(h.has(title), "{title}: {:?}", h.labels());
+    }
+    let ground = h.find("GROUND UNITS").rect;
+    let aircraft = h.find("AIRCRAFT").rect;
+    let build = h.find("BUILD FORCES").rect;
+    assert!(ground.left() < aircraft.left() && aircraft.left() < build.left(), "ground, aircraft, build");
+    h.tab("Air Support Library");
+    assert!(h.has("AIR SUPPORT LIBRARY"));
+    assert!(h.has("MISSIONS"), "the library lists the missions it set up");
+    assert!(h.has("FROM THE FOLDER"));
     assert!(h.has("Load package…"));
     h.click("F-80C air alert");
     assert!(
@@ -3380,29 +3845,39 @@ fn tasking_library_opens_in_the_center() {
     assert!(h.has("Pick on the map"));
     assert!(h.has("Imported units"));
     assert!(h.has("Home base"));
-    assert!(h.has("Add to missions"));
+    assert!(h.has("Set Activation Logic"));
 }
 
 #[test]
 fn tasking_objectives_list_placed_units() {
     let mut h = Harness::new("objectives");
     h.tab("Mission Tasking");
-    h.click("Objectives");
-    assert!(h.has("PLACED UNITS"));
-    assert!(h.has("NATO · 0 units"));
-    assert!(h.has("DPRK · 0 units"));
-    assert!(h.has("None placed."));
+    h.tab("Objectives");
+    // Left: each side's objective lists the other side's forces, then the sliders.
+    assert!(h.has("NATO objective") && h.has("DPRK objective"), "{:?}", h.labels());
+    assert!(h.has("NATO must destroy these DPRK forces"));
+    assert!(h.has("DPRK must destroy these NATO forces"));
+    assert!(h.has("No DPRK units placed.") && h.has("No NATO units placed."));
+    assert!(h.has("No DPRK missions.") && h.has("No NATO automatic fighters placed."));
+    for label in [
+        "DPRK placed units to destroy",
+        "DPRK mission aircraft to destroy",
+        "DPRK automatic fighters to destroy",
+        "NATO placed units to destroy",
+    ] {
+        assert!(h.has(label), "{label}");
+    }
+    let nato_obj = h.find("NATO must destroy these DPRK forces").rect;
+    let slider = h.find("DPRK placed units to destroy").rect;
+    assert!(slider.top() > nato_obj.top(), "the sliders sit under the listings");
+    // Right: only the map-target share, per side.
     assert!(h.has("MAP OBJECTIVES"));
-    assert!(h.has("NATO OBJECTIVES"));
-    assert!(h.has("DPRK OBJECTIVES"));
-    assert!(h.has("MISSION AIRCRAFT"));
-    assert!(h.has("Target destruction percent to achieve primary objective"));
-    assert!(h.has("Automatic Fighters destroyed to achieve primary objective"));
-    assert!(h.has("Mission Aircraft destroyed to achieve primary objective"));
+    assert!(h.all("Map targets to destroy").len() >= 2, "one per side");
+    assert!(!h.has("Automatic Fighters destroyed to achieve primary objective"));
+    assert!(!h.has("Mission Aircraft destroyed to achieve primary objective"));
     assert!(h.has("Pick NATO targets"));
     assert!(h.has("Pick DPRK targets"));
     assert!(h.has("Clear all"));
-    assert!(!h.has("NATO must destroy"));
     h.app.objective_nato_picks.push(crate::objectives::ObjectivePick {
         label: "Bridge".into(),
         x: 1.0,
@@ -3427,6 +3902,15 @@ fn reset_all_asks_before_it_clears() {
     h.tab("Mission Tasking");
     h.app.objective_nato_pct = 50;
     h.app.custom_front_xz = vec![(1.0, 2.0), (3.0, 4.0)];
+    h.app.tpl_folder = r"D:\Groups\Templates".into();
+    h.app.army_folder = r"D:\Groups\Army".into();
+    h.app.library_folder = r"D:\Groups\Library".into();
+    h.app.harvest_db_dir = r"D:\Groups\Airfields".into();
+    h.app.harvest_missions_dir = r"D:\Missions".into();
+    h.app.harvest_cfg.radius_m = 4500.0;
+    h.app.harvest_cfg.keep_ai_planes = true;
+    h.app.settings_saved = h.app.settings_text();
+    let settings = h.app.settings_text();
     h.settle();
     h.click("Reset all");
     assert!(h.app.confirm == Some(Confirm::ResetAll));
@@ -3447,6 +3931,13 @@ fn reset_all_asks_before_it_clears() {
     assert_eq!(h.app.objective_nato_pct, 33);
     assert_eq!(h.app.objective_nato_mission, 0);
     assert!(h.has("Reset all"));
+    // Settings are not part of the mission: they survive, and the Settings
+    // page does not see the reset as an edit to save.
+    assert_eq!(h.app.settings_text(), settings);
+    assert_eq!(h.app.settings_saved, settings);
+    h.tab("Settings");
+    assert_eq!(h.app.settings_text(), settings);
+    assert_eq!(h.app.settings_saved, settings);
 }
 
 #[test]
@@ -3454,7 +3945,7 @@ fn map_load_fighter_pack_uses_fighter_icons() {
     let mut h = Harness::new("loadfighters");
     h.tab("Map");
     h.wait_for_map();
-    h.tab("Fighter Pack");
+    h.tab("Forces");
     h.app.fighter_waves = 2;
     h.app.fighter_fill = false;
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -3467,7 +3958,20 @@ fn map_load_fighter_pack_uses_fighter_icons() {
     let w2 = layout.spots.iter().filter(|s| s.wave == 2).count();
     assert_eq!((w1, w2), (5, 5), "{}", h.status());
     assert_eq!(h.app.map_imported_fighters.len(), 2);
-    h.click("Tasking");
+    // A loaded pack written with AI RTB on is stamped with it off, so its
+    // fighters go through the cleanup's delete instead of landing anywhere.
+    let packs = h.app.build_map_fighter_packs().unwrap();
+    let mut rtb = Vec::new();
+    for pack in &packs {
+        pack.root.for_each(&mut |e| {
+            if e.block_type == "Plane" {
+                rtb.push(e.property("AiRTBDecision").unwrap_or("").to_string());
+            }
+        });
+    }
+    assert!(!rtb.is_empty());
+    assert!(rtb.iter().all(|v| v == "0"), "{rtb:?}");
+    h.tab("Forces");
     assert!(
         h.has_prefix("DPRK · "),
         "placed list shows: {:?}",
@@ -3838,7 +4342,7 @@ fn map_undo_label_matches_what_ctrl_z_undoes() {
         "one-shot objective tool is back to Select"
     );
     // Clear the objective, then draw: the drawing is undone first, then the Clear.
-    h.click("Forces");
+    h.click("Layers");
     let top = h.find("OBJECTIVES").rect.top();
     let clear = h
         .all("Clear DPRK")
@@ -3870,7 +4374,17 @@ fn map_undo_label_matches_what_ctrl_z_undoes() {
         1,
         "without touching the older arrow"
     );
+    // One history: the objective was placed after the first arrow.
+    assert_eq!(h.app.undo_label().as_deref(), Some("Placed a DPRK objective"));
+    h.key_with(Key::Z, CTRL);
+    assert!(h.app.east_objectives.is_empty());
     assert_eq!(h.app.undo_label().as_deref(), Some("Drew an attack arrow"));
+    // Ctrl Y walks forward again in the same order.
+    h.key_with(Key::Y, CTRL);
+    h.key_with(Key::Y, CTRL);
+    assert_eq!(h.app.east_objectives.len(), 0, "the objective, then its Clear");
+    h.key_with(Key::Y, CTRL);
+    assert_eq!(h.app.attack_arrows.len(), 2, "then the second arrow");
 }
 
 #[test]
@@ -3900,7 +4414,7 @@ fn map_dock_tabs_fit_a_three_digit_reference_count() {
         })
         .collect();
     h.settle();
-    let tabs: Vec<Node> = ["Period", "Forces", "References 123", "Terrain"]
+    let tabs: Vec<Node> = ["Period", "Layers", "References 123", "Terrain"]
         .iter()
         .map(|l| h.find(l))
         .collect();
@@ -3988,15 +4502,20 @@ fn every_ui_glyph_is_in_a_loaded_font() {
 #[test]
 fn side_panel_controls_stay_inside_their_panel() {
     // (tab, left panel width, right panel width), after the 172 px rail.
-    const PANELS: [(&str, f32, f32); 8] = [
+    const PANELS: [(&str, f32, f32); 13] = [
         ("Template", 270.0, 304.0),
+        ("Order of battle", 0.0, 360.0),
         ("Army Generator", 330.0, 300.0),
-        ("Fighter Pack", 304.0, 304.0),
+        ("Fighter Pack", 320.0, 0.0),
         ("Exclusive Activation", 290.0, 290.0),
-        ("Airfields", 290.0, 270.0),
+        ("Airfields", 330.0, 0.0),
+        ("Harvester", 300.0, 320.0),
         ("Map", 56.0, 304.0),
         ("Mission", 300.0, 304.0),
-        ("Air Tasking", 290.0, 290.0),
+        ("Air Support Library", 290.0, 0.0),
+        ("Activation", 290.0, 290.0),
+        ("Objectives", 380.0, 0.0),
+        ("Forces", 330.0, 0.0),
     ];
     let mut h = Harness::new("panelfit");
     let mut out = Vec::new();
@@ -4050,10 +4569,10 @@ fn side_panel_controls_stay_inside_their_panel() {
 fn button_labels_stay_on_one_line() {
     let mut h = Harness::new("onelinebuttons");
     let mut tall = Vec::new();
-    for (_, label) in MODES {
+    for label in EVERY_PAGE {
         h.tab(label);
         if label == "Map" {
-            for dock in ["Period", "Forces", "Terrain"] {
+            for dock in ["Period", "Layers", "Terrain"] {
                 h.click_prefix_if_present(dock);
                 collect_tall_buttons(&h, &format!("Map › {dock}"), &mut tall);
             }
@@ -4069,12 +4588,34 @@ fn button_labels_stay_on_one_line() {
     );
 }
 
+/// Every page the rail and the Mission Tasking sections reach.
+const EVERY_PAGE: [&str; 18] = [
+    "Map",
+    "Airfields",
+    "Airfield Scramble",
+    "Harvester",
+    "Forces",
+    "Template",
+    "Order of battle",
+    "Army Generator",
+    "Air Support Library",
+    "Activation",
+    "Fighter Pack",
+    "Exclusive Activation",
+    "Activation Scramble",
+    "Mission",
+    "Objectives",
+    "Weather",
+    "Briefing",
+    "Settings",
+];
+
 fn collect_tall_buttons(h: &Harness, tab: &str, out: &mut Vec<String>) {
     for n in &h.nodes {
         // Tree chips are 36 px by design; the Map dock tabs (40 px, top row
         // of the dock) are skipped. A wrapped label makes a button 40 px.
         let dock_tab = n.rect.top() < 100.0
-            && ["Period", "Forces", "References", "Terrain"]
+            && ["Period", "Layers", "References", "Terrain"]
                 .iter()
                 .any(|t| n.label.starts_with(t));
         if n.role == Role::Button
@@ -4223,4 +4764,955 @@ fn timeline_route_uses_the_map_distance() {
     let meters = 10_000.0 + 10_000.0 + (10_000.0_f64.hypot(10_000.0));
     let expect = crate::airtask::flight_secs(meters, 100.0);
     assert!((secs - expect).abs() < 1.0, "{secs} vs {expect}");
+}
+
+/// Airfields › Airfields lists the fields in the area in its left column.
+fn in_airbase_list(node: &Node) -> bool {
+    node.rect.left() >= shell::RAIL_W - 0.5 && node.rect.left() < shell::RAIL_W + 330.0
+}
+
+// ── Mission Tasking sections and Send to ──────────────────────────────────
+
+#[test]
+fn rail_tree_opens_every_page() {
+    let mut h = Harness::new("navtree");
+    let top: Vec<&str> = MODES.iter().map(|(_, l)| *l).collect();
+    assert_eq!(top, ["Map", "Forces", "Mission", "Settings"]);
+    assert!(h.app.mode == AppMode::Template, "the app opens on Template");
+    for (page, label, _) in NAV {
+        h.tab(label);
+        assert!(h.app.page() == page, "{label}");
+        assert!(h.app.mode == page.mode(), "{label}");
+    }
+    // Children sit under their parent and are indented.
+    let x = |h: &Harness, l: &str| {
+        h.nodes
+            .iter()
+            .find(|n| n.label == l && n.role == Role::Button && n.rect.right() <= shell::RAIL_W + 1.0)
+            .unwrap_or_else(|| panic!("rail item {l}"))
+            .rect
+            .top()
+    };
+    assert!(x(&h, "Map") < x(&h, "Airfields") && x(&h, "Airfields") < x(&h, "Forces"));
+    assert!(x(&h, "Template") < x(&h, "Army Generator"));
+    assert!(x(&h, "Army Generator") < x(&h, "Air Support Library"));
+    assert!(x(&h, "Air Support Library") < x(&h, "Automatic Fighters"));
+    assert!(x(&h, "Mission") < x(&h, "Objectives") && x(&h, "Objectives") < x(&h, "Weather"));
+    // Sub-modes sit in the header.
+    h.tab("Airfields");
+    h.click("Harvester");
+    assert!(h.app.airfield_view == AirfieldView::Harvester);
+    h.click("Airbases");
+    assert!(h.app.airfield_view == AirfieldView::Fields);
+    h.tab("Template");
+    h.click("2 · Order of battle");
+    assert!(h.app.tpl_view == TplView::Battle);
+    assert!(!h.has("MODELS"), "the model list stays on Formation");
+    h.click("1 · Formation");
+    assert!(h.has("MODELS"));
+    // Mission children show one part each.
+    h.tab("Briefing");
+    assert!(h.app.mission_view == MissionView::Briefing);
+    h.tab("Mission");
+    assert!(h.app.mission_view == MissionView::All);
+}
+
+#[test]
+fn template_add_count_adds_several_seats() {
+    let mut h = Harness::new("addcount");
+    h.tab("Template");
+    h.app.tpl_add_count = 3;
+    h.settle();
+    h.click("Add to Template");
+    assert_eq!(h.app.tpl_seats.len(), 3);
+}
+
+/// A ground template built on the Template page, sent without a file.
+fn build_ground_template(h: &mut Harness) {
+    let unit = crate::template::bundled_catalog()
+        .into_iter()
+        .find(|u| u.kind == CatalogKind::Vehicle)
+        .expect("a catalog vehicle");
+    h.tab("Template");
+    for _ in 0..3 {
+        h.app.template_add_model(unit.clone());
+    }
+    h.settle();
+}
+
+fn send_template(h: &mut Harness, name: &str, target: &str) {
+    h.app.tpl_send_name = name.into();
+    h.click("Send to ▾");
+    h.click(target);
+}
+
+#[test]
+fn template_sends_to_army_generator_and_units_without_a_file() {
+    let mut h = Harness::new("tplsend");
+    h.app.terrain_apply = false;
+    build_ground_template(&mut h);
+    h.click("Send to ▾");
+    assert!(h.find("→ Air Support Library").disabled, "ground units are not a mission");
+    h.key(Key::Escape);
+    send_template(&mut h, "Send Armor", "→ Army Generator");
+    assert_eq!(dialog::pending(), 0, "no dialog opened");
+    assert_eq!(h.app.recon_slots.len(), 1, "{}", h.status());
+    assert_eq!(h.app.recon_slots[0].path.file_stem().unwrap(), "Send Armor");
+    assert!(h.app.recon_slots[0].path.is_file());
+    assert!(h.app.mode == AppMode::Template, "Send stays on Template");
+
+    // Sending again updates the card and keeps its influence.
+    h.app.recon_slots[0].influence = 42;
+    send_template(&mut h, "Send Armor", "→ Army Generator");
+    assert_eq!(h.app.recon_slots.len(), 1);
+    assert_eq!(h.app.recon_slots[0].influence, 42);
+
+    h.tab("Army Generator");
+    assert!(h.has("1 · Send Armor"), "{:?}", h.labels());
+
+    h.tab("Template");
+    send_template(&mut h, "Send Armor", "→ Forces › Units");
+    assert_eq!(h.app.map_armies.len(), 1, "{}", h.status());
+    send_template(&mut h, "Send Armor", "→ Forces › Units");
+    assert_eq!(h.app.map_armies.len(), 1, "the same name replaces the group");
+    assert!(h.status().contains("Units"), "{}", h.status());
+}
+
+#[test]
+fn template_strike_package_sends_to_missions() {
+    let mut h = Harness::new("tplmissions");
+    h.app.terrain_apply = false;
+    h.tab("Template");
+    add_model(&mut h, "F-51D");
+    battle(&mut h);
+    h.click("Unit card 1");
+    h.click("+ Mission ▾");
+    h.click("Strike");
+    send_template(&mut h, "Strike 1", "→ Air Support Library");
+    assert!(h.app.air_draft.is_some(), "{}", h.status());
+    assert!(h.app.page() == Page::Library, "the package opens in the library");
+    assert_eq!(dialog::pending(), 0);
+}
+
+#[test]
+fn army_generator_sends_to_units_and_mix_rows_show_type_icons() {
+    let mut h = Harness::new("armysend");
+    h.app.terrain_apply = false;
+    h.tab("Army Generator");
+    assert!(h.find("Send to Forces › Units").disabled, "waits for templates");
+    let a = h.out("armor_a.Group");
+    write_ground_template(&a, "Armor A");
+    dialog::answer(vec![a]);
+    h.click("Add templates…");
+    h.click("Send to Forces › Units");
+    assert_eq!(dialog::pending(), 0);
+    assert_eq!(h.app.map_armies.len(), 1, "{}", h.status());
+    assert!(h.status().contains("Units"), "{}", h.status());
+    assert!(h.has("Influence") && h.has("Templates to create"));
+}
+
+#[test]
+fn harvester_lists_every_airfield_in_the_database() {
+    let mut h = Harness::new("harvestlist");
+    let db = PathBuf::from(&h.app.harvest_db_dir);
+    std::fs::create_dir_all(&db).unwrap();
+    std::fs::write(
+        db.join("Suwon_502.Group"),
+        tiny_named_group_at("Suwon", "150000.000", "150000.000"),
+    )
+    .unwrap();
+    std::fs::write(
+        db.join("Far_601.Group"),
+        tiny_named_group_at("Faraway", "400000.000", "400000.000"),
+    )
+    .unwrap();
+    h.app.front_aabb =
+        crate::mapclip::WorldAabb::from_corners(140_000.0, 140_000.0, 160_000.0, 160_000.0);
+    h.tab("Airfields");
+    assert!(!h.has("Faraway"), "the Airbases list keeps to the area");
+    h.click("Harvester");
+    let listed = |h: &Harness, file: &str, name: &str| h.has(file) || h.has(name);
+    assert!(listed(&h, "Far_601", "Faraway"), "{:?}", h.labels());
+    assert!(listed(&h, "Suwon_502", "Suwon"), "{:?}", h.labels());
+    assert!(h.has("AIRFIELDS READY TO USE"));
+}
+
+
+#[test]
+fn automatic_fighters_add_to_forces() {
+    let mut h = Harness::new("fighters_forces");
+    h.tab("Fighter Pack");
+    let side = if crate::aircraft::country_is_nato(h.app.country) == Some(false) {
+        "DPRK · "
+    } else {
+        "NATO · "
+    };
+    h.click("Add to Forces");
+    assert!(h.app.map_fighters.is_some(), "{}", h.status());
+    assert!(h.status().starts_with("Added to Forces"), "{}", h.status());
+    assert_eq!(dialog::pending(), 0, "no dialog opened");
+    h.tab("Forces");
+    assert!(h.has_prefix(side), "{:?}", h.labels());
+}
+
+#[test]
+fn mission_summary_weather_briefing_and_map_title() {
+    let mut h = Harness::new("missionsplit");
+    h.app.mission.package_mut().title = "Dawn strike".into();
+    h.tab("Map");
+    assert!(h.has("MAP - DAWN STRIKE"), "{:?}", h.labels());
+    h.tab("Mission");
+    assert!(h.has("Single-player"), "package type is on the summary");
+    assert!(h.has("Date:"), "the summary shows the briefing as written");
+    assert!(!h.has("Season typical"), "season air is on Weather");
+    h.tab("Weather");
+    assert!(h.has("Season typical"));
+    assert!(h.has("Hour"));
+    assert!(!h.has("Date:"));
+    h.tab("Briefing");
+    assert!(h.has("Bold"));
+    assert!(!h.has("Date:"), "Briefing is only the text to edit");
+    h.app.mission.package_mut().title = String::new();
+    h.tab("Map");
+    assert!(h.has("MAP"));
+}
+
+#[test]
+fn settings_folders_feed_the_page_lists() {
+    let mut h = Harness::new("folders");
+    h.tab("Settings");
+    for label in ["Templates", "Army Generator", "Air Support Library", "Airfields", "Game Missions folder"] {
+        assert!(h.has(label), "{label}");
+    }
+    assert!(h.has("Keep AI planes"));
+    // Army Generator lists the templates in its folder and adds one.
+    let army = h.out("army_folder");
+    std::fs::create_dir_all(&army).unwrap();
+    write_ground_template(&army.join("Folder Armor.Group"), "Folder Armor");
+    h.app.army_folder = army.display().to_string();
+    h.tab("Army Generator");
+    assert!(h.has("Folder Armor"), "{:?}", h.labels());
+    h.click("+ Add");
+    assert_eq!(h.app.recon_slots.len(), 1, "{}", h.status());
+    assert!(h.has("Added"));
+    // Template lists its folder; a click loads the file.
+    let tpl = h.out("tpl_folder");
+    std::fs::create_dir_all(&tpl).unwrap();
+    write_ground_template(&tpl.join("Folder Template.Group"), "Folder Template");
+    h.app.tpl_folder = tpl.display().to_string();
+    h.app.tpl_seats.clear();
+    h.app.mark_saved(AppMode::Template);
+    h.tab("Template");
+    h.click("Templates folder");
+    h.click("Folder Template");
+    assert!(!h.app.tpl_seats.is_empty(), "{}", h.status());
+    assert_eq!(dialog::pending(), 0, "no dialog opened");
+    // The library lists its folder.
+    h.app.library_folder = army.display().to_string();
+    h.tab("Air Support Library");
+    assert!(h.has("Folder Armor"));
+}
+
+#[test]
+fn objective_sliders_sit_under_their_own_lists() {
+    let mut h = Harness::new("objsliders");
+    h.tab("Objectives");
+    assert!(h.app.mode == AppMode::Mission, "Objectives is part of Mission");
+    let top = |h: &Harness, l: &str| h.find(l).rect.top();
+    let units = top(&h, "DPRK placed units to destroy");
+    let missions_label = h
+        .all("Mission aircraft")
+        .into_iter()
+        .map(|n| n.rect.top())
+        .fold(f32::MAX, f32::min);
+    let missions = top(&h, "DPRK mission aircraft to destroy");
+    let fighters = top(&h, "DPRK automatic fighters to destroy");
+    assert!(units < missions_label, "the units slider comes before the mission list");
+    assert!(missions_label < missions && missions < fighters);
+}
+
+/// A point that is on the DPRK side of the 38th parallel but on the NATO
+/// side of the dated front at `mark`, if that mark's front runs north of it.
+fn north_of_38_south_of_front(h: &mut Harness) -> Option<(usize, f64, f64)> {
+    let p38 = crate::frontlines::densify(&crate::geo::parallel_38_xz(), 4_000.0);
+    for mark in 0..crate::frontlines::TIMELINE.len() {
+        h.app.front_t = mark as f32;
+        let front = crate::frontlines::densify(&h.app.front_line_xz(), 4_000.0);
+        if front.len() < 2 {
+            continue;
+        }
+        for step in 0..60 {
+            let z = 100_000.0 + step as f64 * 5_000.0;
+            for k in 0..80 {
+                let x = 100_000.0 + k as f64 * 5_000.0;
+                let by_38 = crate::mapclip::on_dprk_side(&p38, &[], x, z);
+                let by_front = crate::mapclip::on_dprk_side(&front, &[], x, z);
+                if by_38 && !by_front {
+                    return Some((mark, x, z));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn airfield_sides_follow_the_map_front_and_the_chosen_coalition() {
+    let mut h = Harness::new("airfield_front");
+    let (mark, x, z) = north_of_38_south_of_front(&mut h).expect("a dated front north of the 38th");
+    h.app.front_t = mark as f32;
+    let db = PathBuf::from(&h.app.harvest_db_dir);
+    std::fs::create_dir_all(&db).unwrap();
+    std::fs::write(
+        db.join("Northfield_601.Group"),
+        tiny_airfield_at("Northfield", &format!("{x:.3}"), &format!("{z:.3}"), "601"),
+    )
+    .unwrap();
+    h.app.front_aabb = crate::mapclip::WorldAabb::from_corners(x - 20_000.0, z - 20_000.0, x + 20_000.0, z + 20_000.0);
+    h.tab("Airfields");
+    let row_under = |h: &Harness, heading: &str, name: &str| {
+        let head = h
+            .all(heading)
+            .into_iter()
+            .filter(|n| in_airbase_list(n))
+            .map(|n| n.rect.top())
+            .fold(f32::MAX, f32::min);
+        h.all(name)
+            .into_iter()
+            .filter(|n| in_airbase_list(n))
+            .any(|n| n.rect.top() > head)
+    };
+    // By the dated front this NATO field is on the NATO side (the 38th would say DPRK).
+    let slot = h.app.airbases.iter().find(|s| s.info.name == "Northfield").cloned();
+    let slot = slot.expect("the NATO copy is kept on the NATO side of the dated front");
+    assert!(h.app.airbase_in_play(&slot));
+    assert!(row_under(&h, "NATO", "Northfield"), "{:?}", h.labels());
+    // Choosing DPRK for its field spawn lists it under DPRK.
+    let i = h.app.airbases.iter().position(|s| s.info.name == "Northfield").unwrap();
+    h.app.airfield_path = Some(h.app.airbases[i].path.clone());
+    h.app.field_spawn_nato = h.app.airbases[i].nato;
+    h.app.airfield_western = h.app.airbases[i].western;
+    h.settle();
+    h.app.field_spawn_nato = false;
+    h.settle();
+    let slot = h.app.airbases.iter().find(|s| s.info.name == "Northfield").unwrap();
+    assert_eq!(slot.side_override, Some(false));
+    let dprk_top = h
+        .all("DPRK")
+        .into_iter()
+        .filter(|n| in_airbase_list(n))
+        .map(|n| n.rect.top())
+        .fold(f32::MAX, f32::min);
+    let nato_top = h
+        .all("NATO")
+        .into_iter()
+        .filter(|n| in_airbase_list(n))
+        .map(|n| n.rect.top())
+        .fold(f32::MAX, f32::min);
+    let row = h
+        .all("Northfield")
+        .into_iter()
+        .find(|n| in_airbase_list(n))
+        .expect("still listed");
+    assert!(row.rect.top() > dprk_top && (nato_top == f32::MAX || row.rect.top() < nato_top), "now under DPRK");
+}
+
+#[test]
+fn forces_ground_units_rename_and_load_without_listing_the_folder() {
+    let mut h = Harness::new("forcesrename");
+    h.app.terrain_apply = false;
+    let army = h.out("army");
+    std::fs::create_dir_all(&army).unwrap();
+    write_ground_template(&army.join("Folder Armor.Group"), "Folder Armor");
+    h.app.army_folder = army.display().to_string();
+    h.tab("Forces");
+    assert!(h.has("GROUND UNITS"));
+    assert!(!h.has("from Army Generator"));
+    assert!(!h.has("Folder Armor"), "Forces does not list the Army Generator folder");
+    let file = h.out("Tanks East.Group");
+    write_ground_template(&file, "Tanks East");
+    dialog::answer(vec![file]);
+    h.click("Load units…");
+    assert_eq!(h.app.map_armies.len(), 1, "{}", h.status());
+    for eastern in [true, false] {
+        h.app.objective_checked.push(crate::objectives::ObjectiveSource::Army {
+            eastern,
+            stem: "Tanks East".into(),
+        });
+    }
+    h.app.rename_map_army(0, "Tanks East", "First Armored");
+    h.settle();
+    assert!(h.has("First Armored"), "{:?}", h.labels());
+    assert!(
+        h.app.objective_checked.iter().any(|source| matches!(source,
+            crate::objectives::ObjectiveSource::Army { stem, .. } if stem == "First Armored")),
+        "the objective follows the new name"
+    );
+    h.tab("Objectives");
+    assert!(h.labels().iter().any(|l| l.contains("First Armored")), "{:?}", h.labels());
+    let built = h.app.build_base_map().expect("base map");
+    assert!(
+        built.text.contains("Eastern First Armored\";") || built.text.contains("NATO First Armored\";"),
+        "the generated group carries the new name"
+    );
+}
+
+#[test]
+fn airfield_selection_follows_the_map_area() {
+    let mut h = Harness::new("airfield_ao");
+    let db = PathBuf::from(&h.app.harvest_db_dir);
+    std::fs::create_dir_all(&db).unwrap();
+    std::fs::write(
+        db.join("Aantung_503.Group"),
+        tiny_airfield_at("Aantung", "380000.000", "52000.000", "503"),
+    )
+    .unwrap();
+    std::fs::write(
+        db.join("Suwon_601.Group"),
+        tiny_airfield_at("Suwon", "140000.000", "150000.000", "601"),
+    )
+    .unwrap();
+    h.app.custom_front_xz = vec![(148_000.0, 0.0), (148_000.0, 499_200.0)];
+    // No box yet: the whole map is the area, so the first field is selected.
+    h.tab("Airfields");
+    let selected = |h: &Harness| {
+        h.app
+            .airfield_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(str::to_string)
+    };
+    assert_eq!(selected(&h).as_deref(), Some("Aantung_503"));
+    // A box around Suwon: the selection moves to a field inside it.
+    h.app.front_aabb =
+        crate::mapclip::WorldAabb::from_corners(130_000.0, 140_000.0, 150_000.0, 160_000.0);
+    h.settle();
+    assert_eq!(selected(&h).as_deref(), Some("Suwon_601"));
+    assert!(!h.has("Aantung"), "outside the box, off the list");
+    let built = h.app.build_base_map().expect("base map");
+    assert!(!built.text.contains("Aantung"), "and not exported");
+}
+
+#[test]
+fn activation_opens_on_timer_and_exclusive_sends_to_forces() {
+    let mut h = Harness::new("activation");
+    // The library page sets up packages only; launch timing is on Activation.
+    h.tab("Air Support Library");
+    assert!(!h.has("WHEN A SORTIE MAY LAUNCH"));
+    h.tab("Activation");
+    assert!(h.app.mode == AppMode::AirTasking && h.app.page() == Page::Activation);
+    assert!(h.has("WHEN A SORTIE MAY LAUNCH"), "Timer is the default");
+    assert!(h.has("Timer") && h.has("Exclusive"));
+    h.click("Exclusive");
+    assert!(h.app.mode == AppMode::Exclusive);
+    assert!(h.find("Send to Forces").disabled, "waits for plans");
+    dialog::answer(vec![repo("TemplateExamples/Exclusive_Activation_6plan.Group")]);
+    h.click("Add templates…");
+    assert_eq!(h.app.bomber_slots.len(), 6, "{}", h.status());
+    let before = h.app.build_base_map().expect("base map");
+    assert!(
+        !before.text.contains("Name = \"Exclusive Activation\";"),
+        "plans stay out of the base map until they are sent"
+    );
+    h.click("Send to Forces");
+    assert!(h.app.bomber_in_forces, "{}", h.status());
+    let after = h.app.build_base_map().expect("base map");
+    assert!(after.text.contains("Name = \"Exclusive Activation\";"));
+    h.tab("Forces");
+    assert!(h.labels().iter().any(|l| l.contains("in Forces")), "{:?}", h.labels());
+    // Activation reopens on the sub-mode shown last.
+    h.nav("Activation");
+    assert!(h.app.mode == AppMode::Exclusive);
+    h.click("Timer");
+    assert!(h.app.mode == AppMode::AirTasking && h.app.page() == Page::Activation);
+}
+
+#[test]
+fn template_b29_strike_tree_shows_bombs_away_and_abort() {
+    let mut h = Harness::new("b29tree");
+    // The heavy route is seven orders wide; keep the attack column on screen.
+    h.screen = Vec2::new(2400.0, 1280.0);
+    h.tab("Template");
+    add_model(&mut h, "B-29 (simple)");
+    battle(&mut h);
+    h.click("Unit card 1");
+    h.click("+ Mission ▾");
+    h.click("Strike");
+    let tot = h.app.tpl_seats[0]
+        .orders
+        .iter()
+        .position(|o| o.kind == OrderKind::TimeOnTarget)
+        .expect("Time on Target");
+    assert!(h.app.tpl_seats[0].orders[tot].bombs_start);
+    assert!(h.has("Bombs Away"), "the trigger is drawn in the tree");
+    assert!(h.has("Abort on losses"), "abort is drawn in the tree");
+    let chip = h.find("Bombs Away");
+    h.click_at(chip.rect.center());
+    assert!(
+        matches!(
+            h.app.tpl_select,
+            Some(TplSelect::Special { seat: 0, special: TplSpecial::BombsAway(o) }) if o == tot
+        ),
+        "the trigger chip opens Bombs Away"
+    );
+    assert!(h.has("Radius") && h.has("Failsafe") && h.has("Turn home"));
+    // Its settings change what is written.
+    h.app.tpl_seats[0].orders[tot].bombs_radius_m = 3_000.0;
+    let pack = h.app.build_unit_template(None).unwrap().0;
+    assert_eq!(
+        pack.find_by_name("Bombs Away").unwrap().property("Radius"),
+        Some("3000")
+    );
+
+    // Off on the unit, then back on from + Event.
+    h.app.tpl_seats[0].abort_losses = 0;
+    h.click("Unit card 1");
+    assert!(!h.has("Abort on losses"));
+    h.click("+ Event ▾");
+    h.click("Abort on losses");
+    assert_eq!(h.app.tpl_seats[0].abort_losses, 1);
+    assert!(h.has("Abort on losses"));
+
+    // Back to a waypoint start: no trigger chip, and no abort (not a strike start).
+    crate::template::TotStart::Waypoint.apply(&mut h.app.tpl_seats[0].orders[tot]);
+    h.click("Unit card 1");
+    assert!(!h.has("Bombs Away"));
+}
+
+#[test]
+fn activation_stays_reachable_after_opening_a_mission_in_the_library() {
+    let mut h = Harness::new("activation_edit");
+    h.app.terrain_apply = false;
+    h.app.front_aabb =
+        crate::mapclip::WorldAabb::from_corners(100_000.0, 100_000.0, 200_000.0, 200_000.0);
+    h.tab("Air Support Library");
+    h.app.stage_library_package(1);
+    assert!(h.app.air_draft.is_some(), "{}", h.status());
+    {
+        let draft = h.app.air_draft.as_mut().unwrap();
+        draft.kind = Some(map::PackageKind::Strike);
+        draft.target = Some(map::StrikeObjective {
+            label: "Tanks".into(),
+            class: crate::template::StrikeTargetClass::Tanks,
+            x: 150_000.0,
+            z: 150_000.0,
+            may_not_spawn: false,
+        });
+    }
+    h.app.commit_air_package();
+    assert_eq!(h.app.map_missions.len(), 1, "{}", h.status());
+    // Open the placed mission in the library, then go to Activation.
+    h.tab("Air Support Library");
+    let name = h.app.map_missions[0].name.clone();
+    h.click(&format!("1 · {name}"));
+    assert!(h.app.air_draft.as_ref().is_some_and(|d| d.editing == Some(0)));
+    h.nav("Activation");
+    assert!(h.app.page() == Page::Activation, "Activation opens without Set Activation Logic");
+    assert!(h.has("WHEN A SORTIE MAY LAUNCH"));
+    assert!(h.app.air_draft.is_none(), "the unfinished edit is dropped");
+    assert_eq!(h.app.map_missions.len(), 1, "the mission stays as it was");
+    assert_eq!(h.app.map_missions[0].name, name);
+    h.settle();
+    assert!(h.app.page() == Page::Activation, "and it stays there");
+}
+
+#[test]
+fn template_il10_raid_controls_show_in_the_tree() {
+    use crate::template::{EventHook, EventThen, EntityEvent, FlightRole, OrderSpec};
+    let mut h = Harness::new("il10tree");
+    h.screen = Vec2::new(2600.0, 1280.0);
+    h.tab("Template");
+    for _ in 0..4 {
+        add_model(&mut h, "Il-10");
+    }
+    battle(&mut h);
+    let seats = &mut h.app.tpl_seats;
+    seats[0].role = FlightRole::Lead;
+    for seat in seats.iter_mut().skip(1) {
+        seat.role = FlightRole::Follows(0);
+    }
+    let goto = |wp: u32, pri: i32, area: f32| {
+        let mut o = OrderSpec::default();
+        o.kind = OrderKind::GotoWaypoint;
+        o.waypoint = wp;
+        o.priority = pri;
+        o.wp_area_m = Some(area);
+        o
+    };
+    let mut attack = OrderSpec::default();
+    attack.kind = OrderKind::AttackArea;
+    let mut tot = OrderSpec::default();
+    tot.kind = OrderKind::TimeOnTarget;
+    tot.time_s = 720.0;
+    tot.bingo_exit = true;
+    let mut fc = OrderSpec::default();
+    fc.kind = OrderKind::ForceComplete;
+    fc.emergency_drop = true;
+    let mut done = OrderSpec::default();
+    done.kind = OrderKind::MissionComplete;
+    seats[0].orders = vec![goto(1, 1, 1000.0), goto(3, 1, 10_000.0), attack, tot, fc, goto(2, 2, 5000.0), done];
+    for s in seats.iter_mut() {
+        s.events = vec![EventHook { kind: EntityEvent::OnKilled, then: EventThen::AllDestroyed }];
+    }
+    seats[0].abort_losses = 2;
+    seats[0].abort_on_damage = false;
+    seats[0].abort_enemy_m = 2_500.0;
+    h.click("Unit card 1");
+    assert!(h.has("Out of bombs"), "leave-early chip under the TOT");
+    assert!(h.has("Abort on losses"));
+    assert!(h.has("Abort…") && h.has("Engage…"), "specials open from the unit");
+
+    // The abort chip opens its own settings.
+    let chip = h.find("Abort on losses");
+    h.click_at(chip.rect.center());
+    assert_eq!(
+        h.app.tpl_select,
+        Some(TplSelect::Special {
+            seat: 0,
+            special: TplSpecial::Abort
+        })
+    );
+    assert!(h.has("enemy within") && h.has("damaged too") && h.has("emergency drop"));
+
+    let chip = h.find("Out of bombs");
+    h.click_at(chip.rect.center());
+    assert_eq!(
+        h.app.tpl_select,
+        Some(TplSelect::Special {
+            seat: 0,
+            special: TplSpecial::Exit(3)
+        })
+    );
+    assert!(h.has("Aircraft") && h.has("Longest stay"));
+
+    let fc_chip = h.find_prefix("5 Force Complete");
+    h.click_at(fc_chip.rect.center());
+    assert!(h.has("Emergency drop"));
+
+    let wp_chip = h.find_prefix("2 Goto WP 3");
+    h.click_at(wp_chip.rect.center());
+    assert!(h.has("Area"));
+
+    // The abort item leaves + Event once abort is off, and turns it back on.
+    h.app.tpl_seats[0].abort_losses = 0;
+    h.click("Unit card 1");
+    h.click("+ Event ▾");
+    h.click("Abort on losses");
+    assert_eq!(h.app.tpl_seats[0].abort_losses, 2);
+}
+
+#[test]
+fn template_yak_light_strike_engage_shows_in_the_tree() {
+    use crate::template::{EntityEvent, EventHook, EventThen, FlightRole, OrderSpec};
+    let mut h = Harness::new("yaktree");
+    h.screen = Vec2::new(2600.0, 1280.0);
+    h.tab("Template");
+    for _ in 0..4 {
+        add_model(&mut h, "Yak-9P");
+    }
+    battle(&mut h);
+    let seats = &mut h.app.tpl_seats;
+    seats[0].role = FlightRole::Lead;
+    for seat in seats.iter_mut().skip(1) {
+        seat.role = FlightRole::Follows(0);
+    }
+    let goto = |wp: u32, pri: i32| {
+        let mut o = OrderSpec::default();
+        o.kind = OrderKind::GotoWaypoint;
+        o.waypoint = wp;
+        o.priority = pri;
+        o
+    };
+    let mut strafe = OrderSpec::default();
+    strafe.kind = OrderKind::AttackArea;
+    let mut tot = OrderSpec::default();
+    tot.kind = OrderKind::TimeOnTarget;
+    tot.bingo_exit = true;
+    let mut done = OrderSpec::default();
+    done.kind = OrderKind::MissionComplete;
+    seats[0].orders = vec![goto(1, 1), strafe, tot, goto(2, 2), done];
+    for s in seats.iter_mut() {
+        s.events = vec![EventHook {
+            kind: EntityEvent::OnKilled,
+            then: EventThen::AllDestroyed,
+        }];
+    }
+    h.click("Unit card 1");
+    assert!(!h.has("Engage aircraft"));
+    h.click("+ Event ▾");
+    h.click("Engage enemy aircraft");
+    assert!(h.app.tpl_seats[0].engage_enemy_m > 0.0);
+    assert!(h.has("Engage aircraft"), "engage chip in the tree");
+    assert!(h.has("Fight for") && h.has("Fight area"), "engage rows on the lead");
+    assert!(h.has("on the way in only") && h.has("dump bombs and rockets"));
+    h.click("on the way in only");
+    h.click("dump bombs and rockets");
+    assert!(h.app.tpl_seats[0].engage_route_only && h.app.tpl_seats[0].engage_dump);
+
+    // Leave early on gun ammo: the exit chip follows the choice.
+    let tot_chip = h.find_prefix("3 Time on Target");
+    h.click_at(tot_chip.rect.center());
+    assert!(h.has("Out of bombs"));
+    h.click("Gun ammo");
+    assert!(h.app.tpl_seats[0].orders[2].bingo_guns);
+    assert!(h.has("Out of ammo"));
+}
+
+#[test]
+fn a_unit_dragged_in_the_formation_view_keeps_its_place() {
+    let mut h = Harness::new("tpldrag");
+    h.tab("Template");
+    add_model(&mut h, "Il-10");
+    assert_eq!(h.app.tpl_seats.len(), 1);
+    assert!(h.app.tpl_seats[0].custom_place.is_none());
+    // One unit sits in the middle of the open part of the view.
+    let canvas = h.find("Formation view").rect;
+    let open = super::builder::formation_open_rect(canvas, true);
+    let from = open.center();
+    h.drag(from, from + Vec2::new(60.0, 0.0));
+    let (north, east) = h.app.tpl_seats[0]
+        .custom_place
+        .expect("the dragged unit keeps a point of its own");
+    assert!(east > 1.0 && north.abs() < east * 0.2, "moved east: ({north}, {east})");
+    assert!(h.has("Reset to layout"), "the Place section offers a reset");
+    h.click("Reset to layout");
+    assert!(h.app.tpl_seats[0].custom_place.is_none());
+
+    // The formation view has its own reset while anything is hand-placed,
+    // and the selected unit can go back on its own. Both undo.
+    assert!(!h.has("Reset formation (1)"));
+    h.drag(from, from + Vec2::new(60.0, 0.0));
+    assert!(h.app.tpl_seats[0].custom_place.is_some());
+    h.click("Reset formation (1)");
+    assert!(h.app.tpl_seats[0].custom_place.is_none());
+    assert!(!h.has("Reset formation (1)"), "gone once nothing is moved");
+    h.key_with(Key::Z, CTRL);
+    assert!(h.app.tpl_seats[0].custom_place.is_some(), "Ctrl Z puts it back");
+    h.app.tpl_select = Some(super::builder::TplSelect::Seat(0));
+    h.settle();
+    h.click("Back to layout");
+    assert!(h.app.tpl_seats[0].custom_place.is_none());
+
+    // Picking another Layout lays out hand-placed units in it too.
+    h.drag(from, from + Vec2::new(60.0, 0.0));
+    assert!(h.app.tpl_seats[0].custom_place.is_some());
+    let before = h.app.tpl_place_layout;
+    let other = crate::template::PlaceLayout::ALL
+        .into_iter()
+        .find(|l| *l != before)
+        .unwrap();
+    // The Layout combo sits on the Layout row of Placement & Checkzones.
+    let rows: Vec<f32> = h.all("Layout").iter().map(|n| n.rect.center().y).collect();
+    let combo = h
+        .nodes
+        .iter()
+        .filter(|n| n.role == Role::ComboBox)
+        .find(|n| rows.iter().any(|y| (n.rect.center().y - y).abs() < 8.0))
+        .cloned()
+        .expect("Layout combo");
+    h.click_at(combo.rect.center());
+    let item = h
+        .all(other.label())
+        .into_iter()
+        .last()
+        .unwrap_or_else(|| panic!("{} not in {:?}", other.label(), h.labels()));
+    h.click_at(item.rect.center());
+    assert!(h.app.tpl_place_layout == other, "{:?}", h.labels());
+    assert!(h.app.tpl_seats[0].custom_place.is_none());
+    h.key_with(Key::Z, CTRL);
+    assert!(h.app.tpl_place_layout == before, "Ctrl Z brings the old layout back");
+    assert!(h.app.tpl_seats[0].custom_place.is_some(), "and the hand place");
+}
+
+#[test]
+fn forces_cards_set_recce_and_choke_points() {
+    let mut h = Harness::new("recce_choke");
+    h.app.terrain_apply = false;
+    // DPRK holds everything north of x = 130 km; the box is around the
+    // choke point Erik built south of Sariwon.
+    h.app.custom_front_xz = vec![(130_000.0, 0.0), (130_000.0, 499_200.0)];
+    h.app.front_aabb =
+        crate::mapclip::WorldAabb::from_corners(125_000.0, 200_000.0, 185_000.0, 265_000.0);
+    h.tab("Forces");
+    dialog::answer(vec![
+        repo("TemplateExamples/Recce/RecceCP.Group"),
+        repo("TemplateExamples/Recce/RecceTrucks.Group"),
+    ]);
+    h.click("Load units…");
+    assert_eq!(h.app.map_armies.len(), 2, "{}", h.status());
+    let cp = &h.app.map_armies[0];
+    assert!(cp.recce && cp.choke, "the hand-built choke point comes in ticked");
+    assert!(h.app.map_armies[1].recce && !h.app.map_armies[1].choke);
+
+    // The choke point sits on a bridge approach on the DPRK side.
+    let spot = &cp.ground.as_ref().expect("placed").spots[0];
+    let site = crate::chokepoint::nearest_site(spot.x, spot.z).unwrap();
+    let anchor = site.anchor();
+    assert!((anchor.0 - spot.x).hypot(anchor.1 - spot.z) < 1.0);
+    assert!(spot.x > 130_000.0, "north of the front");
+
+    // Recce, Choke point and Reload position share one row inside the card.
+    let by_row = |mut v: Vec<Node>| {
+        v.sort_by(|a, b| a.rect.top().total_cmp(&b.rect.top()));
+        v
+    };
+    let recce = by_row(h.all("Recce"));
+    let choke = by_row(h.all("Choke point"));
+    let reload = by_row(h.all("Reload position"));
+    assert_eq!((recce.len(), choke.len(), reload.len()), (2, 2, 2), "{:?}", h.labels());
+    for ((r, c), b) in recce.iter().zip(&choke).zip(&reload) {
+        assert!((r.rect.center().y - b.rect.center().y).abs() < 4.0, "{:?} {:?} {:?}", r.rect, c.rect, b.rect);
+        assert!((c.rect.center().y - b.rect.center().y).abs() < 4.0);
+        assert!(r.rect.right() <= c.rect.left() && c.rect.right() <= b.rect.left());
+        assert!(b.rect.height() >= 28.0 && b.rect.width() >= 100.0, "{:?}", b.rect);
+    }
+
+    // Untick Recce on the trucks: their old Recc logic goes, no new one.
+    h.click_at(recce[1].rect.center());
+    assert!(!h.app.map_armies[1].recce);
+    let built = h.app.build_base_map().expect("base map");
+    assert_eq!(built.text.matches("Name = \"Recce\";").count(), 1);
+    assert_eq!(built.text.matches("Name = \"Choke Point\";").count(), 1);
+    assert!(!built.text.contains("Trigger Recce Check Zone"), "old Recc stripped");
+    assert!(built.text.contains("PlaneCoalitions = [2];"), "NATO spots the DPRK group");
+    assert!(!built.text.contains("19000000"), "no placeholder text ids left");
+    let eng = built.tables.get("eng").expect("english");
+    assert!(eng.contains_text("Recon: RecceCP spotted. It is marked on your map."));
+
+    // Load the base map back: the flags and the layout stay.
+    let file = h.out("Recce_BaseMap.Group");
+    std::fs::write(&file, &built.text).unwrap();
+    let entity = crate::parser::parse_group_file(&built.text).unwrap();
+    h.app.install_base_map(entity, &file).expect("load");
+    let back: Vec<(bool, bool)> = h.app.map_armies.iter().map(|a| (a.recce, a.choke)).collect();
+    assert!(back.contains(&(true, true)), "{back:?}");
+    let again = h.app.build_base_map().expect("base map");
+    let craters = |text: &str| {
+        text.lines()
+            .filter(|l| l.contains("crater_tnt"))
+            .count()
+    };
+    assert_eq!(craters(&again.text), craters(&built.text));
+    assert_eq!(again.text.matches("Name = \"Recce\";").count(), 1);
+}
+
+/// Grabbing a road column moves the trucks, not a waypoint that sits on
+/// top of them, and the move is one undo step in the map's history.
+#[test]
+fn map_road_column_drag_moves_the_trucks_and_undoes() {
+    let mut h = Harness::new("truck_drag");
+    h.app.terrain_apply = false;
+    h.app.front_aabb =
+        crate::mapclip::WorldAabb::from_corners(125_000.0, 200_000.0, 185_000.0, 265_000.0);
+    h.tab("Forces");
+    dialog::answer(vec![repo("TemplateExamples/GroundUnits/DropIns/DPRK Truck Run.Group")]);
+    h.click("Load units…");
+    assert_eq!(h.app.map_armies.len(), 1, "{}", h.status());
+    h.tab("Map");
+    h.wait_for_map();
+    let map = h.find("Korea map").rect;
+    let spot = |h: &Harness| h.app.map_armies[0].ground.as_ref().unwrap().spots[0].clone();
+    // Put the second hop right beside the lead truck, as the Zone IN
+    // straddle often does at this zoom.
+    let lead = spot(&h);
+    assert!(lead.network.is_some(), "a road column");
+    {
+        let s = &mut h.app.map_armies[0].ground.as_mut().unwrap().spots[0];
+        let net = s.network.as_mut().unwrap();
+        net.waypoints[1] = (lead.x + 150.0, lead.z);
+    }
+    h.settle();
+    let before = spot(&h);
+    let unit = h.app.map_screen_pos(map, before.x, before.z);
+    assert!(
+        h.app
+            .map_screen_pos(map, before.path_waypoints()[1].0, before.path_waypoints()[1].1)
+            .distance(unit)
+            < 2.0,
+        "the hop is under the truck"
+    );
+    h.drag(unit, unit + Vec2::new(24.0, 10.0));
+    let moved = spot(&h);
+    assert!(
+        (moved.x - before.x).hypot(moved.z - before.z) > 1_000.0,
+        "the trucks moved: ({:.0}, {:.0}) -> ({:.0}, {:.0})",
+        before.x,
+        before.z,
+        moved.x,
+        moved.z
+    );
+    assert_eq!(moved.path_waypoints(), before.path_waypoints(), "the hops stayed");
+    assert_eq!(h.app.undo_label().as_deref(), Some("Moved units"));
+
+    // An arrow after the move undoes first, then the move.
+    h.key(Key::Num4);
+    h.drag(map.center(), map.center() + Vec2::new(120.0, -60.0));
+    assert_eq!(h.app.attack_arrows.len(), 1);
+    h.key_with(Key::Z, CTRL);
+    assert!(h.app.attack_arrows.is_empty());
+    assert_eq!(spot(&h).x, moved.x, "the arrow undo leaves the trucks");
+    h.key_with(Key::Z, CTRL);
+    let back = spot(&h);
+    assert_eq!((back.x, back.z), (before.x, before.z), "Ctrl Z moved them back");
+    h.key_with(Key::Y, CTRL);
+    assert_eq!(spot(&h).x, moved.x, "Ctrl Y moves them again");
+}
+
+/// The eraser (key 7) removes what it touches; the palette clears arrows
+/// and the front. Each is one undo step.
+#[test]
+fn map_eraser_and_palette_clears_undo() {
+    let mut h = Harness::new("eraser");
+    h.tab("Map");
+    h.wait_for_map();
+    let map = h.find("Korea map").rect;
+    let c = map.center();
+    h.key(Key::Num4);
+    h.drag(c, c + Vec2::new(120.0, -60.0));
+    h.drag(c + Vec2::new(0.0, 40.0), c + Vec2::new(120.0, -20.0));
+    assert_eq!(h.app.attack_arrows.len(), 2);
+
+    h.key(Key::Num7);
+    assert!(h.app.map_drawing_mode == MapDrawingMode::Erase);
+    assert!(h.has("Eraser"), "the eraser is on the palette");
+    h.click_at(c + Vec2::new(60.0, -30.0));
+    assert_eq!(h.app.attack_arrows.len(), 1, "a click erases the arrow under it");
+    assert_eq!(h.app.undo_label().as_deref(), Some("Erased an arrow"));
+    h.key_with(Key::Z, CTRL);
+    assert_eq!(h.app.attack_arrows.len(), 2);
+
+    // One drag across both arrows: one step.
+    h.drag(c + Vec2::new(60.0, -70.0), c + Vec2::new(60.0, 40.0));
+    assert!(h.app.attack_arrows.is_empty(), "the drag erased both");
+    h.key_with(Key::Z, CTRL);
+    assert_eq!(h.app.attack_arrows.len(), 2, "one Ctrl Z brings both back");
+
+    // Objectives go too.
+    h.key(Key::Num5);
+    h.click_at(c + Vec2::new(-150.0, 80.0));
+    assert_eq!(h.app.east_objectives.len(), 1);
+    h.key(Key::Num7);
+    h.click_at(c + Vec2::new(-150.0, 80.0));
+    assert!(h.app.east_objectives.is_empty());
+
+    // Palette clears, beside the tools.
+    h.key(Key::Escape);
+    h.click("Clear all arrows");
+    assert!(h.app.attack_arrows.is_empty());
+    h.key_with(Key::Z, CTRL);
+    assert_eq!(h.app.attack_arrows.len(), 2);
+    assert!(!h.app.front_cleared);
+    h.click("Clear the front line");
+    assert!(h.app.front_cleared, "the front is cleared");
+    h.key_with(Key::Z, CTRL);
+    assert!(!h.app.front_cleared, "Ctrl Z brings it back");
+
+    // At the smallest window the palette still fits above Undo / Redo.
+    h.screen = Vec2::new(1280.0, 800.0);
+    h.settle();
+    let clear = h.find("Clear the front line").rect;
+    let redo = h.find("Redo: Cleared the front").rect;
+    let undo = h.find("Undo: Erased an objective").rect;
+    assert!(clear.bottom() <= redo.top().min(undo.top()), "{clear:?} runs into {redo:?}");
 }

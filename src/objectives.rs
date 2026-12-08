@@ -111,8 +111,13 @@ pub struct ObjectiveCluster {
 pub struct ObjectivePlan {
     pub groups: Vec<ObjectiveGroup>,
     pub clusters: Vec<ObjectiveCluster>,
+    /// Share of the map targets (clusters) each side must destroy.
     pub nato_pct: u32,
     pub dprk_pct: u32,
+    /// Share of the checked placed units each side must destroy. Units have
+    /// their own counter, so either goal completes the objective.
+    pub nato_unit_pct: u32,
+    pub dprk_unit_pct: u32,
     /// How many DPRK automatic fighters NATO must destroy. 0 leaves them out.
     pub nato_aircraft: u32,
     /// How many NATO automatic fighters DPRK must destroy. 0 leaves them out.
@@ -151,6 +156,14 @@ impl ObjectivePlan {
         .clamp(1, 100)
     }
 
+    fn unit_pct(&self, side: ObjectiveSide) -> u32 {
+        match side {
+            ObjectiveSide::Nato => self.nato_unit_pct,
+            ObjectiveSide::Dprk => self.dprk_unit_pct,
+        }
+        .clamp(1, 100)
+    }
+
     fn aircraft(&self, side: ObjectiveSide) -> u32 {
         match side {
             ObjectiveSide::Nato => self.nato_aircraft,
@@ -174,6 +187,8 @@ pub struct RecalledObjectives {
     pub dprk_picks: Vec<ObjectivePick>,
     pub nato_pct: u32,
     pub dprk_pct: u32,
+    pub nato_unit_pct: u32,
+    pub dprk_unit_pct: u32,
     pub nato_aircraft: u32,
     pub dprk_aircraft: u32,
     pub nato_mission: u32,
@@ -239,8 +254,11 @@ pub fn apply_objectives(
         return Vec::new();
     }
     let mut notes = Vec::new();
+    // Map targets and placed units count on separate counters.
     let mut nato = Vec::new();
     let mut dprk = Vec::new();
+    let mut nato_units = Vec::new();
+    let mut dprk_units = Vec::new();
     for group in &plan.groups {
         let Some(node) = root.find_by_name(&group.name) else {
             notes.push(format!("{} is not in this base map.", group.name));
@@ -252,8 +270,8 @@ pub fn apply_objectives(
             continue;
         }
         match group.score_for {
-            ObjectiveSide::Nato => nato.extend(ids),
-            ObjectiveSide::Dprk => dprk.extend(ids),
+            ObjectiveSide::Nato => nato_units.extend(ids),
+            ObjectiveSide::Dprk => dprk_units.extend(ids),
         }
     }
     for cluster in &plan.clusters {
@@ -274,6 +292,8 @@ pub fn apply_objectives(
     }
     dedup(&mut nato);
     dedup(&mut dprk);
+    dedup(&mut nato_units);
+    dedup(&mut dprk_units);
 
     let mut next = root.max_index().saturating_add(1);
     let mut lc = lc_start.max(1);
@@ -284,6 +304,10 @@ pub fn apply_objectives(
             ObjectiveSide::Nato => &nato,
             ObjectiveSide::Dprk => &dprk,
         };
+        let units = match side {
+            ObjectiveSide::Nato => &nato_units,
+            ObjectiveSide::Dprk => &dprk_units,
+        };
         let want_aircraft = plan.aircraft(side);
         let planes = if want_aircraft == 0 {
             Vec::new()
@@ -291,7 +315,7 @@ pub fn apply_objectives(
             fighter_plane_ids(root, side == ObjectiveSide::Nato)
         };
         let mission_ids = mission_planes(root, plan, side, &mut notes);
-        if objects.is_empty() && planes.is_empty() && mission_ids.is_empty() {
+        if objects.is_empty() && units.is_empty() && planes.is_empty() && mission_ids.is_empty() {
             if want_aircraft > 0 {
                 notes.push(format!(
                     "{} objective asks for {want_aircraft} aircraft and no automatic fighters are placed.",
@@ -308,16 +332,21 @@ pub fn apply_objectives(
             ));
         }
         let pct = plan.pct(side);
+        let unit_pct = plan.unit_pct(side);
         let want_mission = plan.mission_aircraft(side);
-        let need = if !objects.is_empty() {
-            destruction_count(objects.len(), pct)
+        let (need, text_pct) = if !objects.is_empty() {
+            (destruction_count(objects.len(), pct), pct)
+        } else if !units.is_empty() {
+            (destruction_count(units.len(), unit_pct), unit_pct)
         } else if want_aircraft > 0 {
-            want_aircraft
+            (want_aircraft, pct)
         } else {
-            want_mission.max(1)
+            (want_mission.max(1), pct)
         };
         let anchor_ids = if !objects.is_empty() {
             objects.as_slice()
+        } else if !units.is_empty() {
+            units.as_slice()
         } else if !planes.is_empty() {
             planes.as_slice()
         } else {
@@ -349,9 +378,24 @@ pub fn apply_objectives(
             logic.push(counter_mcu(
                 &format!("{pct}% required"),
                 counter,
-                need,
+                destruction_count(objects.len(), pct),
                 x,
                 z,
+                delay,
+            ));
+        }
+        if !units.is_empty() {
+            let counter = next;
+            next += 1;
+            for id in units {
+                wire_object(root, *id, counter, &mut next);
+            }
+            logic.push(counter_mcu(
+                &format!("Units {unit_pct}% required"),
+                counter,
+                destruction_count(units.len(), unit_pct),
+                x,
+                z - 60.0,
                 delay,
             ));
         }
@@ -391,7 +435,8 @@ pub fn apply_objectives(
             z + 20.0,
             &[subtitle, next_mission, success, failure],
         ));
-        let (name_id, desc_id, text_id) = push_success_text(locale, &mut lc, side, need, pct);
+        let (name_id, desc_id, text_id) =
+            push_success_text(locale, &mut lc, side, need, text_pct);
         logic.push(subtitle_mcu(side, subtitle, x, z + 40.0, text_id));
         logic.push(later_timer(next_mission, x, z + 60.0, end));
         logic.push(mission_objective(
@@ -442,6 +487,8 @@ pub fn recall_objectives(root: &Il2Entity) -> Option<RecalledObjectives> {
         dprk_picks: Vec::new(),
         nato_pct: 33,
         dprk_pct: 33,
+        nato_unit_pct: 33,
+        dprk_unit_pct: 33,
         nato_aircraft: 0,
         dprk_aircraft: 0,
         nato_mission: 0,
@@ -489,10 +536,14 @@ pub fn recall_objectives(root: &Il2Entity) -> Option<RecalledObjectives> {
             }
             continue;
         }
-        let pct = percent_from_name(counter.name().unwrap_or("")).unwrap_or(33);
-        match side {
-            ObjectiveSide::Nato => recalled.nato_pct = pct,
-            ObjectiveSide::Dprk => recalled.dprk_pct = pct,
+        let pct = percent_from_name(counter_name).unwrap_or(33);
+        // "Units 40% required" is the placed-unit counter; "40% required" the
+        // map targets (older files held both on it).
+        match (side, counter_name.starts_with("Units ")) {
+            (ObjectiveSide::Nato, true) => recalled.nato_unit_pct = pct,
+            (ObjectiveSide::Dprk, true) => recalled.dprk_unit_pct = pct,
+            (ObjectiveSide::Nato, false) => recalled.nato_pct = pct,
+            (ObjectiveSide::Dprk, false) => recalled.dprk_pct = pct,
         }
         let mut units = Vec::new();
         let mut refs: Vec<(f64, f64, String)> = Vec::new();
@@ -1355,6 +1406,8 @@ mod tests {
             clusters: Vec::new(),
             nato_pct: 50,
             dprk_pct: 33,
+            nato_unit_pct: 50,
+            dprk_unit_pct: 33,
             nato_aircraft: 0,
             dprk_aircraft: 0,
             nato_mission: 0,
@@ -1395,7 +1448,7 @@ mod tests {
         assert_eq!(counter.block_type, "MCU_Counter");
         assert_eq!(counter.property("Counter"), Some("1"));
         assert_eq!(counter.property("Dropcount"), Some("0"));
-        assert_eq!(counter.name(), Some("50% required"));
+        assert_eq!(counter.name(), Some("Units 50% required"));
         let delay = find_by_index(&root, counter.targets[0]).unwrap();
         assert_eq!(delay.name(), Some("delay timer"));
         assert_eq!(delay.property("Time"), Some("5"));
@@ -1451,6 +1504,8 @@ mod tests {
             }],
             nato_pct: 33,
             dprk_pct: 33,
+            nato_unit_pct: 33,
+            dprk_unit_pct: 33,
             nato_aircraft: 0,
             dprk_aircraft: 0,
             nato_mission: 0,
@@ -1524,6 +1579,8 @@ mod tests {
             }],
             nato_pct: 33,
             dprk_pct: 33,
+            nato_unit_pct: 33,
+            dprk_unit_pct: 33,
             nato_aircraft: 0,
             dprk_aircraft: 0,
             nato_mission: 0,
@@ -1556,6 +1613,8 @@ mod tests {
                 clusters: Vec::new(),
                 nato_pct: 33,
                 dprk_pct: 33,
+                nato_unit_pct: 33,
+                dprk_unit_pct: 33,
                 nato_aircraft: 0,
                 dprk_aircraft: 0,
             nato_mission: 0,
@@ -1585,6 +1644,8 @@ mod tests {
             clusters: Vec::new(),
             nato_pct: 33,
             dprk_pct: 33,
+            nato_unit_pct: 33,
+            dprk_unit_pct: 33,
             nato_aircraft: 0,
             dprk_aircraft: 0,
             nato_mission: 0,
@@ -1635,6 +1696,8 @@ mod tests {
             clusters: Vec::new(),
             nato_pct: 33,
             dprk_pct: 33,
+            nato_unit_pct: 33,
+            dprk_unit_pct: 33,
             nato_aircraft: 0,
             dprk_aircraft: 0,
             nato_mission: 0,
@@ -1689,6 +1752,8 @@ mod tests {
             clusters: Vec::new(),
             nato_pct: 40,
             dprk_pct: 33,
+            nato_unit_pct: 40,
+            dprk_unit_pct: 33,
             nato_aircraft: 0,
             dprk_aircraft: 0,
             nato_mission: 0,
@@ -1735,6 +1800,8 @@ mod tests {
             clusters: Vec::new(),
             nato_pct: 100,
             dprk_pct: 33,
+            nato_unit_pct: 100,
+            dprk_unit_pct: 33,
             nato_aircraft: 0,
             dprk_aircraft: 0,
             nato_mission: 0,
@@ -1751,8 +1818,60 @@ mod tests {
             .unwrap();
         assert_eq!(counter.property("Counter"), Some("1"));
         let recalled = recall_objectives(&root).unwrap();
-        assert_eq!(recalled.nato_pct, 100);
+        assert_eq!(recalled.nato_unit_pct, 100, "units have their own counter");
         assert_eq!(recalled.groups, vec!["Eastern Tanks".to_string()]);
+    }
+
+    #[test]
+    fn units_and_map_targets_count_on_separate_counters() {
+        let tanks = group(
+            "Eastern Tanks",
+            2,
+            vec![
+                vehicle(3, 5000.0, 2000.0, "501"),
+                vehicle(4, 5100.0, 2000.0, "501"),
+            ],
+        );
+        let bridge = group("Bridges", 5, vec![block(6, 1000.0, 2000.0, "0")]);
+        let refs = group("Reference groups", 9, vec![bridge]);
+        let mut root = Il2Entity::new("Group");
+        root.index = Some(1);
+        root.children = vec![tanks, refs];
+        let plan = ObjectivePlan {
+            groups: vec![ObjectiveGroup {
+                name: "Eastern Tanks".into(),
+                score_for: ObjectiveSide::Nato,
+            }],
+            clusters: vec![ObjectiveCluster {
+                x: 1000.0,
+                z: 2000.0,
+                score_for: ObjectiveSide::Nato,
+                positions: vec![(1000.0, 2000.0)],
+            }],
+            nato_pct: 40,
+            dprk_pct: 33,
+            nato_unit_pct: 75,
+            dprk_unit_pct: 33,
+            nato_aircraft: 0,
+            dprk_aircraft: 0,
+            nato_mission: 0,
+            dprk_mission: 0,
+            flights: Vec::new(),
+        };
+        apply_objectives(&mut root, &mut LocaleTable::default(), &plan, 10);
+        let names: Vec<String> = root
+            .find_by_name("Objectives")
+            .unwrap()
+            .children
+            .iter()
+            .filter(|child| child.block_type == "MCU_Counter")
+            .filter_map(|child| child.name().map(str::to_string))
+            .collect();
+        assert!(names.contains(&"40% required".to_string()), "{names:?}");
+        assert!(names.contains(&"Units 75% required".to_string()), "{names:?}");
+        let recalled = recall_objectives(&root).unwrap();
+        assert_eq!((recalled.nato_pct, recalled.nato_unit_pct), (40, 75));
+        assert!(!recalled.nato_picks.is_empty(), "the map target comes back");
     }
 
     #[test]

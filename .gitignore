@@ -7,3 +7,6 @@
 /References/HeightGrid/
 /References/Korea Map Aux/
 /References/MapCapture/
+
+# Python bytecode
+__pycache__/

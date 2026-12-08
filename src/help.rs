@@ -363,7 +363,7 @@ mod tests {
             "Ctrl O",
             "Ctrl Z",
             "Ctrl Y",
-            "Ctrl 1–6",
+            "Ctrl 1–4",
             "F1",
             "Esc",
             "Enter",

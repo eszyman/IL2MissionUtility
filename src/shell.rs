@@ -17,7 +17,7 @@ use eframe::egui::{
 use crate::theme::{bold_family, c, heading_family};
 
 // ── Sizes (px) ──────────────────────────────────────────────────────────────
-pub const RAIL_W: f32 = 172.0;
+pub const RAIL_W: f32 = 200.0;
 pub const HEADER_H: f32 = 54.0;
 pub const STATUS_H: f32 = 30.0;
 pub const TOOL_PALETTE_W: f32 = 56.0;
@@ -506,7 +506,11 @@ pub fn tool_button(
             );
         }
     }
-    resp.on_hover_text(format!("{tooltip}  ({key})"))
+    if key.is_empty() {
+        resp.on_hover_text(tooltip)
+    } else {
+        resp.on_hover_text(format!("{tooltip}  ({key})"))
+    }
 }
 
 /// Line icons for the map tool palette (mockup 2f), drawn with the painter
@@ -520,6 +524,12 @@ pub enum ToolIcon {
     Objective,
     /// An air start from the Airfield bank: a small aircraft.
     AirStart,
+    /// Map eraser: removes the drawing under the pointer.
+    Eraser,
+    /// Clear every attack arrow: the arrow with a cross.
+    ClearArrows,
+    /// Clear the front line: the front squiggle with a cross.
+    ClearFront,
     Undo,
     Redo,
 }
@@ -620,6 +630,33 @@ pub(crate) fn tool_icon_paths(icon: ToolIcon) -> Vec<(Vec<Pos2>, bool)> {
             (vec![p(8.0, 10.0), p(16.0, 14.0)], false),
             (vec![p(14.0, 8.0), p(18.0, 6.0), p(16.0, 10.0)], false),
         ],
+        // A tilted eraser block over a base line.
+        ToolIcon::Eraser => vec![
+            (
+                vec![p(9.0, 19.0), p(3.5, 13.5), p(13.0, 4.0), p(20.5, 11.5), p(13.0, 19.0)],
+                true,
+            ),
+            (vec![p(8.0, 9.0), p(15.0, 16.0)], false),
+            (vec![p(9.0, 19.0), p(21.0, 19.0)], false),
+        ],
+        // The attack arrow, small, with a cross at the bottom right.
+        ToolIcon::ClearArrows => vec![
+            (vec![p(3.0, 15.0), p(13.0, 5.0)], false),
+            (vec![p(7.0, 5.0), p(13.0, 5.0), p(13.0, 11.0)], false),
+            (vec![p(14.0, 14.0), p(21.0, 21.0)], false),
+            (vec![p(21.0, 14.0), p(14.0, 21.0)], false),
+        ],
+        // The front squiggle, with a cross at the bottom right.
+        ToolIcon::ClearFront => {
+            let mut pts = vec![p(2.0, 12.0)];
+            cubic(&mut pts, p(2.0, 12.0), p(4.0, 7.0), p(7.0, 13.0), p(10.0, 9.0));
+            cubic(&mut pts, p(10.0, 9.0), p(13.0, 5.0), p(15.0, 7.0), p(17.0, 4.0));
+            vec![
+                (pts, false),
+                (vec![p(14.0, 14.0), p(21.0, 21.0)], false),
+                (vec![p(21.0, 14.0), p(14.0, 21.0)], false),
+            ]
+        }
         // M9 14L4 9l5-5M4 9h11a5 5 0 010 10h-4
         ToolIcon::Undo => {
             let mut tail = vec![p(4.0, 9.0)];
@@ -862,16 +899,24 @@ pub struct RailClick {
     pub reset: bool,
 }
 
-/// Left mode rail. Help and Reset all sit at the bottom of the rail.
-pub fn mode_rail(ui: &mut Ui, labels: &[&str], selected: &mut usize) -> RailClick {
+/// Left rail: the navigation tree. Top-level items are numbered (Ctrl 1–4)
+/// and children are indented under them, with a guide line down the left of
+/// each group. Every item is always shown. Help and Reset all sit at the
+/// bottom of the rail.
+pub fn nav_tree(ui: &mut Ui, items: &[(&str, u8)], selected: &mut usize) -> RailClick {
     let mut help = false;
     let mut reset = false;
     ui.add_space(14.0);
     ui.label(RichText::new("IL-2 GROUP\nGENERATOR").font(FontId::new(17.0, heading_family())));
-    ui.add_space(12.0);
-    for (i, label) in labels.iter().enumerate() {
-        let (rect, resp) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
+    ui.add_space(10.0);
+    let mut top = 0usize;
+    for (i, (label, depth)) in items.iter().enumerate() {
+        let depth = *depth;
+        let h = if depth == 0 { ROW_H } else { 28.0 };
+        if depth == 0 && i > 0 {
+            ui.add_space(4.0);
+        }
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), h), Sense::click());
         let sel = *selected == i;
         resp.widget_info(|| {
             egui::WidgetInfo::selected(egui::WidgetType::Button, true, sel, *label)
@@ -882,22 +927,50 @@ pub fn mode_rail(ui: &mut Ui, labels: &[&str], selected: &mut usize) -> RailClic
         } else if resp.hovered() {
             p.rect_filled(rect, 0.0, c::ACCENT_100);
         }
-        let idx_color = if sel { c::ACCENT_800 } else { c::NEUTRAL_600 };
         let fg = if sel { c::ACCENT_900 } else { c::TEXT };
-        let family = if sel {
+        let family = if sel || depth == 0 {
             bold_family()
         } else {
             egui::FontFamily::Proportional
         };
-        p.text(
-            rect.left_center() + Vec2::new(8.0, 0.0),
-            Align2::LEFT_CENTER,
-            format!("{:02}", i + 1),
-            FontId::monospace(12.0),
-            idx_color,
-        );
-        p.text(
-            rect.left_center() + Vec2::new(34.0, 0.0),
+        let indent = 14.0 * f32::from(depth);
+        if depth == 0 {
+            top += 1;
+            p.text(
+                rect.left_center() + Vec2::new(8.0, 0.0),
+                Align2::LEFT_CENTER,
+                format!("{top:02}"),
+                FontId::monospace(12.0),
+                if sel { c::ACCENT_800 } else { c::NEUTRAL_600 },
+            );
+        } else {
+            // Guide lines: one per level, from the parent down to its last
+            // child, with a tick into this row.
+            let guide = Stroke::new(1.0_f32, c::NEUTRAL_400);
+            for level in 1..=depth {
+                let x = rect.left() + 20.0 + 14.0 * f32::from(level - 1);
+                let continues = items[i + 1..]
+                    .iter()
+                    .take_while(|(_, d)| *d >= level)
+                    .any(|(_, d)| *d == level);
+                if level < depth {
+                    if continues {
+                        p.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], guide);
+                    }
+                    continue;
+                }
+                p.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.center().y)], guide);
+                p.line_segment(
+                    [Pos2::new(x, rect.center().y), Pos2::new(x + 8.0, rect.center().y)],
+                    guide,
+                );
+                if continues {
+                    p.line_segment([Pos2::new(x, rect.center().y), Pos2::new(x, rect.bottom())], guide);
+                }
+            }
+        }
+        p.with_clip_rect(rect).text(
+            rect.left_center() + Vec2::new(34.0 + indent, 0.0),
             Align2::LEFT_CENTER,
             *label,
             FontId::new(13.0, family),
@@ -906,11 +979,13 @@ pub fn mode_rail(ui: &mut Ui, labels: &[&str], selected: &mut usize) -> RailClic
         if resp.clicked() {
             *selected = i;
         }
-        resp.on_hover_text(format!("Ctrl {}", i + 1));
+        if depth == 0 {
+            resp.on_hover_text(format!("Ctrl {top}"));
+        }
     }
     ui.add_space(4.0);
     ui.label(
-        RichText::new(format!("Ctrl 1–{}", labels.len()))
+        RichText::new(format!("Ctrl 1–{top}"))
             .small()
             .color(c::NEUTRAL_700),
     );
@@ -918,7 +993,7 @@ pub fn mode_rail(ui: &mut Ui, labels: &[&str], selected: &mut usize) -> RailClic
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             if link(ui, "Help")
-                .on_hover_text("Help for this tab  (F1)")
+                .on_hover_text("Help for this page  (F1)")
                 .clicked()
             {
                 help = true;
@@ -932,7 +1007,7 @@ pub fn mode_rail(ui: &mut Ui, labels: &[&str], selected: &mut usize) -> RailClic
                 egui::Button::new("Reset all"),
             )
             .on_hover_text(
-                "Clear the template, map, missions, airfields, and every other setting.",
+                "Clear the units, map, missions, airfields, and everything set for this mission. Settings are kept.",
             )
             .clicked()
         {
@@ -1215,8 +1290,9 @@ pub fn read_shortcuts(ctx: &egui::Context, map_active: bool) -> Shortcuts {
         s.help = i.consume_key(Modifiers::NONE, Key::F1);
         // Not consumed: egui's own popups, combo boxes and text edits also close on Esc.
         s.escape = i.key_pressed(Key::Escape);
-        // Ctrl 1–6 follow the rail: Map, Template, Army, Mission Tasking,
-        // Airfields, Mission. Bare 1–6 stay map tools, and only while the map is up.
+        // Ctrl 1–4 follow the rail's top items: Map, Forces, Mission Tasking,
+        // Mission (5–6 do nothing). Bare 1–7 stay map tools, and only while
+        // the map is up.
         let nums = [
             Key::Num1,
             Key::Num2,
@@ -1237,6 +1313,7 @@ pub fn read_shortcuts(ctx: &egui::Context, map_active: bool) -> Shortcuts {
             Key::Num4,
             Key::Num5,
             Key::Num6,
+            Key::Num7,
         ];
         if map_active && !typing {
             for (n, k) in tools.iter().enumerate() {

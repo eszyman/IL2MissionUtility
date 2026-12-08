@@ -1,0 +1,1656 @@
+Group
+{
+  Index = 75;
+  Name = "Radar_AirSupport_Test";
+  Desc = "";
+  Group
+  {
+    Index = 76;
+    Name = "US radar AN-TPS-1C test";
+    Desc = "";
+    Vehicle
+    {
+      Name = "US radar AN/TPS-1C";
+      Index = 1;
+      LinkTrId = 2;
+      XPos = 105412.391;
+      YPos = 381.018;
+      ZPos = 262212.594;
+      XOri = 0;
+      YOri = 181.27;
+      ZOri = 0;
+      Script = "LuaScripts\WorldObjects\fixedobjects\antps1c.txt";
+      Model = "graphics\fixedobjects\antps1c\antps1c.mgm";
+      Desc = "";
+      Country = 601;
+      NumberInFormation = 0;
+      Vulnerable = 1;
+      Engageable = 1;
+      LimitAmmo = 1;
+      AILevel = 3;
+      DamageReport = 50;
+      DamageThreshold = 1;
+      DeleteAfterDeath = 0;
+      CoopStart = 0;
+      Spotter = -1;
+      BeaconChannel = 0;
+      Callsign = 0;
+      PayloadId = 0;
+      ModMask = 1;
+      Fuel = 1;
+      Callnum = 0;
+      Skin = "";
+      BotSkin = "";
+      RepairTimeMultiplier = 0;
+      RehealTimeMultiplier = 0;
+      RearmTimeMultiplier = 0;
+      RefuelTimeMultiplier = 0;
+      MaintenanceRadius = 10;
+      TCode = "";
+      TCodeColor = "";
+      TrailerAtStart = 1;
+      PinToTerrain = 1;
+    }
+
+
+    MCU_TR_Entity
+    {
+      Index = 2;
+      Name = "Vehicle entity";
+      Desc = "";
+      Targets = [];
+      Objects = [];
+      XPos = 105412.391;
+      YPos = 381.218;
+      ZPos = 262212.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Enabled = 1;
+      MisObjID = 1;
+      OnEvents
+      {
+        OnEvent
+        {
+          Type = 85;
+          TarId = 6;
+        }
+        OnEvent
+        {
+          Type = 13;
+          TarId = 33;
+        }
+      }
+    }
+
+
+    MCU_TR_MissionBegin
+    {
+      Index = 3;
+      Name = "Translator Mission Begin";
+      Desc = "";
+      Targets = [4];
+      Objects = [];
+      XPos = 106012.391;
+      YPos = 0.000;
+      ZPos = 262612.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Enabled = 1;
+    }
+
+
+    MCU_Timer
+    {
+      Index = 4;
+      Name = "Busy reply off at start";
+      Desc = "";
+      Targets = [5];
+      Objects = [];
+      XPos = 106012.391;
+      YPos = 0.000;
+      ZPos = 262772.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 1;
+      Random = 100;
+    }
+
+
+    MCU_Deactivate
+    {
+      Index = 5;
+      Name = "Deactivate busy reply";
+      Desc = "";
+      Targets = [21];
+      Objects = [];
+      XPos = 106012.391;
+      YPos = 0.000;
+      ZPos = 262932.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+
+    MCU_Timer
+    {
+      Index = 6;
+      Name = "RADAR: air support request (event 85)";
+      Desc = "";
+      Targets = [7,8,21];
+      Objects = [];
+      XPos = 105892.391;
+      YPos = 0.000;
+      ZPos = 262612.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0;
+      Random = 100;
+    }
+
+
+    MCU_TR_Subtitle
+    {
+      Index = 7;
+      Name = "TEST: request received";
+      Desc = "";
+      Targets = [];
+      Objects = [];
+      XPos = 105892.391;
+      YPos = 0.000;
+      ZPos = 262772.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Enabled = 1;
+      SubtitleInfo
+      {
+        Duration = 10;
+        FontSize = 24;
+        HAlign = 1;
+        VAlign = 1;
+        RColor = 0;
+        GColor = 120;
+        BColor = 150;
+        LCText = 1;
+      }
+      
+      Coalitions = [2];
+    }
+
+
+    MCU_Timer
+    {
+      Index = 8;
+      Name = "Request gate";
+      Desc = "";
+      Targets = [9];
+      Objects = [];
+      XPos = 105772.391;
+      YPos = 0.000;
+      ZPos = 262612.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0;
+      Random = 100;
+    }
+
+
+    MCU_Timer
+    {
+      Index = 9;
+      Name = "Check friendlies";
+      Desc = "";
+      Targets = [10,11];
+      Objects = [];
+      XPos = 105772.391;
+      YPos = 0.000;
+      ZPos = 262772.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0;
+      Random = 100;
+    }
+
+
+    MCU_Activate
+    {
+      Index = 10;
+      Name = "Activate zone check";
+      Desc = "";
+      Targets = [12];
+      Objects = [];
+      XPos = 105772.391;
+      YPos = 0.000;
+      ZPos = 262932.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+
+    MCU_Timer
+    {
+      Index = 11;
+      Name = "Run zone check";
+      Desc = "";
+      Targets = [12,14];
+      Objects = [];
+      XPos = 105772.391;
+      YPos = 0.000;
+      ZPos = 263092.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.25;
+      Random = 100;
+    }
+
+
+    MCU_CheckZone
+    {
+      Index = 12;
+      Name = "Friendly plane within 30 km";
+      Desc = "";
+      Targets = [13,18,17];
+      Objects = [];
+      XPos = 105772.391;
+      YPos = 0.000;
+      ZPos = 263252.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Zone = 30000;
+      Cylinder = 1;
+      Closer = 1;
+      PlaneCoalitions = [2];
+    }
+
+
+    MCU_Deactivate
+    {
+      Index = 13;
+      Name = "Deactivate zone check";
+      Desc = "";
+      Targets = [12];
+      Objects = [];
+      XPos = 105772.391;
+      YPos = 0.000;
+      ZPos = 263412.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+
+    MCU_Timer
+    {
+      Index = 14;
+      Name = "No answer after 12 s";
+      Desc = "";
+      Targets = [13,15];
+      Objects = [];
+      XPos = 105652.391;
+      YPos = 0.000;
+      ZPos = 263252.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 12;
+      Random = 100;
+    }
+
+
+    MCU_Timer
+    {
+      Index = 15;
+      Name = "Deny";
+      Desc = "";
+      Targets = [16];
+      Objects = [];
+      XPos = 105652.391;
+      YPos = 0.000;
+      ZPos = 263412.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 3;
+      Random = 100;
+    }
+
+
+    MCU_TR_Subtitle
+    {
+      Index = 16;
+      Name = "REQUEST DENIED";
+      Desc = "";
+      Targets = [];
+      Objects = [];
+      XPos = 105652.391;
+      YPos = 0.000;
+      ZPos = 263572.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Enabled = 1;
+      SubtitleInfo
+      {
+        Duration = 10;
+        FontSize = 24;
+        HAlign = 1;
+        VAlign = 1;
+        RColor = 0;
+        GColor = 120;
+        BColor = 150;
+        LCText = 3;
+      }
+      
+      Coalitions = [2];
+    }
+
+
+    MCU_Deactivate
+    {
+      Index = 17;
+      Name = "Cancel deny";
+      Desc = "";
+      Targets = [14];
+      Objects = [];
+      XPos = 105892.391;
+      YPos = 0.000;
+      ZPos = 263412.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+
+    MCU_Counter
+    {
+      Index = 18;
+      Name = "Launch once";
+      Desc = "";
+      Targets = [19,20,25,23];
+      Objects = [];
+      XPos = 105532.391;
+      YPos = 0.000;
+      ZPos = 263412.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Counter = 1;
+      Dropcount = 0;
+    }
+
+
+    MCU_Deactivate
+    {
+      Index = 19;
+      Name = "Close request gate";
+      Desc = "";
+      Targets = [8];
+      Objects = [];
+      XPos = 105532.391;
+      YPos = 0.000;
+      ZPos = 263572.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+
+    MCU_Activate
+    {
+      Index = 20;
+      Name = "Busy reply on";
+      Desc = "";
+      Targets = [21];
+      Objects = [];
+      XPos = 105532.391;
+      YPos = 0.000;
+      ZPos = 263732.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+
+    MCU_Timer
+    {
+      Index = 21;
+      Name = "Busy reply";
+      Desc = "";
+      Targets = [22];
+      Objects = [];
+      XPos = 105412.391;
+      YPos = 0.000;
+      ZPos = 262772.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 3;
+      Random = 100;
+    }
+
+
+    MCU_TR_Subtitle
+    {
+      Index = 22;
+      Name = "Already dispatched";
+      Desc = "";
+      Targets = [];
+      Objects = [];
+      XPos = 105412.391;
+      YPos = 0.000;
+      ZPos = 262932.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Enabled = 1;
+      SubtitleInfo
+      {
+        Duration = 10;
+        FontSize = 24;
+        HAlign = 1;
+        VAlign = 1;
+        RColor = 0;
+        GColor = 120;
+        BColor = 150;
+        LCText = 4;
+      }
+      
+      Coalitions = [2];
+    }
+
+
+    MCU_Timer
+    {
+      Index = 23;
+      Name = "Accept";
+      Desc = "";
+      Targets = [24];
+      Objects = [];
+      XPos = 105412.391;
+      YPos = 0.000;
+      ZPos = 263572.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 3;
+      Random = 100;
+    }
+
+
+    MCU_TR_Subtitle
+    {
+      Index = 24;
+      Name = "REQUEST ACCEPTED";
+      Desc = "";
+      Targets = [];
+      Objects = [];
+      XPos = 105412.391;
+      YPos = 0.000;
+      ZPos = 263732.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Enabled = 1;
+      SubtitleInfo
+      {
+        Duration = 10;
+        FontSize = 24;
+        HAlign = 1;
+        VAlign = 1;
+        RColor = 0;
+        GColor = 120;
+        BColor = 150;
+        LCText = 2;
+      }
+      
+      Coalitions = [2];
+    }
+
+
+    MCU_Timer
+    {
+      Index = 25;
+      Name = "Launch fighters";
+      Desc = "";
+      Targets = [26,27,30];
+      Objects = [];
+      XPos = 105292.391;
+      YPos = 0.000;
+      ZPos = 263412.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.25;
+      Random = 100;
+    }
+
+
+    MCU_Activate
+    {
+      Index = 26;
+      Name = "Activate fighters";
+      Desc = "";
+      Targets = [];
+      Objects = [35,37];
+      XPos = 105292.391;
+      YPos = 0.000;
+      ZPos = 263572.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+
+    MCU_Timer
+    {
+      Index = 27;
+      Name = "Fly to radar";
+      Desc = "";
+      Targets = [28];
+      Objects = [];
+      XPos = 105292.391;
+      YPos = 0.000;
+      ZPos = 263732.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 2;
+      Random = 100;
+    }
+
+
+    MCU_Waypoint
+    {
+      Index = 28;
+      Name = "Support area";
+      Desc = "";
+      Targets = [29];
+      Objects = [35];
+      XPos = 105412.391;
+      YPos = 4000.000;
+      ZPos = 262212.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Area = 5000;
+      Speed = 750;
+      Priority = 1;
+    }
+
+
+    MCU_CMD_AttackArea
+    {
+      Index = 29;
+      Name = "Defend radar area (air)";
+      Desc = "";
+      Targets = [];
+      Objects = [35];
+      XPos = 105712.391;
+      YPos = 4000.000;
+      ZPos = 262212.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      AttackGround = 0;
+      AttackAir = 1;
+      AttackGTargets = 0;
+      AttackArea = 10000;
+      Time = 600;
+      Priority = 1;
+    }
+
+
+    MCU_Timer
+    {
+      Index = 30;
+      Name = "Leave after 15 min";
+      Desc = "";
+      Targets = [31,32];
+      Objects = [];
+      XPos = 105292.391;
+      YPos = 0.000;
+      ZPos = 263892.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 900;
+      Random = 100;
+    }
+
+
+    MCU_TR_Subtitle
+    {
+      Index = 31;
+      Name = "Support leaving";
+      Desc = "";
+      Targets = [];
+      Objects = [];
+      XPos = 105292.391;
+      YPos = 0.000;
+      ZPos = 264052.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Enabled = 1;
+      SubtitleInfo
+      {
+        Duration = 10;
+        FontSize = 24;
+        HAlign = 1;
+        VAlign = 1;
+        RColor = 0;
+        GColor = 120;
+        BColor = 150;
+        LCText = 5;
+      }
+      
+      Coalitions = [2];
+    }
+
+
+    MCU_Delete
+    {
+      Index = 32;
+      Name = "Remove fighters";
+      Desc = "";
+      Targets = [];
+      Objects = [35,37];
+      XPos = 105412.391;
+      YPos = 0.000;
+      ZPos = 264052.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+
+    MCU_TR_Subtitle
+    {
+      Index = 33;
+      Name = "Radar destroyed";
+      Desc = "";
+      Targets = [];
+      Objects = [];
+      XPos = 105532.391;
+      YPos = 0.000;
+      ZPos = 262612.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Enabled = 1;
+      SubtitleInfo
+      {
+        Duration = 10;
+        FontSize = 24;
+        HAlign = 1;
+        VAlign = 1;
+        RColor = 0;
+        GColor = 120;
+        BColor = 150;
+        LCText = 6;
+      }
+      
+      Coalitions = [2];
+    }
+
+
+    Plane
+    {
+      Name = "Support Lead";
+      Index = 34;
+      LinkTrId = 35;
+      XPos = 85412.391;
+      YPos = 4000.000;
+      ZPos = 262212.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Script = "LuaScripts\WorldObjects\Planes\F86A5.txt";
+      Model = "graphics/planes/F86A5/F86A5.mgm";
+      Country = 601;
+      Desc = "";
+      Skin = "f86a5/f86a5_blank_02#1.dds";
+      BotSkin = "";
+      AILevel = 2;
+      CoopStart = 0;
+      NumberInFormation = 0;
+      Vulnerable = 1;
+      Engageable = 1;
+      LimitAmmo = 1;
+      StartType = 0;
+      Callsign = 46;
+      Callnum = 1;
+      DamageReport = 50;
+      DamageThreshold = 1;
+      PayloadId = 1;
+      ModMask = 1;
+      AiRTBDecision = 1;
+      DeleteAfterDeath = 1;
+      DeleteAfterLand = 1;
+      Spotter = -1;
+      Fuel = 2;
+      TCode = "BN%5f%22%22%27";
+      TCodeColor = "000000";
+      GunLoad = [];
+      GunBelt = [];
+      VictoryCount = 7;
+      Emblem = 0;
+    }
+
+
+    MCU_TR_Entity
+    {
+      Index = 35;
+      Name = "Plane entity";
+      Desc = "";
+      Targets = [];
+      Objects = [];
+      XPos = 85412.391;
+      YPos = 4000.200;
+      ZPos = 262212.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Enabled = 0;
+      MisObjID = 34;
+    }
+
+
+    Plane
+    {
+      Name = "Support Wing";
+      Index = 36;
+      LinkTrId = 37;
+      XPos = 85262.391;
+      YPos = 4000.000;
+      ZPos = 262362.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Script = "LuaScripts\WorldObjects\Planes\F86A5.txt";
+      Model = "graphics/planes/F86A5/F86A5.mgm";
+      Country = 601;
+      Desc = "";
+      Skin = "f86a5/f86a5_blank_02#1.dds";
+      BotSkin = "";
+      AILevel = 2;
+      CoopStart = 0;
+      NumberInFormation = 0;
+      Vulnerable = 1;
+      Engageable = 1;
+      LimitAmmo = 1;
+      StartType = 0;
+      Callsign = 46;
+      Callnum = 2;
+      DamageReport = 50;
+      DamageThreshold = 1;
+      PayloadId = 1;
+      ModMask = 1;
+      AiRTBDecision = 1;
+      DeleteAfterDeath = 1;
+      DeleteAfterLand = 1;
+      Spotter = -1;
+      Fuel = 2;
+      TCode = "BN%5f%22%22%27";
+      TCodeColor = "000000";
+      GunLoad = [];
+      GunBelt = [];
+      VictoryCount = 7;
+      Emblem = 0;
+    }
+
+
+    MCU_TR_Entity
+    {
+      Index = 37;
+      Name = "Plane entity";
+      Desc = "";
+      Targets = [35];
+      Objects = [];
+      XPos = 85262.391;
+      YPos = 4000.200;
+      ZPos = 262362.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Enabled = 0;
+      MisObjID = 36;
+    }
+  }
+
+
+  Group
+  {
+    Index = 77;
+    Name = "DPRK radar P-20 test";
+    Desc = "";
+    Vehicle
+    {
+      Name = "DPRK radar P-20";
+      Index = 38;
+      LinkTrId = 39;
+      XPos = 209844.531;
+      YPos = 987.582;
+      ZPos = 326566.594;
+      XOri = 0;
+      YOri = 0.95;
+      ZOri = 0;
+      Script = "LuaScripts\WorldObjects\fixedobjects\p20.txt";
+      Model = "graphics\fixedobjects\p20\p20.mgm";
+      Desc = "";
+      Country = 501;
+      NumberInFormation = 0;
+      Vulnerable = 1;
+      Engageable = 1;
+      LimitAmmo = 1;
+      AILevel = 3;
+      DamageReport = 50;
+      DamageThreshold = 1;
+      DeleteAfterDeath = 0;
+      CoopStart = 0;
+      Spotter = -1;
+      BeaconChannel = 0;
+      Callsign = 0;
+      PayloadId = 0;
+      ModMask = 1;
+      Fuel = 1;
+      Callnum = 0;
+      Skin = "";
+      BotSkin = "";
+      RepairTimeMultiplier = 0;
+      RehealTimeMultiplier = 0;
+      RearmTimeMultiplier = 0;
+      RefuelTimeMultiplier = 0;
+      MaintenanceRadius = 10;
+      TCode = "";
+      TCodeColor = "";
+      TrailerAtStart = 1;
+      PinToTerrain = 1;
+    }
+
+
+    MCU_TR_Entity
+    {
+      Index = 39;
+      Name = "Vehicle entity";
+      Desc = "";
+      Targets = [];
+      Objects = [];
+      XPos = 209844.531;
+      YPos = 987.782;
+      ZPos = 326566.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Enabled = 1;
+      MisObjID = 38;
+      OnEvents
+      {
+        OnEvent
+        {
+          Type = 85;
+          TarId = 43;
+        }
+        OnEvent
+        {
+          Type = 13;
+          TarId = 70;
+        }
+      }
+    }
+
+
+    MCU_TR_MissionBegin
+    {
+      Index = 40;
+      Name = "Translator Mission Begin";
+      Desc = "";
+      Targets = [41];
+      Objects = [];
+      XPos = 210444.531;
+      YPos = 0.000;
+      ZPos = 326966.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Enabled = 1;
+    }
+
+
+    MCU_Timer
+    {
+      Index = 41;
+      Name = "Busy reply off at start";
+      Desc = "";
+      Targets = [42];
+      Objects = [];
+      XPos = 210444.531;
+      YPos = 0.000;
+      ZPos = 327126.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 1;
+      Random = 100;
+    }
+
+
+    MCU_Deactivate
+    {
+      Index = 42;
+      Name = "Deactivate busy reply";
+      Desc = "";
+      Targets = [58];
+      Objects = [];
+      XPos = 210444.531;
+      YPos = 0.000;
+      ZPos = 327286.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+
+    MCU_Timer
+    {
+      Index = 43;
+      Name = "RADAR: air support request (event 85)";
+      Desc = "";
+      Targets = [44,45,58];
+      Objects = [];
+      XPos = 210324.531;
+      YPos = 0.000;
+      ZPos = 326966.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0;
+      Random = 100;
+    }
+
+
+    MCU_TR_Subtitle
+    {
+      Index = 44;
+      Name = "TEST: request received";
+      Desc = "";
+      Targets = [];
+      Objects = [];
+      XPos = 210324.531;
+      YPos = 0.000;
+      ZPos = 327126.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Enabled = 1;
+      SubtitleInfo
+      {
+        Duration = 10;
+        FontSize = 24;
+        HAlign = 1;
+        VAlign = 1;
+        RColor = 190;
+        GColor = 0;
+        BColor = 0;
+        LCText = 7;
+      }
+      
+      Coalitions = [1];
+    }
+
+
+    MCU_Timer
+    {
+      Index = 45;
+      Name = "Request gate";
+      Desc = "";
+      Targets = [46];
+      Objects = [];
+      XPos = 210204.531;
+      YPos = 0.000;
+      ZPos = 326966.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0;
+      Random = 100;
+    }
+
+
+    MCU_Timer
+    {
+      Index = 46;
+      Name = "Check friendlies";
+      Desc = "";
+      Targets = [47,48];
+      Objects = [];
+      XPos = 210204.531;
+      YPos = 0.000;
+      ZPos = 327126.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0;
+      Random = 100;
+    }
+
+
+    MCU_Activate
+    {
+      Index = 47;
+      Name = "Activate zone check";
+      Desc = "";
+      Targets = [49];
+      Objects = [];
+      XPos = 210204.531;
+      YPos = 0.000;
+      ZPos = 327286.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+
+    MCU_Timer
+    {
+      Index = 48;
+      Name = "Run zone check";
+      Desc = "";
+      Targets = [49,51];
+      Objects = [];
+      XPos = 210204.531;
+      YPos = 0.000;
+      ZPos = 327446.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.25;
+      Random = 100;
+    }
+
+
+    MCU_CheckZone
+    {
+      Index = 49;
+      Name = "Friendly plane within 30 km";
+      Desc = "";
+      Targets = [50,55,54];
+      Objects = [];
+      XPos = 210204.531;
+      YPos = 0.000;
+      ZPos = 327606.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Zone = 30000;
+      Cylinder = 1;
+      Closer = 1;
+      PlaneCoalitions = [1];
+    }
+
+
+    MCU_Deactivate
+    {
+      Index = 50;
+      Name = "Deactivate zone check";
+      Desc = "";
+      Targets = [49];
+      Objects = [];
+      XPos = 210204.531;
+      YPos = 0.000;
+      ZPos = 327766.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+
+    MCU_Timer
+    {
+      Index = 51;
+      Name = "No answer after 12 s";
+      Desc = "";
+      Targets = [50,52];
+      Objects = [];
+      XPos = 210084.531;
+      YPos = 0.000;
+      ZPos = 327606.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 12;
+      Random = 100;
+    }
+
+
+    MCU_Timer
+    {
+      Index = 52;
+      Name = "Deny";
+      Desc = "";
+      Targets = [53];
+      Objects = [];
+      XPos = 210084.531;
+      YPos = 0.000;
+      ZPos = 327766.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 3;
+      Random = 100;
+    }
+
+
+    MCU_TR_Subtitle
+    {
+      Index = 53;
+      Name = "REQUEST DENIED";
+      Desc = "";
+      Targets = [];
+      Objects = [];
+      XPos = 210084.531;
+      YPos = 0.000;
+      ZPos = 327926.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Enabled = 1;
+      SubtitleInfo
+      {
+        Duration = 10;
+        FontSize = 24;
+        HAlign = 1;
+        VAlign = 1;
+        RColor = 190;
+        GColor = 0;
+        BColor = 0;
+        LCText = 9;
+      }
+      
+      Coalitions = [1];
+    }
+
+
+    MCU_Deactivate
+    {
+      Index = 54;
+      Name = "Cancel deny";
+      Desc = "";
+      Targets = [51];
+      Objects = [];
+      XPos = 210324.531;
+      YPos = 0.000;
+      ZPos = 327766.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+
+    MCU_Counter
+    {
+      Index = 55;
+      Name = "Launch once";
+      Desc = "";
+      Targets = [56,57,62,60];
+      Objects = [];
+      XPos = 209964.531;
+      YPos = 0.000;
+      ZPos = 327766.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Counter = 1;
+      Dropcount = 0;
+    }
+
+
+    MCU_Deactivate
+    {
+      Index = 56;
+      Name = "Close request gate";
+      Desc = "";
+      Targets = [45];
+      Objects = [];
+      XPos = 209964.531;
+      YPos = 0.000;
+      ZPos = 327926.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+
+    MCU_Activate
+    {
+      Index = 57;
+      Name = "Busy reply on";
+      Desc = "";
+      Targets = [58];
+      Objects = [];
+      XPos = 209964.531;
+      YPos = 0.000;
+      ZPos = 328086.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+
+    MCU_Timer
+    {
+      Index = 58;
+      Name = "Busy reply";
+      Desc = "";
+      Targets = [59];
+      Objects = [];
+      XPos = 209844.531;
+      YPos = 0.000;
+      ZPos = 327126.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 3;
+      Random = 100;
+    }
+
+
+    MCU_TR_Subtitle
+    {
+      Index = 59;
+      Name = "Already dispatched";
+      Desc = "";
+      Targets = [];
+      Objects = [];
+      XPos = 209844.531;
+      YPos = 0.000;
+      ZPos = 327286.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Enabled = 1;
+      SubtitleInfo
+      {
+        Duration = 10;
+        FontSize = 24;
+        HAlign = 1;
+        VAlign = 1;
+        RColor = 190;
+        GColor = 0;
+        BColor = 0;
+        LCText = 10;
+      }
+      
+      Coalitions = [1];
+    }
+
+
+    MCU_Timer
+    {
+      Index = 60;
+      Name = "Accept";
+      Desc = "";
+      Targets = [61];
+      Objects = [];
+      XPos = 209844.531;
+      YPos = 0.000;
+      ZPos = 327926.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 3;
+      Random = 100;
+    }
+
+
+    MCU_TR_Subtitle
+    {
+      Index = 61;
+      Name = "REQUEST ACCEPTED";
+      Desc = "";
+      Targets = [];
+      Objects = [];
+      XPos = 209844.531;
+      YPos = 0.000;
+      ZPos = 328086.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Enabled = 1;
+      SubtitleInfo
+      {
+        Duration = 10;
+        FontSize = 24;
+        HAlign = 1;
+        VAlign = 1;
+        RColor = 190;
+        GColor = 0;
+        BColor = 0;
+        LCText = 8;
+      }
+      
+      Coalitions = [1];
+    }
+
+
+    MCU_Timer
+    {
+      Index = 62;
+      Name = "Launch fighters";
+      Desc = "";
+      Targets = [63,64,67];
+      Objects = [];
+      XPos = 209724.531;
+      YPos = 0.000;
+      ZPos = 327766.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.25;
+      Random = 100;
+    }
+
+
+    MCU_Activate
+    {
+      Index = 63;
+      Name = "Activate fighters";
+      Desc = "";
+      Targets = [];
+      Objects = [72,74];
+      XPos = 209724.531;
+      YPos = 0.000;
+      ZPos = 327926.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+
+    MCU_Timer
+    {
+      Index = 64;
+      Name = "Fly to radar";
+      Desc = "";
+      Targets = [65];
+      Objects = [];
+      XPos = 209724.531;
+      YPos = 0.000;
+      ZPos = 328086.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 2;
+      Random = 100;
+    }
+
+
+    MCU_Waypoint
+    {
+      Index = 65;
+      Name = "Support area";
+      Desc = "";
+      Targets = [66];
+      Objects = [72];
+      XPos = 209844.531;
+      YPos = 4000.000;
+      ZPos = 326566.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Area = 5000;
+      Speed = 750;
+      Priority = 1;
+    }
+
+
+    MCU_CMD_AttackArea
+    {
+      Index = 66;
+      Name = "Defend radar area (air)";
+      Desc = "";
+      Targets = [];
+      Objects = [72];
+      XPos = 210144.531;
+      YPos = 4000.000;
+      ZPos = 326566.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      AttackGround = 0;
+      AttackAir = 1;
+      AttackGTargets = 0;
+      AttackArea = 10000;
+      Time = 600;
+      Priority = 1;
+    }
+
+
+    MCU_Timer
+    {
+      Index = 67;
+      Name = "Leave after 15 min";
+      Desc = "";
+      Targets = [68,69];
+      Objects = [];
+      XPos = 209724.531;
+      YPos = 0.000;
+      ZPos = 328246.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 900;
+      Random = 100;
+    }
+
+
+    MCU_TR_Subtitle
+    {
+      Index = 68;
+      Name = "Support leaving";
+      Desc = "";
+      Targets = [];
+      Objects = [];
+      XPos = 209724.531;
+      YPos = 0.000;
+      ZPos = 328406.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Enabled = 1;
+      SubtitleInfo
+      {
+        Duration = 10;
+        FontSize = 24;
+        HAlign = 1;
+        VAlign = 1;
+        RColor = 190;
+        GColor = 0;
+        BColor = 0;
+        LCText = 11;
+      }
+      
+      Coalitions = [1];
+    }
+
+
+    MCU_Delete
+    {
+      Index = 69;
+      Name = "Remove fighters";
+      Desc = "";
+      Targets = [];
+      Objects = [72,74];
+      XPos = 209844.531;
+      YPos = 0.000;
+      ZPos = 328406.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+
+    MCU_TR_Subtitle
+    {
+      Index = 70;
+      Name = "Radar destroyed";
+      Desc = "";
+      Targets = [];
+      Objects = [];
+      XPos = 209964.531;
+      YPos = 0.000;
+      ZPos = 326966.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Enabled = 1;
+      SubtitleInfo
+      {
+        Duration = 10;
+        FontSize = 24;
+        HAlign = 1;
+        VAlign = 1;
+        RColor = 190;
+        GColor = 0;
+        BColor = 0;
+        LCText = 12;
+      }
+      
+      Coalitions = [1];
+    }
+
+
+    Plane
+    {
+      Name = "Support Lead";
+      Index = 71;
+      LinkTrId = 72;
+      XPos = 229844.531;
+      YPos = 4000.000;
+      ZPos = 326566.594;
+      XOri = 0;
+      YOri = 180;
+      ZOri = 0;
+      Script = "LuaScripts\WorldObjects\Planes\MiG15bis.txt";
+      Model = "graphics/planes/MiG15bis/MiG15bis.mgm";
+      Country = 503;
+      Desc = "";
+      Skin = "";
+      BotSkin = "";
+      AILevel = 2;
+      CoopStart = 0;
+      NumberInFormation = 0;
+      Vulnerable = 1;
+      Engageable = 1;
+      LimitAmmo = 1;
+      StartType = 0;
+      Callsign = 23;
+      Callnum = 1;
+      DamageReport = 50;
+      DamageThreshold = 1;
+      PayloadId = 0;
+      ModMask = 1;
+      AiRTBDecision = 1;
+      DeleteAfterDeath = 1;
+      DeleteAfterLand = 1;
+      Spotter = -1;
+      Fuel = 1;
+      TCode = "%20%22%24%21";
+      TCodeColor = "2222";
+      GunLoad = [];
+      GunBelt = [];
+      VictoryCount = 7;
+      Emblem = 0;
+    }
+
+
+    MCU_TR_Entity
+    {
+      Index = 72;
+      Name = "Plane entity";
+      Desc = "";
+      Targets = [];
+      Objects = [];
+      XPos = 229844.531;
+      YPos = 4000.200;
+      ZPos = 326566.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Enabled = 0;
+      MisObjID = 71;
+    }
+
+
+    Plane
+    {
+      Name = "Support Wing";
+      Index = 73;
+      LinkTrId = 74;
+      XPos = 229994.531;
+      YPos = 4000.000;
+      ZPos = 326716.594;
+      XOri = 0;
+      YOri = 180;
+      ZOri = 0;
+      Script = "LuaScripts\WorldObjects\Planes\MiG15bis.txt";
+      Model = "graphics/planes/MiG15bis/MiG15bis.mgm";
+      Country = 503;
+      Desc = "";
+      Skin = "";
+      BotSkin = "";
+      AILevel = 2;
+      CoopStart = 0;
+      NumberInFormation = 0;
+      Vulnerable = 1;
+      Engageable = 1;
+      LimitAmmo = 1;
+      StartType = 0;
+      Callsign = 23;
+      Callnum = 2;
+      DamageReport = 50;
+      DamageThreshold = 1;
+      PayloadId = 0;
+      ModMask = 1;
+      AiRTBDecision = 1;
+      DeleteAfterDeath = 1;
+      DeleteAfterLand = 1;
+      Spotter = -1;
+      Fuel = 1;
+      TCode = "%20%22%24%21";
+      TCodeColor = "2222";
+      GunLoad = [];
+      GunBelt = [];
+      VictoryCount = 7;
+      Emblem = 0;
+    }
+
+
+    MCU_TR_Entity
+    {
+      Index = 74;
+      Name = "Plane entity";
+      Desc = "";
+      Targets = [72];
+      Objects = [];
+      XPos = 229994.531;
+      YPos = 4000.200;
+      ZPos = 326716.594;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Enabled = 0;
+      MisObjID = 73;
+    }
+  }
+}

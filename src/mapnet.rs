@@ -92,6 +92,9 @@ pub struct PolyLine {
     pub x_max: f64,
     pub z_min: f64,
     pub z_max: f64,
+    /// Bridge spans along the line, `(start, end)` distances, from the
+    /// editor's `B` / `T` tags. Adjacent tagged segments are one span.
+    pub bridges: Vec<(f64, f64)>,
 }
 
 impl PolyLine {
@@ -123,7 +126,54 @@ impl PolyLine {
             x_max,
             z_min,
             z_max,
+            bridges: Vec::new(),
         })
+    }
+
+    /// Mark segments `segs` (index `i` = `pts[i]` → `pts[i + 1]`) as bridges.
+    fn with_bridge_segments(mut self, segs: &[usize]) -> Self {
+        let mut spans: Vec<(f64, f64)> = Vec::new();
+        let mut last: Option<usize> = None;
+        for &i in segs {
+            if i + 1 >= self.cum.len() {
+                continue;
+            }
+            let (a, b) = (self.cum[i], self.cum[i + 1]);
+            match (last, spans.last_mut()) {
+                (Some(prev), Some(span)) if prev + 1 == i => span.1 = b,
+                _ => spans.push((a, b)),
+            }
+            last = Some(i);
+        }
+        self.bridges = spans;
+        self
+    }
+
+    /// Points along the line from `a` to `b` (either direction), vertices included.
+    pub fn slice(&self, a: f64, b: f64) -> Vec<(f64, f64)> {
+        let total = self.len();
+        let (a, b) = (a.clamp(0.0, total), b.clamp(0.0, total));
+        let mut out = Vec::new();
+        if let Some((x, z, _)) = self.at(a) {
+            out.push((x, z));
+        }
+        if a <= b {
+            for (i, &c) in self.cum.iter().enumerate() {
+                if c > a && c < b {
+                    out.push(self.pts[i]);
+                }
+            }
+        } else {
+            for (i, &c) in self.cum.iter().enumerate().rev() {
+                if c < a && c > b {
+                    out.push(self.pts[i]);
+                }
+            }
+        }
+        if let Some((x, z, _)) = self.at(b) {
+            out.push((x, z));
+        }
+        out
     }
 
     pub fn len(&self) -> f64 {
@@ -166,14 +216,15 @@ pub struct Network {
 
 impl Network {
     fn from_editor_ini(text: &str) -> Self {
-        let lines = ini::parse_polylines(text)
+        let lines = ini::parse_polylines_with_bridges(text)
             .into_iter()
-            .filter_map(|image_pts| {
-                let world = image_pts
+            .filter_map(|tagged| {
+                let world = tagged
+                    .pts
                     .into_iter()
                     .map(|(sx, sy)| svg_to_world(sx, sy))
                     .collect();
-                PolyLine::from_pts(world)
+                PolyLine::from_pts(world).map(|line| line.with_bridge_segments(&tagged.bridges))
             })
             .collect();
         Self { lines }
@@ -272,6 +323,180 @@ static NETWORKS_READY: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 
 pub fn network_for(rail: bool) -> &'static Network {
     if rail { railroads() } else { roads() }
+}
+
+/// One road bridge span from `highways.ini`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoadBridge {
+    pub line: usize,
+    /// Distances along the line where the span starts and ends.
+    pub start: f64,
+    pub end: f64,
+    pub mid: (f64, f64),
+}
+
+/// Every road bridge on the Korea highway network.
+pub fn road_bridges() -> &'static [RoadBridge] {
+    static B: OnceLock<Vec<RoadBridge>> = OnceLock::new();
+    B.get_or_init(|| {
+        let mut out = Vec::new();
+        for (li, line) in roads().lines.iter().enumerate() {
+            for &(start, end) in &line.bridges {
+                let Some((x, z, _)) = line.at((start + end) * 0.5) else {
+                    continue;
+                };
+                out.push(RoadBridge {
+                    line: li,
+                    start,
+                    end,
+                    mid: (x, z),
+                });
+            }
+        }
+        out
+    })
+}
+
+/// Shortest road path between two points, each snapped to the nearest
+/// road. World points from the first snap to the second, vertices included.
+/// `None` when the two roads are not connected.
+pub fn road_path(from: (f64, f64), to: (f64, f64)) -> Option<Vec<(f64, f64)>> {
+    let net = roads();
+    let a = net.nearest(from.0, from.1)?;
+    let b = net.nearest(to.0, to.1)?;
+    with_junctions(net, |graph| network_path(net, graph, a, b))
+}
+
+fn network_path(net: &Network, graph: &JunctionGraph, a: Snap, b: Snap) -> Option<Vec<(f64, f64)>> {
+    use std::cmp::Ordering;
+    use std::collections::BinaryHeap;
+
+    #[derive(PartialEq)]
+    struct Item(f64, usize);
+    impl Eq for Item {}
+    impl PartialOrd for Item {
+        fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl Ord for Item {
+        fn cmp(&self, other: &Self) -> Ordering {
+            other.0.total_cmp(&self.0).then(other.1.cmp(&self.1))
+        }
+    }
+
+    if a.line == b.line {
+        // Same line: the straight run along it. A detour through a junction
+        // is never shorter on these road polylines.
+        return Some(net.lines[a.line].slice(a.dist, b.dist));
+    }
+    let mut offset = Vec::with_capacity(net.lines.len() + 1);
+    let mut n = 0usize;
+    for line in &net.lines {
+        offset.push(n);
+        n += line.pts.len();
+    }
+    let start = n;
+    let goal = n + 1;
+    let node_of = |li: usize, vi: usize| offset[li] + vi;
+    let mut line_of = vec![0usize; n];
+    for (li, line) in net.lines.iter().enumerate() {
+        for vi in 0..line.pts.len() {
+            line_of[offset[li] + vi] = li;
+        }
+    }
+    let mut dist = vec![f64::INFINITY; n + 2];
+    let mut prev = vec![usize::MAX; n + 2];
+    let mut heap = BinaryHeap::new();
+    let la = &net.lines[a.line];
+    // The start sits between two vertices of its line.
+    for (vi, &c) in la.cum.iter().enumerate() {
+        let next_up = vi > 0 && la.cum[vi - 1] <= a.dist && c >= a.dist;
+        let next_down = vi + 1 < la.cum.len() && c <= a.dist && la.cum[vi + 1] >= a.dist;
+        if next_up || next_down {
+            let node = node_of(a.line, vi);
+            let d = (c - a.dist).abs();
+            if d < dist[node] {
+                dist[node] = d;
+                prev[node] = start;
+                heap.push(Item(d, node));
+            }
+        }
+    }
+    let lb = &net.lines[b.line];
+    let goal_cost = |node: usize| -> Option<f64> {
+        if line_of[node] != b.line {
+            return None;
+        }
+        let vi = node - offset[b.line];
+        let c = lb.cum[vi];
+        let up = vi + 1 < lb.cum.len() && c <= b.dist && lb.cum[vi + 1] >= b.dist;
+        let down = vi > 0 && lb.cum[vi - 1] <= b.dist && c >= b.dist;
+        (up || down).then(|| (c - b.dist).abs())
+    };
+    let mut settled = 0usize;
+    while let Some(Item(d, node)) = heap.pop() {
+        if node == goal {
+            break;
+        }
+        if d > dist[node] {
+            continue;
+        }
+        settled += 1;
+        if settled > 400_000 {
+            return None;
+        }
+        if let Some(extra) = goal_cost(node) {
+            let nd = d + extra;
+            if nd < dist[goal] {
+                dist[goal] = nd;
+                prev[goal] = node;
+                heap.push(Item(nd, goal));
+            }
+        }
+        let li = line_of[node];
+        let vi = node - offset[li];
+        let line = &net.lines[li];
+        let mut relax = |to: usize, cost: f64, heap: &mut BinaryHeap<Item>| {
+            let nd = d + cost;
+            if nd < dist[to] {
+                dist[to] = nd;
+                prev[to] = node;
+                heap.push(Item(nd, to));
+            }
+        };
+        if vi + 1 < line.pts.len() {
+            relax(node + 1, line.cum[vi + 1] - line.cum[vi], &mut heap);
+        }
+        if vi > 0 {
+            relax(node - 1, line.cum[vi] - line.cum[vi - 1], &mut heap);
+        }
+        if let Some(exits) = graph.links.get(li).and_then(|row| row.get(vi)) {
+            for &(ol, ov) in exits {
+                relax(node_of(ol, ov), 0.0, &mut heap);
+            }
+        }
+    }
+    if !dist[goal].is_finite() {
+        return None;
+    }
+    let mut chain = Vec::new();
+    let mut cur = prev[goal];
+    while cur != start && cur != usize::MAX {
+        chain.push(cur);
+        cur = prev[cur];
+    }
+    chain.reverse();
+    let mut out = vec![(a.x, a.z)];
+    for node in chain {
+        let li = line_of[node];
+        let p = net.lines[li].pts[node - offset[li]];
+        if out.last().is_none_or(|q| (q.0 - p.0).hypot(q.1 - p.1) > 0.5) {
+            out.push(p);
+        }
+    }
+    out.push((b.x, b.z));
+    Some(out)
 }
 
 /// Image pixel on the 9984 square to world X (north) / Z (east).

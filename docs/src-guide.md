@@ -49,9 +49,26 @@ module, and the folder holds its children. Each child is an
 `impl GroupGeneratorApp` plus that mode's widgets. State fields stay on
 the app in `ui.rs`.
 
+Since 2026-12-04 the rail is a navigation tree (`shell::nav_tree`, `NAV`,
+`Page` in `ui.rs`): Map › Airfields; Forces › Template › (Army Generator,
+Air Support Library), Automatic Fighters, Exclusive Activation; Mission ›
+Objectives, Weather, Briefing; Settings. `self.mode` is the page's
+`AppMode` (`AirTasking` is the Air Support Library page); `mission_view`
+picks the part of Mission. Template and Army Generator can send groups on
+without a file through a per-process temp "Session library"
+(`write_library_group` in `ui.rs`).
+
+### `ui/settings.rs` — Settings page
+The four folders (Templates, Army Generator, Air Support Library,
+Airfields) and the harvester options, saved to
+`%APPDATA%\IL2MissionUtility\settings.ini`. `folder_groups` lists a
+folder's top-level `.Group` files (cached a few seconds) for the page lists;
+`in_folder` points a file dialog at a folder. **Settings.**
+
 ### `ui/builder.rs` — Template Builder tab
-The Template page: unit list, order tree, formation view, and Load /
-Generate / Reset. `ui.rs` calls `template_page`, `generate_unit_template`,
+The Template page: sub-modes Formation (models, formation view, settings)
+and Order of battle (order tree, selection on the right), Load / Export /
+Reset, and Send to (`send_template`). `ui.rs` calls `template_page`, `generate_unit_template`,
 `load_template_now`, `reset_template_confirmed`, `tpl_fingerprint`,
 `tpl_restore`, and `sync_template_waypoint_speed`. Group text is still
 built by `template.rs`. **Template.**
@@ -65,6 +82,20 @@ load through `terrain::open_store` (baked `assets/korea_100m.hgt`, with
 a newer AppData file merged on top). Placed fighters use
 `EasternFighter.svg` and `NatoFighter.svg` as authored (paint angle 0).
 Group text is still built by `frontlines.rs` and the other map modules.
+**Undo:** `MapHistory` (field `map_history`) is one linear undo/redo
+history for Map, Forces, Air Support Library and Automatic Fighters.
+`settle_map_history` runs after every frame (not while a mouse button is
+down, a text field has the keyboard, or a stroke is half drawn) and turns
+any change in `map_parts` (hashed units, fighters, objectives, missions,
+bank, air starts, refs, lines, AO) into a step holding the previous
+`MapForces` snapshot. Actions name their step with `record_map_undo`
+(sets `pending`); otherwise `MapParts::change_label` does ("Moved units").
+`undo_map_step` / `redo_map_step` restore whole snapshots
+(`restore_map_forces`). Snapshots share the reference list and mission bank
+(`Arc`) and `MapArmySlot::entity` is an `Arc`, so a step is cheap.
+Tool 7 is the eraser (`MapDrawingMode::Erase`, `erase_at`); the palette also
+has Clear all arrows / Clear the front line. `hit_route_waypoint` lets a unit
+marker win over a waypoint drawn on top of it.
 **Map.**
 
 ### `ui/airfield.rs` — Airfield tab
@@ -80,7 +111,8 @@ the app. Group text is still built by `crate::airfield`, `harvest.rs`, and
 Since the 2026 redesign (`docs/ui-redesign/README.md`) every tab is a
 `*_page(ctx)` that adds fixed side panels and a center, each scrolling
 on its own; `update()` draws the mode rail, header and status bar
-around them. Per-tab undo snapshots (`shell::Undo`), confirmation
+around them. Per-tab undo snapshots (`shell::Undo`; the map pages use
+`map::MapHistory` instead), confirmation
 dialogs (`Confirm`) and unsaved-edit checks (`tpl_fingerprint`,
 `map_fingerprint`) live here too.
 
@@ -167,6 +199,83 @@ rewrite once it has been stable for 1.5 s. Drops `#` comments and the
 `Options` header before parsing (`WindLayers` rows are not `.Group` syntax).
 **Airfield mode.**
 
+### `scramble.rs` — airbase scramble flights (multiplayer)
+`add_scramble(root, cfg, takeoff_heading, start_delay_s)` strips any old
+`Scramble` group (`strip_scramble`, links scrubbed) and writes a new one into
+one airfield group; the settings go on the group's Desc (`Scramble v2 …`,
+`read_scramble`). Geometry from `harvest::taxi_layout` (field-spawn departure
+end and hold-short; nearest taxiway node when there is none). Elements:
+**runway** 0–2 (80 m past the threshold, `NoTaxiTakeoff 1`), **ramp** 0–4
+(taxiway behind the hold-short by shortest taxi distance, every 35 m along a
+segment so a long one holds a queue, one branch, nose to the runway, ≥ 50 m
+from the player spawn and never nearer the centerline than it; spill into the
+nearest parking), **parked** 0–4 (clear Type 2
+nodes, open spots before hangar spots (`hangar_points`), nose along the node's
+own taxi link (`neighbours`), own spots per set, engine running — engine-off AI
+ignored Take Off). Ramp and parked aircraft are each their own plane (no
+formation, `Flight::formation` false): Take Off goes to every aircraft and each
+has its own climb-out chain from its own OnPlaneTookOff (wingmen keeping
+formation on the ground drove straight at their slot and crashed); the runway
+pair stays a formation. **Randomized like Automatic
+Fighters:** `cfg.types` (id + skill) × each element's (min, max): one max-size
+flight per type per wave/set (all hidden), and a `roll` (the fighter pack's
+equal-odds waterfall, 0.25 s steps, "won" deactivates the later picks) picks
+type × size; the pick activates the first N entities and fires (alert) or
+arms (parked) that type's Take Off. Alert: `Scramble alert zone` polled every
+5 s → `Scramble alert request` → `Scramble alert launch` (poll off, open wave
+gate); parked: OnDamaged on entity-linked field objects within 3 km and on the
+parked aircraft, and OnDamaged/OnKilled on up to 60 static trucks, aircraft,
+hangars and stores near the field that get an entity of their own (`Scramble
+damage hooks`, `hook_static_blocks`; strip unhooks them), + optional
+`Scramble over field` → `Scramble field hit` → every set's `… go` (plain chain,
+no shared cap): only the set in parking has its rolled type's go armed; go →
+Take Off + `Scramble parked {k} gone` + `Scramble parked cooldown {k}` → roll
+the next set. A gate closes itself, starts `… release k` (defend +
+5 min) and its cooldown (alert: open next gate + restart poll; parked: roll the
+next set + open its gate). After OnPlaneTookOff: climb-out waypoint
+(`climb_km` past the far runway end, `climb_alt_m`) → Attack Air over the field
+(alert + 3 km) for `patrol_min` → Force Complete → Land. `MAX_SCRAMBLE` 6
+(sum of maxima; `clamp`), alert minimum ≥ 1. **Shared cap:**
+`request_counts` (alert requests only) → `airtask::link_air_task_with` adds a
+proxy plan (`Scramble NATO Gate k` / `Start k`) per request to Air Tasking's per-side
+credits (timer + launch while out) or to Hold/Release (one at a time);
+`link_activation` (base map, after `stamp_missions`) points each request at
+its proxy gate, the proxy start at the launch, and the releases at that side's
+Restore timers (or Release Launches); with no proxies it adds
+`airtask::scramble_activation` (a scramble-only pool, `nato_active` /
+`dprk_active`). `preview` gives the UI diagram. **Airfields › Scramble,
+Activation › Scramble, Map base map, Airfield export, base-map load.**
+
+### `field_convert.rs` — a harvested field turned to the side it is used for
+`convert_field(root, nato)`: every object (not flown `Plane`s) whose Country is
+on the other side (500s ↔ 600s) moves to the field's country (the Airfield's
+own when it is on that side, else 601 / 503), and every object built from the
+other side's model is swapped through the hand-made `US_TO_SOVIET` /
+`SOVIET_TO_US` tables (GMC ↔ GAZ-63, Willys ↔ GAZ-67B, US bomb racks ↔ FAB-100
+stacks, fuel stacks, APUs, jet engines, static F-86A/F-80C/F-84E/F-51D/C-47 ↔
+MiG-15bis/Yak-9P/Li-2, radars AN/TPS-1C/CPS ↔ P-20/P-8, AA and field guns,
+tanks, trucks, squads); Country 0 objects keep 0 but get the model. Same
+entity kind on both sides; a second pass changes nothing. `wrong_side_objects`
+counts what would change; `Conversion::note` is the export note. The side is
+the one the field is listed under (`airbase_listed_nato` → `slot_listed_dprk`:
+side override, salient copy's own side, else the front). Called by the base
+map (`airfields_for_export`, before the field spawn and scramble) and Airfield
+export; Airbases and Scramble pages show a hint when a field will change.
+Why: the game's Yangsu-ri harvest is a DPRK airfield with every object a US
+object (Country 601), so DPRK players took friendly-fire penalties.
+
+### `ui/scramble.rs` — Airfields › Scramble and Activation › Scramble
+Airfields sub-mode between Airbases and Harvester (`AirfieldView::Scramble`):
+left the airbases in the area with a switch each, middle the field diagram
+(`field_diagram` from `scramble::preview`: every taxi link (each is written on
+one node only), runway, player spawn ring, element spots, later parked sets
+faded, climb-out arrow beside the runway, legend row underneath) and the timing, right the aircraft
+pool (side's fighters, skill each) and the size ranges (`range_row`,
+`keep_within_max`). Activation sub-mode (`AirView::Scramble` /
+`ActivationView::Scramble`): scrambles in play, a load table (aircraft in the
+file, checks a minute), and the shared Active at once (`air_options`, max =
+sorties + `scramble_requests`; Timer's clamp uses the same max).
+
 ### `provisions.rs` — landscape and harvested airfields on every base map
 `LANDSCAPE_FILES` is the nine Korea scenery groups (no airfields) loaded from
 the template folder the Map tab remembers. `load_harvested_airfields` reads
@@ -184,6 +293,15 @@ toward the strip). A field with no taxi graph, or without two runway ends,
 stays where it is and is listed as missing a ramp start. The Airfield
 tab lists those files as separate airbases, each with its own field-spawn list.
 **Map, Airfield.**
+
+### `bundled_airfields.rs` — airfields shipped with the utility
+`build.rs` embeds the top of `assets/airfields` (a copy of the harvested
+`Template\MP Airfields`, without `raw/`). `default_db_dir` keeps the Korea
+install's folder when it has airfield groups, otherwise unpacks the shipped
+set to `%APPDATA%\IL2MissionUtility\MP Airfields`. `install` writes only
+missing files (Harvester › Restore preloaded). Refresh the bundle by copying
+the database's top-level files into `assets/airfields` and rebuilding.
+**Airfields.**
 
 ### `korea_fields.rs` — Korea airfields still to harvest
 The 39 AIRFIELDS marks from the game's `landscape_Korea_FullScene.Group`, plus
@@ -207,7 +325,7 @@ lists on defined airfields (taxi graph or runway-spawn model). Map load
 skips an air-start group so it is not treated as a ground unit, places the
 fakefields, and adds both lists to the Airfield tab. On that tab the air
 starts are listed with the airbases; selecting one edits it in the center.
-A base map writes them into `Airfields` under DPRK or NATO. **Airfield mode, Map mode, harvest.rs.**
+A base map writes them into `Airfields` under DPRK or NATO. **Single player start:** `AirStartPlane::single_player` marks one list entry; `player_blocks` writes one extra standalone `Plane` + `MCU_TR_Entity` (`AILevel` 0, entity `Enabled` 1, name `Single player start`), in the air on an air start (`append_field`, only the first field in `combined_group`) and at the field-spawn spot on an airbase (`add_player_on_field`, StartType 1 running / 2 parking, from `airfields_for_export`). `strip_player` removes standalone `AILevel` 0 planes (never airfield list entries); `read_mission` ticks the matching entry and strips the plane from imported field groups. The UI keeps one per mission (`claim_single_player` in `ui/airfield.rs`); `stamp_air_starts` skips an air start's player when an airbase in play has one. **Airfield mode, Map mode, harvest.rs.**
 
 ### `bombers.rs` — Exclusive Activation
 Detects plans in template groups (`inspect_plan`, `BomberPlanInfo`:
@@ -333,6 +451,21 @@ split the spots evenly; optional AO fill at Zone In spacing; 8-pack cap).
 (eastern keeps a 500-series setpoint or 501; NATO is always 601),
 `MAX_PACKS` = 8. **Map mode.**
 
+### `chokepoint.rs` — choke points at road bridges
+Places a ground group as a traffic jam in front of a road bridge (Erik's
+`RecceCP` pattern). `ChokeSite` is one approach to one `mapnet::road_bridges()`
+span (`center`, `anchor`, `heading`, `zone`); `all_sites` (cached; approaches
+with ≥ 620 m of the same polyline and no other bridge on it), `pick_sites`
+(inside the AO, own side via `mapground::own_side_test`, ~10 km behind the
+front first, 2.5 km apart), `nearest_site` (drag / export snapping).
+`lay_out` moves the copy to the site, queues road vehicles toward the bridge
+(head 170 m short, 12–24 m apart, second lane when the road runs out), puts
+fixed guns / infantry / unlinked Blocks beside it, and adds 8 craters in a
+`Choke Point` subgroup (`CHOKE_GROUP`). `is_choke_point`, `strip_choke`,
+`road_unit_count`. `stop_before_chokes` moves a road convoy's waypoints 60 m
+short of a choke zone its `mapnet::road_path` route enters. **Map mode
+(Forces cards), base map load.**
+
 ### `mapground.rs` — ground unit placement
 `place_ground` / `place_ground_jobs` park armor/supply/artillery on
 dry open terrain, infantry on any dry land (not water), trains/columns on roads or rails (`mapnet`), and anti-air in a clearing around `GroundJob.anchor` when that point is set. Truck columns prefer a stretch at least 10 km inside the AO when one fits.
@@ -378,6 +511,10 @@ the group, preserving decimal precision), `inspect_path_waypoints` /
 `park_path_waypoints` for off-road Goto WP hops, and
 `inspect_visual_heading` / `inspect_waypoint_xz` / `inspect_parked_network`
 to restore an already-exported column (including a curved road).
+`PolyLine::bridges` holds the `B`/`T` bridge spans from the ini
+(`ini::parse_polylines_with_bridges`); `road_bridges()` lists them and
+`road_path` is a Dijkstra shortest road path over the junction graph
+(used by `chokepoint`).
 Unit-tested against `TemplateExamples/` fixtures. **Map mode, Army Generator.**
 
 ### `mapshipping.rs` — ship placement
@@ -387,6 +524,21 @@ Unit-tested against `TemplateExamples/` fixtures. **Map mode, Army Generator.**
 `randomize_headings` / `aim_at_hashed_objectives`; `MAX_SHIPS` = 64,
 `SHIP_SPACING` = 8 km, `START_DELAY_S` / `GROUP_DELAY_S`.
 **Map mode.**
+
+### `recce.rs` — armed reconnaissance markers
+Adds a `Recce` subgroup to each army copy: owner-coalition box (enabled by
+`Recce Arm`), a spotting check zone for the other coalition (1 km, plane
+coalition = recon side) that shows the recon box + subtitle, an OnKilled
+counter at `DESTROYED_PCT` (60 %) that clears both boxes (60 s), draws the X
+for both sides and deactivates the units and their Activate/Spawner MCUs
+(120 s). The arm is pulsed by the copy's starters (`find_starters`: a live
+Mission Begin in the copy, else MCUs outside it that pulse into it, i.e. the
+randomizer win), else its own Mission Begin. `strip_recce` removes `Recce` and
+the legacy `Recc` groups plus orphan counters/timers and OnEvents into them.
+`apply_recce` (per `recon::army_copy_paths`), `has_recce`; icon/subtitle text
+uses placeholder ids (`RecceText`, `LC_PLACEHOLDER`) that `assign_text` swaps
+for real ids after the objectives in `build_base_map`. **Map mode (Forces
+cards), base map load.**
 
 ### `model_spec.rs` — aircraft / unit model data
 Per-script UI overlay (the AST stays schema-agnostic): `ModelClass` /
@@ -468,7 +620,11 @@ the `Recon Randomizer` group: `Recon: Mission Begin` → optional
 default 500 ms, per type) → `Randomizer:INPUT [n]` → per-type mutex
 waterfall (`Random i:pct%` at 500 ms steps, equal odds as `flights.rs`;
 activate % applied **per type** via `allocate_mix` / `wanted_winners` —
-50% of 5+5 gives 3+3, not 6 of 10). A winning `Out i` fires the copy's
+50% of 5+5 gives 3+3, not 6 of 10). Copies are found by `army_copy_paths` (child-index paths; `entity_at(_mut)`);
+`Recce` / `Recc` / `Choke Point` overlay subgroups (`is_overlay_group_name`)
+are never copies and never a wrapper `pack_root` steps into.
+`ground_unchanged` is public for the choke-point re-layout check.
+A winning `Out i` fires the copy's
 original Mission Begin chain (`ENABLE / PULSE IN` → Zone IN) + `Keep i`;
 `Close_Remaining_Output(s)` cuts the chain; the delayed `Delete unused i`
 → `Dump unused i` (MCU_Delete over the copy's Vehicle/Ship/Plane/Block/
@@ -535,7 +691,7 @@ on a Vehicle breaks mission-editor parsing); `Orders` = command MCUs
 (one MCU shared across `shared_with` seats; ground AttackArea sits at
 the group origin); `Waypoints` = `WP n` hops along +X at 4 km (300 m
 area for planes, 100 m ground, unclamped speed, 0 m altitude for
-ground, per-hop altitude/priority override, optional north/east offset and a `loop_to` back to an earlier WP). `apply_mission_package` fills a CAP diamond or a strike (formation by aircraft role, 8 km IP, 3 km AttackArea for 2 min, Time on Target in parallel for the same 2 min, home waypoint, Mission Complete). A new aircraft with no prototype height starts at 1500 m airstart; strike forces that height. `zone_out_enabled` false keeps Zone Out from running MISSION END. An `All destroyed` event ticks one `ALL DESTROYED` counter (Dropcount 0) that pulses MISSION END once every such attacker is gone. CAP and Strike add `OnKilled` → All destroyed on each aircraft, and they do not abort on bingo fuel. Abort events that Then a Goto pulse `Go Home Once` (Counter 1, Dropcount 0), which pulses that Goto timer once per flight. An event-owned Goto also pulses Force Complete, unless arrival at that waypoint starts Mission Complete — then the Goto timer pulses only the waypoint, and Force Complete runs from MISSION END after the flight is home. A report or Time on Target may still chain into that same Goto. Goto WP
+ground, per-hop altitude/priority override, optional north/east offset and a `loop_to` back to an earlier WP). `apply_mission_package` fills a CAP diamond or a strike (formation by aircraft role, 8 km IP, 3 km AttackArea for 2 min, Time on Target in parallel for the same 2 min, home waypoint, Mission Complete). A B-29 lead (`is_heavy_bomber`: `b29` / `simpleb29`) gets the heavy raid (`heavy_strike_orders`, 2026-12-04): Combat box `AIR_COMBAT_BOX` = 26 at 8000 m for the whole flight, IP ≥ 10 km (`HEAVY_STRIKE_IP_M`, also enforced in `place_strike_at`, `sync_strike_flights` and the Map's `keep_ip_clear_m` via `strike_ip_min_m`), WP 1 IP (Area 1000) → WP 3 bomb run over the target (Area 10000; numbered after home so WP 1 / WP 2 keep their meaning) → AttackArea 1 km / 600 s / medium → Time on Target 3 s started by `Bombs Away Once` (Counter 1) from the `Bombs Away` Complex Trigger (5 km, DropedBombs, `Country` + `ObjectScript` of the flight, armed by the bomb-run WP), any bomber's OnPlaneBingoBombs, or `FAILSAFE TARGET` (attack time + 60 s) → WP 2 home as before. `TemplateSeat::abort_losses` (default half the flight on a B-29 strike, builder row "Abort" on strike leads) adds `wire_abort`: per-aircraft OnKilled/OnDamaged → `Abort Loss n` (1×) → `Abort Tick n` (50 ms stagger) → `Abort Losses` (N) → `ABORT` → `Emergency Ordnance Drop` (FC, EmergencyOrdnanceDrop 1) + `Scrub Route` + `Abort RTB` (3 s) → Goto WP 2; Time on Target starting turns it off. `generate_template` runs `sync_strike_flights` first (wingmen take the lead's height, start type and ALL DESTROYED hook). Load reads `wp_area_m`, `bombs_start`, `abort_losses` back and consumes those MCUs (`is_heavy_strike_logic`). Formation id 11 (old Combat box index) loads and writes as 26. The order tree shows the start as `OrderTreeNode::Trigger` (`insert_trigger_nodes`), the builder's TOT panel picks it (`TotStart`, readiness `tot_trigger_ready`), and abort is a chip in the strike lead's event column (on from + Event ▾ › Abort on losses). 2026-12-05: any `is_attack_route_lead` (Goto → AttackArea → TOT → Goto home + Mission Complete, any TOT start) also gets `bingo_exit` (tree `OrderTreeNode::Exit`, `wire_bingo_exit`) and abort options `abort_on_damage` / `abort_enemy_m` (`wire_flight_extras`, `wire_abort`); Goto `wp_area_m` and Force Complete `emergency_drop` have builder controls; formation 19 = Pairs (`AIR_PAIRS`). Activate / Deactivate link MCUs through Targets, entities and Complex Triggers through Objects. Leave early can count gun ammo (`bingo_guns`), and strike leads can engage enemy aircraft (`engage_enemy_m`, `engage_s`, `engage_area_m`; `wire_engage`, tree chip in the event column, + Event ▾ › Engage enemy aircraft); `is_engage_area` marks its Attack Air AttackArea so strike-aiming helpers (template and Map) skip it. Engage options `engage_dump` (drop ordnance on the break) and `engage_route_only` (watch only until the attack starts; `Engage Air Route` sized by `route_reach`, stretched by `place_strike_at`). Every special chip opens its own panel in the builder (`TplSelect::Special`, `TplSpecial`, `draw_template_special_fields`) with its settings: `bombs_radius_m`, `bombs_failsafe_s`, `bingo_count` on the Time on Target; `abort_drop`, `abort_rtb_s`, `engage_priority` on the lead (defaults are the former fixed values). A new aircraft with no prototype height starts at 1500 m airstart; strike forces that height. `zone_out_enabled` false keeps Zone Out from running MISSION END. An `All destroyed` event ticks one `ALL DESTROYED` counter (Dropcount 0) that pulses MISSION END once every such attacker is gone. CAP and Strike add `OnKilled` → All destroyed on each aircraft, and they do not abort on bingo fuel. Abort events that Then a Goto pulse `Go Home Once` (Counter 1, Dropcount 0), which pulses that Goto timer once per flight. An event-owned Goto also pulses Force Complete, unless arrival at that waypoint starts Mission Complete — then the Goto timer pulses only the waypoint, and Force Complete runs from MISSION END after the flight is home. A report or Time on Target may still chain into that same Goto. Goto WP
 delays pulse only the WP MCU; on arrival the WP pulses Attack /
 AttackArea and Time on Target in parallel (list order doesn't matter,
 including a report stacked between them), and TOT expiry continues the
@@ -570,8 +726,91 @@ Generated at a fixed origin (40 000, 40 000) on a
 150 m MCU grid; moving it onto the map is the caller's job. Names other
 modes look for: `Zone IN`, `ENABLE / PULSE IN`, `MISSION END`,
 `Trigger Delete`, `Force Complete - High`. Never writes `NodeGates`.
+**Several strike flights in one template** (2026-12-06): `wire_strike_package`
+collects each flight's home report (`FlightHome`); with two or more, each
+flight's `WP 2 Prox k` and `FAILSAFE WP2 k` pulse a one-shot
+`Flight Done k` (Counter 1) instead of MISSION END, every aircraft's
+OnKilled ticks `Flight Lost k` (flight size) → `Flight Done k`, and the
+`FLIGHTS HOME` counter (number of flights) pulses MISSION END. ALL DESTROYED
+loses its MISSION END link when every hooked aircraft is in a gated flight
+(`StrikeWiring::gated`), so the last kill does not end the plan twice.
+Before this the first flight home ran MISSION END (Force Complete,
+Deactivate Units) for every flight. Bombs Away flights that share country
+and bomber scripts also list their own aircraft as `ObjectName` filters
+(`flight_object_names`, skipped if a name repeats), so the first box's
+bombs do not start the next box's Time on Target. `place_strike_at`
+moves later flights' hops with WP 1 / WP 2 (`box_routes`,
+`place_box_routes`: each flight's home is its waypoint nearest its own
+`WP 2 Prox k`, a hop nearer the target than the IP stays on the target,
+the rest keep their offset from WP 1, rotated with the formation; a hop on
+the flight's own AttackArea stays put) and puts each `WP 2 Prox k` and its
+mark on that flight's home. Each flight's Mission Complete timer also goes to
+its `Flight Done k`. One flight: output unchanged. All three are in
+`is_heavy_strike_logic` for load. `place_flight_attack_areas` (Map aim points
+of flights 2+) moves, with each AttackArea, that flight's waypoint and
+proximity on the old attack point, the Complex Trigger its waypoint arms,
+and the proximity's mark. The heavy strike breaks off after Time on Target:
+Force Complete (high) → `HEAVY_BREAK_S` timer → Formation → Goto WP 2
+(Area `HEAVY_HOME_AREA_M` 10 km — 5 km, the developers' IL-10 raid home hop,
+still left a box circling; a heavy
+flight's `WP 2 Prox` Distance is hypot(Area + 100, flight height), since its
+mark is on the ground).
+`PlaceLayout::CombatBox` places `BLACK_THURSDAY_BOX` (2026-12-07): the 16
+slots of the developers' Black Thursday lead box by NumberInFormation
+(forward, right, up), scaled by spacing / `PLACEMENT_SPACING`; groups sit in
+`BLACK_THURSDAY_BOXES` (`combat_box_group`: lead, left, right, slot box —
+the big diamond of boxes — and every 4 another diamond 7.5 km back).
+Generate faces each strike flight at its IP from its lead's own start
+(home + rotated group offset, iterated), so parallel routes stay parallel. Generate adds
+`place_height_offset` (the ±100 / −200 m diamond steps) to airborne seats;
+`infer_layout` takes it back off on load. `default_per_group` 16,
+`max_per_group` 16 (8 for other layouts, the Builder's limit and the
+loader's search). `air_formation_density` is Safe (1) for heavy bombers, as
+Black Thursday writes. `build_box_raid` uses Combat Box and takes the group
+step out with `place_offset`.
+`OrderSpec::wp_speed_kmh` (2026-12-07): a Goto hop's own MCU_Waypoint Speed
+(`hop_waypoint_speed`, else `waypoint_speed`); the chip shows it, the Builder
+has a Speed row beside Area / Altitude, `read_waypoints_into_opts` takes the
+most common Speed as the template speed and the others as hop speeds, and
+`wire_strike_package` times FAILSAFE IP / WP2 from the IP / home hop's own
+Speed. In a gated package each `Flight Done k` also pulses
+`Flight Force Complete k` (that lead, high) and `Flight Cleanup k` (2 s) →
+`Deactivate Flight k` (that flight's entities), so a box leaves as soon as it
+is done. `infer_layout` (load) tries the whole group in file order first (unchanged), then
+`infer_flight_layout`: every flight (`flights_of`: lead + followers by
+NumberInFormation) fitted around its lead in the lead's YOri frame with
+`layout_seat`, per group = largest flight; heights lose `place_height_offset`
+by seat in flight. No fit warns "Non-standard placement". `TemplateSeat::custom_place` (2026-12-07): a
+hand-placed start (north, east of origin, Layout frame); `seat_place_offset`
+uses it instead of `place_offset` in generate and the formation view, and no
+layout height step applies. Builder: left-drag a unit (`tpl_drag` holds the
+view's centre and scale), Place › Moved › Reset to layout, dashed ring.
+Load: a layout matches only if every unit is within `LAYOUT_MATCH_M` (5 m);
+otherwise `keep_loaded_places` keeps every position (from Zone IN, or the
+first unit; turned strike wingmen from their lead in the lead's YOri frame,
+leads follow the Layout from home). Library packages set `waypoint_speed` from
+`suggested_waypoint_speed_kmh` (`library_speed`); they wrote 100 before.
 **Template mode. Consumed by Exclusive (bombers.rs `inspect_plan`
 validates the cleanup graph).**
+
+### `airtask.rs` — Air Tasking and the built-in Air Support Library
+`builtin_library` (`SortieDef`: aircraft, side, `ships` per flight,
+`boxes` flights) and `build_sortie` / `build_cap` build each package with
+the current template. `boxes > 1` goes through `build_box_raid`: one lead
+per box with the strike package; heavy bombers take their slot in
+`HEAVY_BOX_BELOW` (heights; positions come from the Combat Box layout's
+`BLACK_THURSDAY_BOXES`, from the developers' 64-ship Black Thursday raid
+`DEMOBlackThursday.Mission`: lead box, left box 1.8 km back / 2.1 km left,
+right box 1.9 km back / 2.2 km right, slot box 5.3 km back; heights
+7500 / 8000 / 7000 / 6500 m, i.e. 500 m below `HEAVY_STRIKE_ALTITUDE_M`
+and the developers' 500 m steps). Each box's IP is the shared IP plus its
+diamond offset in the route frame, so routes run parallel as Black
+Thursday's do; the shared IP is first pushed out along its radial until
+every box IP clears 10 km. Home (WP 2) and bomb run are shared.
+`SortieDef::strike_only` (heavy bombers) opens the package on Strike with no
+Fighter Sweep button and makes `build_cap` refuse. Library entry
+**B-29 heavy raid** (`b29_raid`): 4 × 16 Simple B-29, USA 601, skill 2.
+Tests `b29_raid_*`, `placing_the_b29_raid_moves_every_box_route`.
 
 ### `weapon_range.rs` — weapon range data
 Range tables keyed by script type-id (artillery max, armor / MG max

@@ -14,8 +14,9 @@
 //! * `load_base_map` — Load base map… / Ctrl O
 //! * `apply_terrain` / `add_terrain_note` — export heights, every mode except Airfield
 //! * `map_fingerprint` — unsaved-edit check
-//! * `cancel_map_tool` / `pick_map_tool` / `map_tool_status` / `redo_last_mark`
-//! * `map_undo_kind` / `map_undo_label` / `restore_map_forces` / `remove_last_mark`
+//! * `cancel_map_tool` / `pick_map_tool` / `map_tool_status`
+//! * `settle_map_history` / `undo_map_step` / `redo_map_step` / `map_undo_label`
+//!   — the map's one undo history (`MapHistory`)
 //! * `ensure_side_textures` — list side markers, once per frame
 //!
 //! Presentation only. Group text is built by [`crate::frontlines`] and the
@@ -85,11 +86,11 @@ use crate::recon::{
 use crate::serialize::serialize_group;
 use crate::shell;
 use crate::template::{
-    STRIKE_IP_M, STRIKE_START_M, StrikePose, StrikeTargetClass, TRAIN_ZONE_IN_M, cap_circuit_m,
+    STRIKE_START_M, StrikePose, StrikeTargetClass, TRAIN_ZONE_IN_M, cap_circuit_m,
     center_cap_on, cover_attack_area, flight_anchor, is_cap_group, place_flight_attack_areas,
     place_strike_at, separable_flight_attacks, set_waypoint_xz, shift_flight, strike_geometry,
-    strike_ip_toward, strike_layout, strike_pose_from_start, strike_side, take_strike_missions,
-    waypoint_xz,
+    strike_ip_min_m, strike_ip_toward_m, strike_layout, strike_pose_from_start, strike_side,
+    take_strike_missions, waypoint_xz,
 };
 use crate::terrain::HeightStore;
 use crate::theme::{self, c};
@@ -130,6 +131,8 @@ pub(super) enum MapDrawingMode {
     PlaceAirStart,
     /// Drop a loaded strike. The bank index is `mission_place`.
     PlaceMission,
+    /// Click or drag over drawings and objectives to remove them (`erase_at`).
+    Erase,
 }
 
 /// Which handle of a placed strike is under the pointer.
@@ -163,9 +166,9 @@ pub(super) struct FlightAim {
 #[derive(Clone, Debug)]
 pub(super) struct StrikeObjective {
     pub(super) label: String,
-    class: StrikeTargetClass,
-    x: f64,
-    z: f64,
+    pub(super) class: StrikeTargetClass,
+    pub(super) x: f64,
+    pub(super) z: f64,
     /// Army Generator left a randomizer on this unit, so it may stay inactive.
     pub(super) may_not_spawn: bool,
 }
@@ -418,9 +421,10 @@ pub(super) struct PlacedMission {
     pub objective_mission: bool,
 }
 
-/// Map tool palette, top to bottom; keys 1–6 pick them (README §5.6).
+/// Map tools; keys 1–7 pick them (README §5.6). The palette shows the
+/// eraser (7) with the drawing tools (`MAP_PALETTE_ORDER`).
 /// (mode, icon, name, banner / status hint)
-pub(super) const MAP_TOOLS: [(MapDrawingMode, shell::ToolIcon, &str, &str); 6] = [
+pub(super) const MAP_TOOLS: [(MapDrawingMode, shell::ToolIcon, &str, &str); 7] = [
     (
         MapDrawingMode::None,
         shell::ToolIcon::Select,
@@ -457,7 +461,20 @@ pub(super) const MAP_TOOLS: [(MapDrawingMode, shell::ToolIcon, &str, &str); 6] =
         "NATO objective",
         "Click to place · Shift for more",
     ),
+    (
+        MapDrawingMode::Erase,
+        shell::ToolIcon::Eraser,
+        "Eraser",
+        "Click or drag over an arrow, salient, objective or the front · Esc to cancel",
+    ),
 ];
+
+/// `MAP_TOOLS` indexes top to bottom in the palette; `None` is a divider.
+const MAP_PALETTE_ORDER: [Option<usize>; 8] =
+    [Some(0), Some(1), Some(2), Some(3), Some(6), None, Some(4), Some(5)];
+
+/// How close (px) the eraser must come to a drawing to remove it.
+const ERASE_PX: f32 = 12.0;
 
 /// What a Map Clear or Remove can take away (README §6.3).
 pub(super) struct MapForces {
@@ -469,18 +486,17 @@ pub(super) struct MapForces {
     imported_fighters: Vec<ImportedFighterPack>,
     east_objectives: Vec<(f64, f64)>,
     nato_objectives: Vec<(f64, f64)>,
-    refs: Vec<MapRefGroup>,
+    /// Shared between snapshots while the references do not change.
+    refs: std::sync::Arc<Vec<MapRefGroup>>,
     air_starts: Vec<PlacedAirStart>,
-    mission_bank: Vec<MissionTemplate>,
+    /// Shared between snapshots while the bank does not change.
+    mission_bank: std::sync::Arc<Vec<MissionTemplate>>,
     missions: Vec<PlacedMission>,
-    /// Drawn lines, only for Clear lines / salients / arrows; restored only when set.
-    /// `ui.rs` reads this while settling undo, so the field is visible there.
-    pub(super) lines: Option<MapLines>,
-    /// Previous AO box, set when that box was resized or reset.
-    ao: Option<WorldAabb>,
+    lines: MapLines,
+    ao: WorldAabb,
 }
 
-/// What Clear lines / salients / arrows can take away.
+/// The drawn front, salients and arrows in a map snapshot.
 pub(super) struct MapLines {
     custom_front: Vec<(f64, f64)>,
     salients: Vec<Vec<(f64, f64)>>,
@@ -492,10 +508,101 @@ pub(super) struct MapLines {
     cleared_base: Vec<(f64, f64)>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum MapAction {
-    Drawing,
-    Clear,
+/// Fingerprint of each part of the map an undo step can change
+/// (`map_parts`). Equal parts mean nothing changed.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub(super) struct MapParts {
+    units: u64,
+    fighters: u64,
+    objectives: u64,
+    missions: u64,
+    bank: u64,
+    air_starts: u64,
+    refs: u64,
+    lines: u64,
+    ao: u64,
+}
+
+impl MapParts {
+    /// Undo label for a change no action named. `None` when only parts that
+    /// are not undo steps of their own changed (the reference list).
+    fn change_label(&self, now: &MapParts) -> Option<&'static str> {
+        let mut what = Vec::new();
+        if self.units != now.units {
+            what.push("Moved units");
+        }
+        if self.fighters != now.fighters {
+            what.push("Moved fighters");
+        }
+        if self.objectives != now.objectives {
+            what.push("Moved objectives");
+        }
+        if self.missions != now.missions || self.bank != now.bank {
+            what.push("Edited missions");
+        }
+        if self.air_starts != now.air_starts {
+            what.push("Moved an air start");
+        }
+        if self.lines != now.lines {
+            what.push("Edited the front and arrows");
+        }
+        if self.ao != now.ao {
+            what.push("Changed the AO");
+        }
+        match what.len() {
+            0 => None,
+            1 => Some(what[0]),
+            _ => Some("Edited the map"),
+        }
+    }
+}
+
+/// Undo steps kept on the map history.
+const MAP_HISTORY_DEPTH: usize = 50;
+
+/// Ctrl Z / Ctrl Y for Map, Forces, Air Support Library and Automatic
+/// Fighters: one linear history. Every change to the map's forces, drawings
+/// or AO is one step, whether it came from a drag on the map (a whole drag
+/// is one step), a drawing tool, a Clear, or a side panel. `settle` notices
+/// the change after the frame; the action that made it names it with
+/// `pending` (`record_map_undo`), otherwise `MapParts::change_label` does.
+#[derive(Default)]
+pub(super) struct MapHistory {
+    undo: Vec<(String, MapForces)>,
+    redo: Vec<(String, MapForces)>,
+    /// The settled map: what the next step restores.
+    base: Option<(MapParts, MapForces)>,
+    /// Label for the change being made now.
+    pending: Option<String>,
+}
+
+impl MapHistory {
+    pub(super) fn undo_label(&self) -> Option<&str> {
+        self.undo.last().map(|(l, _)| l.as_str())
+    }
+
+    pub(super) fn redo_label(&self) -> Option<&str> {
+        self.redo.last().map(|(l, _)| l.as_str())
+    }
+
+    fn push(&mut self, label: String, before: MapForces) {
+        self.undo.push((label, before));
+        if self.undo.len() > MAP_HISTORY_DEPTH {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+}
+
+fn hash_of(value: impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut h);
+    h.finish()
+}
+
+fn hash_debug(value: &impl std::fmt::Debug) -> u64 {
+    hash_of(format!("{value:?}"))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -511,7 +618,7 @@ impl MapDock {
     pub(super) fn tabs(refs: usize) -> [(MapDock, &'static str, Option<usize>); 4] {
         [
             (MapDock::Period, "Period", None),
-            (MapDock::Forces, "Forces", None),
+            (MapDock::Forces, "Layers", None),
             (MapDock::References, "References", Some(refs)),
             (MapDock::Terrain, "Terrain", None),
         ]
@@ -546,14 +653,53 @@ impl DrawnMark {
 #[derive(Clone)]
 pub(super) struct MapArmySlot {
     path: PathBuf,
-    entity: crate::ast::Il2Entity,
+    /// Name shown on Forces and written on the generated group ("Eastern
+    /// {name}"). Starts as the file name; the user can rename it.
+    name: String,
+    /// Shared so undo snapshots of the map do not copy the whole group.
+    entity: std::sync::Arc<crate::ast::Il2Entity>,
     eastern: bool,
     reposition: bool,
     copies: Vec<ArmyCopyInfo>,
-    ground: Option<MapGroundLayout>,
+    pub(in crate::ui) ground: Option<MapGroundLayout>,
     ships: Option<MapShipLayout>,
     /// Hidden groups stay in the file and are not drawn.
     shown: bool,
+    /// Forces › Recce: coalition map boxes, spotted box and X (`recce.rs`).
+    pub(in crate::ui) recce: bool,
+    /// Forces › Choke point: queue at a road bridge (`chokepoint.rs`).
+    pub(in crate::ui) choke: bool,
+}
+
+impl MapArmySlot {
+    /// Recce and Choke point start ticked when the file already has them.
+    fn overlay_flags(entity: &crate::ast::Il2Entity) -> (bool, bool) {
+        let paths = crate::recon::army_copy_paths(entity);
+        let mut recce = false;
+        let mut choke = false;
+        for path in &paths {
+            let copy = crate::recon::entity_at(entity, path);
+            recce |= crate::recce::has_recce(copy);
+            choke |= crate::chokepoint::is_choke_point(copy);
+        }
+        (recce, choke)
+    }
+}
+
+/// What a fighter card on Forces stands for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FighterCardKind {
+    /// The pack set up on Automatic Fighters, placed with Add to Forces.
+    Configured,
+    /// A loaded Automatic Fighters file, by index in `map_imported_fighters`.
+    Imported(usize),
+}
+
+pub(super) struct FighterCard {
+    kind: FighterCardKind,
+    eastern: bool,
+    title: String,
+    meta: String,
 }
 
 /// A Mission Tasking target pick. The map shows the front and the ground
@@ -632,6 +778,57 @@ fn preview_dot_style(kind: PreviewKind, in_box: bool) -> (Color32, f32) {
             };
             (color, if in_box { 2.2 } else { 1.4 })
         }
+    }
+}
+
+/// Stop a road column's waypoints short of the choke points in `zones`.
+fn stop_one_convoy(spot: &mut GroundSpot, zones: &[Vec<(f64, f64)>]) {
+    if zones.is_empty() {
+        return;
+    }
+    let lead = (spot.x, spot.z);
+    let Some(net) = spot.network.as_mut() else {
+        return;
+    };
+    if net.rail || net.waypoints.is_empty() {
+        return;
+    }
+    let lead = net.unit_xz.first().copied().unwrap_or(lead);
+    if crate::chokepoint::stop_before_chokes(lead, &mut net.waypoints, zones)
+        && !spot.waypoints.is_empty()
+    {
+        spot.waypoints = net.waypoints.clone();
+    }
+}
+
+/// Lay out each ground copy of a Choke point army at the bridge nearest
+/// its spot. A copy loaded back from a base map and not moved keeps the
+/// layout it was written with.
+fn lay_out_choke_points(root: &mut crate::ast::Il2Entity, slot: &MapArmySlot, spots: &[GroundSpot]) {
+    let paths = crate::recon::army_copy_paths(root);
+    let mut next_id = root.max_index() + 1;
+    let mut gi = 0usize;
+    for (path, copy) in paths.iter().zip(&slot.copies) {
+        if copy.kind == ArmyUnitKind::Ship {
+            continue;
+        }
+        let Some(spot) = spots.get(gi) else { break };
+        gi += 1;
+        let target = crate::recon::entity_at_mut(root, path);
+        if !slot.reposition
+            && crate::recon::ground_unchanged(spot, copy)
+            && crate::chokepoint::is_choke_point(target)
+        {
+            continue;
+        }
+        let Some(site) = crate::chokepoint::nearest_site(spot.x, spot.z) else {
+            continue;
+        };
+        let seed = crate::placement::mix_index(
+            (site.line as u64) << 8 | u64::from(site.toward > 0),
+            gi as u64,
+        );
+        crate::chokepoint::lay_out(target, &site, seed, &mut next_id);
     }
 }
 
@@ -956,6 +1153,29 @@ fn relief_color(y: f32) -> Color32 {
     Color32::from_rgb(r as u8, g as u8, b as u8)
 }
 
+/// Screen distance from `p` to the segment `a`–`b`.
+fn pointer_segment_distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let len2 = ab.length_sq();
+    if len2 < 1e-6 {
+        return p.distance(a);
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    p.distance(a + ab * t)
+}
+
+/// A waypoint must be this much nearer the pointer than a unit marker to be
+/// grabbed instead of the unit (`hit_route_waypoint`).
+const WP_UNIT_PREFER_PX: f32 = 4.0;
+
+impl super::GroupGeneratorApp {
+    /// Where world X/Z is drawn inside the "Korea map" widget `widget`, at the current zoom and pan.
+    #[cfg(test)]
+    pub(super) fn map_screen_pos(&self, widget: Rect, x: f64, z: f64) -> Pos2 {
+        world_to_pos(map_screen_rect(widget, self.map_view_uv()), x, z)
+    }
+}
+
 fn map_screen_rect(widget: Rect, view: Rect) -> Rect {
     let w = widget.width() / view.width().max(1e-6);
     let h = widget.height() / view.height().max(1e-6);
@@ -1000,6 +1220,10 @@ fn world_to_uv(x: f64, z: f64) -> Pos2 {
 
 /// Points within 1 m are one object, the same rule as `StrikeObjective`.
 const SAME_TARGET_M: f64 = 1.0;
+/// Heavy raid aim points start this far off the main target (see `flight_aims`).
+const HEAVY_AIM_RING_M: f64 = 400.0;
+/// A later flight's aim point this close to the main target rides with it.
+const AIM_ON_TARGET_M: f64 = 1_500.0;
 
 /// Zone In radii of flights on one target step by at least this much.
 /// An earlier flight is larger, so a player enters it first.
@@ -2085,7 +2309,7 @@ fn attack_areas_without_bombs(group: &crate::ast::Il2Entity) -> Vec<bool> {
     let planes = plane_payloads(group);
     let mut out = Vec::new();
     group.for_each(&mut |entity| {
-        if entity.block_type == "MCU_CMD_AttackArea" {
+        if entity.block_type == "MCU_CMD_AttackArea" && !crate::template::is_engage_area(entity) {
             out.push(attack_area_without_bombs(&planes, &entity.objects));
         }
     });
@@ -2507,10 +2731,24 @@ fn nudge_apart(x: f64, z: f64, kept: &[(f64, f64)]) -> (f64, f64) {
     (x, z)
 }
 
-/// Initial point stays at least [`STRIKE_IP_M`] from the target. `move_ip` pushes the
+/// Initial point stays at least [`crate::template::STRIKE_IP_M`] from the target. `move_ip` pushes the
 /// IP out; otherwise the target stops on that circle.
+#[cfg(test)]
 fn keep_ip_clear(ip_x: f64, ip_z: f64, target_x: f64, target_z: f64, move_ip: bool) -> (f64, f64) {
-    let min_m = f64::from(STRIKE_IP_M);
+    keep_ip_clear_m(ip_x, ip_z, target_x, target_z, move_ip, crate::template::STRIKE_IP_M)
+}
+
+/// [`keep_ip_clear`] with the strike's own minimum
+/// (`template::strike_ip_min_m`: 10 km for a heavy strike).
+fn keep_ip_clear_m(
+    ip_x: f64,
+    ip_z: f64,
+    target_x: f64,
+    target_z: f64,
+    move_ip: bool,
+    min_m: f32,
+) -> (f64, f64) {
+    let min_m = f64::from(min_m);
     let dx = ip_x - target_x;
     let dz = ip_z - target_z;
     let dist = dx.hypot(dz);
@@ -3161,6 +3399,19 @@ fn draw_map_label(painter: &egui::Painter, pos: Pos2, text: &str, color: Color32
     painter.text(pos, align, text, font, color);
 }
 
+/// A card title you can click and type over: bold, no frame until focused.
+fn rename_field(ui: &mut egui::Ui, id: impl std::hash::Hash, name: &mut String) -> egui::Response {
+    ui.add(
+        egui::TextEdit::singleline(name)
+            .id(egui::Id::new(id))
+            .frame(false)
+            .font(FontId::new(13.0, theme::bold_family()))
+            .desired_width(ui.available_width())
+            .min_size(Vec2::new(60.0, 28.0)),
+    )
+    .on_hover_text("Click to rename")
+}
+
 fn paint_unit_icon(
     ui: &mut egui::Ui,
     tex: Option<&egui::TextureHandle>,
@@ -3352,7 +3603,99 @@ fn ensure_direct_group(parent: &mut crate::ast::Il2Entity, name: &str, next_id: 
 }
 
 impl super::GroupGeneratorApp {
-    fn map_forces(&self) -> MapForces {
+    /// Fingerprints of everything an undo step restores.
+    pub(super) fn map_parts(&self) -> MapParts {
+        let units = hash_of((
+            hash_debug(&(&self.map_ships, &self.map_ground_east, &self.map_ground_nato)),
+            self.map_armies
+                .iter()
+                .map(|a| {
+                    hash_of((
+                        &a.path,
+                        &a.name,
+                        a.eastern,
+                        a.reposition,
+                        a.shown,
+                        a.recce,
+                        a.choke,
+                        hash_debug(&(&a.ground, &a.ships)),
+                    ))
+                })
+                .collect::<Vec<_>>(),
+        ));
+        let fighters = hash_of((
+            hash_debug(&self.map_fighters),
+            self.map_imported_fighters
+                .iter()
+                .map(|f| hash_debug(&(f.eastern, f.wave, &f.spots)))
+                .collect::<Vec<_>>(),
+        ));
+        let missions = hash_of(
+            self.map_missions
+                .iter()
+                .map(|m| {
+                    hash_of((
+                        (&m.name, m.eastern, &m.root, &m.target_label),
+                        hash_debug(&(
+                            (m.target_x, m.target_z, m.start_x, m.start_z, m.ip_x, m.ip_z),
+                            m.target_class.map(|c| c as u8),
+                            m.attacks
+                                .iter()
+                                .map(|a| (a.ordinal, a.x, a.z, &a.label, a.class.map(|c| c as u8)))
+                                .collect::<Vec<_>>(),
+                            (m.keep_template_attack, m.sequence, m.air_task, m.air_weight),
+                            (m.air_runs, m.air_spread, m.air_enabled, &m.air_path, m.hidden),
+                            (m.cap_minutes, &m.strike_cover, m.objective_mission),
+                        )),
+                    ))
+                })
+                .collect::<Vec<_>>(),
+        );
+        let bank = hash_of(
+            self.map_mission_bank
+                .iter()
+                .map(|t| (&t.name, t.eastern, &t.root))
+                .collect::<Vec<_>>(),
+        );
+        let a = self.front_aabb;
+        MapParts {
+            units,
+            fighters,
+            objectives: hash_debug(&(&self.east_objectives, &self.nato_objectives)),
+            missions,
+            bank,
+            air_starts: hash_debug(&self.placed_air_starts),
+            // References are only added or removed: their files and sizes are enough.
+            refs: hash_of(
+                self.map_refs
+                    .iter()
+                    .map(|r| (&r.path, r.entity.children.len()))
+                    .collect::<Vec<_>>(),
+            ),
+            lines: hash_debug(&(
+                &self.custom_front_xz,
+                &self.salients,
+                &self.attack_arrows,
+                self.front_locked,
+                self.locked_front_t,
+                self.front_cleared,
+                &self.cleared_base,
+            )),
+            ao: hash_debug(&(a.x_min, a.x_max, a.z_min, a.z_max)),
+        }
+    }
+
+    /// Everything an undo step restores. The reference list and the mission
+    /// bank are shared with `share` when `parts` says they are unchanged.
+    fn map_snapshot(&self, parts: &MapParts, share: Option<(&MapParts, &MapForces)>) -> MapForces {
+        let refs = match share {
+            Some((p, f)) if p.refs == parts.refs => std::sync::Arc::clone(&f.refs),
+            _ => std::sync::Arc::new(self.map_refs.clone()),
+        };
+        let mission_bank = match share {
+            Some((p, f)) if p.bank == parts.bank => std::sync::Arc::clone(&f.mission_bank),
+            _ => std::sync::Arc::new(self.map_mission_bank.clone()),
+        };
         MapForces {
             ships: self.map_ships.clone(),
             ground_east: self.map_ground_east.clone(),
@@ -3362,35 +3705,32 @@ impl super::GroupGeneratorApp {
             imported_fighters: self.map_imported_fighters.clone(),
             east_objectives: self.east_objectives.clone(),
             nato_objectives: self.nato_objectives.clone(),
-            refs: self.map_refs.clone(),
+            refs,
             air_starts: self.placed_air_starts.clone(),
-            mission_bank: self.map_mission_bank.clone(),
+            mission_bank,
             missions: self.map_missions.clone(),
-            lines: None,
-            ao: None,
+            lines: self.line_snapshot(),
+            ao: self.front_aabb,
         }
     }
 
-    pub(super) fn restore_map_forces(&mut self, f: MapForces) {
-        if let Some(lines) = f.lines {
-            self.custom_front_xz = lines.custom_front;
-            self.salients = lines.salients;
-            self.attack_arrows = lines.attack_arrows;
-            self.drawn_marks = lines.drawn_marks;
-            self.front_locked = lines.front_locked;
-            self.locked_front_t = lines.locked_front_t;
-            self.front_cleared = lines.front_cleared;
-            self.cleared_base = lines.cleared_base;
-            self.current_salient.clear();
-            self.attack_drag = None;
-            self.front_stroke = None;
-            self.clear_redo_stack();
-        }
-        if let Some(ao) = f.ao {
-            self.front_aabb = ao;
-            self.map_drag_uv = None;
-            self.ao_drag_before = None;
-        }
+    /// Put a snapshot back: forces, drawings and the AO, as they were.
+    fn restore_map_forces(&mut self, f: MapForces) {
+        let lines = f.lines;
+        self.custom_front_xz = lines.custom_front;
+        self.salients = lines.salients;
+        self.attack_arrows = lines.attack_arrows;
+        self.drawn_marks = lines.drawn_marks;
+        self.front_locked = lines.front_locked;
+        self.locked_front_t = lines.locked_front_t;
+        self.front_cleared = lines.front_cleared;
+        self.cleared_base = lines.cleared_base;
+        self.current_salient.clear();
+        self.attack_drag = None;
+        self.front_stroke = None;
+        self.front_aabb = f.ao;
+        self.map_drag_uv = None;
+        self.ao_drag_before = None;
         self.map_ships = f.ships;
         self.map_ground_east = f.ground_east;
         self.map_ground_nato = f.ground_nato;
@@ -3399,9 +3739,9 @@ impl super::GroupGeneratorApp {
         self.map_imported_fighters = f.imported_fighters;
         self.east_objectives = f.east_objectives;
         self.nato_objectives = f.nato_objectives;
-        self.map_refs = f.refs;
+        self.map_refs = std::sync::Arc::unwrap_or_clone(f.refs);
         self.placed_air_starts = f.air_starts;
-        self.map_mission_bank = f.mission_bank;
+        self.map_mission_bank = std::sync::Arc::unwrap_or_clone(f.mission_bank);
         self.map_missions = f.missions;
         self.mission_drag = None;
         self.mission_snap.clear();
@@ -3416,27 +3756,100 @@ impl super::GroupGeneratorApp {
         self.route_focus = None;
         self.fighter_drag = None;
         self.objective_drag = None;
-        self.reaim_map_ground();
+        self.mission_place = self
+            .mission_place
+            .filter(|&i| i < self.map_mission_bank.len());
     }
 
-    /// Call before a Map Clear / Remove so Ctrl Z can bring the forces back.
+    /// Once per frame (after the pages). A change since the last settled
+    /// map becomes one undo step. Nothing settles while a mouse button is
+    /// held, a text field has the keyboard, or a drawing is half done, so a
+    /// whole drag or a typed name is one step.
+    pub(super) fn settle_map_history(&mut self, ctx: &egui::Context) {
+        let busy = ctx.input(|i| i.pointer.any_down())
+            || ctx.wants_keyboard_input()
+            || self.map_stroke_in_progress();
+        if !busy {
+            self.settle_map_now();
+        }
+    }
+
+    fn settle_map_now(&mut self) {
+        let parts = self.map_parts();
+        match self.map_history.base.take() {
+            None => {
+                let snap = self.map_snapshot(&parts, None);
+                self.map_history.base = Some((parts, snap));
+                self.map_history.pending = None;
+            }
+            Some((old, before)) if old == parts => {
+                self.map_history.base = Some((old, before));
+                self.map_history.pending = None;
+            }
+            Some((old, before)) => {
+                let snap = self.map_snapshot(&parts, Some((&old, &before)));
+                let label = self
+                    .map_history
+                    .pending
+                    .take()
+                    .or_else(|| old.change_label(&parts).map(str::to_owned));
+                if let Some(label) = label {
+                    self.map_history.push(label, before);
+                }
+                self.map_history.base = Some((parts, snap));
+            }
+        }
+    }
+
+    /// Ctrl Z on the map stack. Returns what it undid.
+    pub(super) fn undo_map_step(&mut self) -> Option<String> {
+        if self.cancel_map_stroke() {
+            return Some("Unfinished drawing".into());
+        }
+        self.settle_map_now();
+        let (label, before) = self.map_history.undo.pop()?;
+        let (parts, now) = self.map_history.base.take()?;
+        self.restore_map_forces(before);
+        let after = self.map_parts();
+        let snap = self.map_snapshot(&after, Some((&parts, &now)));
+        self.map_history.redo.push((label.clone(), now));
+        self.map_history.base = Some((after, snap));
+        Some(label)
+    }
+
+    /// Ctrl Y on the map stack. Returns what it redid.
+    pub(super) fn redo_map_step(&mut self) -> Option<String> {
+        self.cancel_map_stroke();
+        self.settle_map_now();
+        let (label, after) = self.map_history.redo.pop()?;
+        let (parts, now) = self.map_history.base.take()?;
+        self.restore_map_forces(after);
+        let next = self.map_parts();
+        let snap = self.map_snapshot(&next, Some((&parts, &now)));
+        // Redo keeps the rest of the redo stack.
+        self.map_history.undo.push((label.clone(), now));
+        self.map_history.base = Some((next, snap));
+        Some(label)
+    }
+
+    /// Forget every map step (a base map was loaded, or Reset).
+    pub(super) fn reset_map_history(&mut self) {
+        self.map_history = MapHistory::default();
+    }
+
+    /// Name the map change being made now. The history takes the step when
+    /// the frame settles (`settle_map_history`); Ctrl Z brings back the map
+    /// as it was before it.
     fn record_map_undo(&mut self, label: String) {
-        self.map_undo.record(label, self.map_forces());
-        self.map_undo_marks = self.drawn_marks.len();
-        self.map_last = MapAction::Clear;
+        self.map_history.pending = Some(label);
     }
 
     /// Remember `before` as the AO box Ctrl Z should restore. No-op when the
     /// box did not change. The snapshot keeps the forces as they are now.
     fn record_ao_undo(&mut self, before: WorldAabb, label: &str) {
-        if before == self.front_aabb {
-            return;
+        if before != self.front_aabb {
+            self.record_map_undo(label.to_string());
         }
-        let mut snapshot = self.map_forces();
-        snapshot.ao = Some(before);
-        self.map_undo.record(label, snapshot);
-        self.map_undo_marks = self.drawn_marks.len();
-        self.map_last = MapAction::Clear;
     }
 
     /// Clear lines / salients / arrows (Period tab), undoable with Ctrl Z.
@@ -3462,10 +3875,7 @@ impl super::GroupGeneratorApp {
                 format!("{} and {last}", parts.join(", "))
             }
         };
-        let mut snapshot = self.map_forces();
-        snapshot.lines = Some(self.line_snapshot());
-        self.map_undo.record(format!("Cleared {what}"), snapshot);
-        self.map_last = MapAction::Clear;
+        self.record_map_undo(format!("Cleared {what}"));
         if front {
             self.custom_front_xz.clear();
             self.front_stroke = None;
@@ -3485,8 +3895,6 @@ impl super::GroupGeneratorApp {
             self.attack_drag = None;
             self.drawn_marks.retain(|m| *m != DrawnMark::AttackArrow);
         }
-        self.clear_redo_stack();
-        self.map_undo_marks = self.drawn_marks.len();
     }
 
     fn line_snapshot(&self) -> MapLines {
@@ -3505,10 +3913,7 @@ impl super::GroupGeneratorApp {
     /// Hide the main front. Salients stay, and still sit on the line they were drawn against.
     fn clear_main_front(&mut self) {
         let base = self.front_line_xz();
-        let mut snapshot = self.map_forces();
-        snapshot.lines = Some(self.line_snapshot());
-        self.map_undo.record("Cleared the front", snapshot);
-        self.map_last = MapAction::Clear;
+        self.record_map_undo("Cleared the front".into());
         self.custom_front_xz.clear();
         self.front_stroke = None;
         self.forget_front_marks();
@@ -3516,8 +3921,6 @@ impl super::GroupGeneratorApp {
         self.locked_front_t = None;
         self.cleared_base = base;
         self.front_cleared = true;
-        self.clear_redo_stack();
-        self.map_undo_marks = self.drawn_marks.len();
     }
 
     /// Freeze the main front against the date slider. A drawn salient is left as it is.
@@ -3537,27 +3940,12 @@ impl super::GroupGeneratorApp {
         }
     }
 
-    /// What Ctrl Z undoes next on Map: the last action kind, falling back to
-    /// the other kind when nothing of the last kind is left.
-    pub(super) fn map_undo_kind(&self) -> Option<MapAction> {
-        let drawing = self.map_has_marks();
-        let clear = self.map_undo.label().is_some();
-        match self.map_last {
-            MapAction::Drawing if drawing => Some(MapAction::Drawing),
-            MapAction::Clear if clear => Some(MapAction::Clear),
-            _ if drawing => Some(MapAction::Drawing),
-            _ if clear => Some(MapAction::Clear),
-            _ => None,
-        }
-    }
-
     /// Status-bar label for what Ctrl Z undoes next on Map.
     pub(super) fn map_undo_label(&self) -> Option<&str> {
-        match self.map_undo_kind()? {
-            MapAction::Clear => self.map_undo.label(),
-            MapAction::Drawing if self.map_stroke_in_progress() => Some("Unfinished drawing"),
-            MapAction::Drawing => self.drawn_marks.last().map(|m| m.label()),
+        if self.map_stroke_in_progress() {
+            return Some("Unfinished drawing");
         }
+        self.map_history.undo_label()
     }
 
     pub(super) fn map_fingerprint(&self) -> String {
@@ -3601,6 +3989,7 @@ impl super::GroupGeneratorApp {
                     &self.objective_checked,
                     self.objective_nato_pct,
                     self.objective_dprk_pct,
+                    (self.objective_nato_unit_pct, self.objective_dprk_unit_pct),
                     self.objective_nato_aircraft,
                     self.objective_dprk_aircraft,
                     self.objective_nato_mission,
@@ -4162,7 +4551,6 @@ impl super::GroupGeneratorApp {
         self.attack_drag = None;
         if let Some(prev_len) = self.front_stroke.take() {
             self.custom_front_xz.truncate(prev_len);
-            self.map_undo.rebase();
         }
         had
     }
@@ -4235,9 +4623,7 @@ impl super::GroupGeneratorApp {
     /// last action (Ctrl Z undoes it before any earlier Clear).
     fn note_map_drawing(&mut self, mark: DrawnMark) {
         self.drawn_marks.push(mark);
-        self.clear_redo_stack();
-        self.map_last = MapAction::Drawing;
-        self.map_undo.rebase();
+        self.record_map_undo(mark.label().to_string());
     }
 
     /// Front strokes lose their undo when the front is replaced (date slider,
@@ -4245,8 +4631,6 @@ impl super::GroupGeneratorApp {
     fn forget_front_marks(&mut self) {
         self.front_stroke = None;
         self.drawn_marks.retain(|m| !m.is_front());
-        self.redo_marks.retain(|m| !m.is_front());
-        self.redo_fronts.clear();
     }
 
     /// "Tool: Salient · right-click to finish · Esc to cancel" while a tool is active.
@@ -4274,21 +4658,26 @@ impl super::GroupGeneratorApp {
             .map(|t| format!("Tool: {} · {}", t.2, t.3))
     }
 
-    /// Mockup 2f: tools 1–6 with painted icons and their key in the corner,
-    /// a divider between the drawing tools and the objective flags, the air
-    /// start tool with those flags, then Undo / Redo at the bottom.
+    /// Mockup 2f: tools 1–7 with painted icons and their key in the corner,
+    /// a divider between the drawing tools (with the eraser) and the
+    /// objective flags, the air start tool with those flags, Clear all arrows
+    /// and Clear the front line, then Undo / Redo at the bottom.
     fn map_tool_palette(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing.y = 4.0;
-        for (i, (mode, icon, name, _)) in MAP_TOOLS.iter().enumerate() {
-            if i == 4 {
-                let (r, _) =
-                    ui.allocate_exact_size(Vec2::new(shell::TOOL_SIZE, 9.0), Sense::hover());
-                ui.painter().hline(
-                    (r.center().x - 14.0)..=(r.center().x + 14.0),
-                    r.center().y,
-                    Stroke::new(1.0_f32, c::DIVIDER),
-                );
-            }
+        let divider = |ui: &mut egui::Ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(shell::TOOL_SIZE, 9.0), Sense::hover());
+            ui.painter().hline(
+                (r.center().x - 14.0)..=(r.center().x + 14.0),
+                r.center().y,
+                Stroke::new(1.0_f32, c::DIVIDER),
+            );
+        };
+        for slot in MAP_PALETTE_ORDER {
+            let Some(i) = slot else {
+                divider(ui);
+                continue;
+            };
+            let (mode, icon, name, _) = &MAP_TOOLS[i];
             let tint = match mode {
                 MapDrawingMode::PlaceEastObjective => Some(c::DPRK),
                 MapDrawingMode::PlaceNatoObjective => Some(c::NATO),
@@ -4337,23 +4726,69 @@ impl super::GroupGeneratorApp {
         {
             self.arm_side_air_start(true);
         }
+        divider(ui);
+        let has_arrows = !self.attack_arrows.is_empty() || self.attack_drag.is_some();
+        let clear_arrows = ui
+            .add_enabled_ui(has_arrows, |ui| {
+                if !has_arrows {
+                    ui.set_opacity(0.4);
+                }
+                shell::tool_icon_button(
+                    ui,
+                    shell::ToolIcon::ClearArrows,
+                    None,
+                    "Clear all arrows",
+                    "",
+                    false,
+                    false,
+                )
+                .clicked()
+            })
+            .inner;
+        if clear_arrows {
+            self.clear_map_lines(false, false, true);
+        }
+        let has_front = !self.front_cleared || !self.custom_front_xz.is_empty();
+        let clear_front = ui
+            .add_enabled_ui(has_front, |ui| {
+                if !has_front {
+                    ui.set_opacity(0.4);
+                }
+                shell::tool_icon_button(
+                    ui,
+                    shell::ToolIcon::ClearFront,
+                    None,
+                    "Clear the front line",
+                    "",
+                    false,
+                    false,
+                )
+                .clicked()
+            })
+            .inner;
+        if clear_front {
+            self.clear_main_front();
+        }
         ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
-            let can_redo = !self.redo_marks.is_empty();
+            let redo_label = self.map_history.redo_label().map(str::to_owned);
             let undo_label = self.map_undo_label().map(str::to_owned);
             // Disabled tools fade to 40 % (README §5.6).
             let mut redo = false;
             let mut undo = false;
             ui.scope(|ui| {
-                if !can_redo {
+                if redo_label.is_none() {
                     ui.disable();
                     ui.set_opacity(0.4);
                 }
+                let tip = redo_label
+                    .as_deref()
+                    .map_or("Redo".to_string(), |l| format!("Redo: {l}"));
                 redo = shell::tool_icon_button(
                     ui,
                     shell::ToolIcon::Redo,
                     None,
-                    "Redo drawing",
+                    &tip,
                     "Ctrl Y",
                     false,
                     false,
@@ -4380,7 +4815,7 @@ impl super::GroupGeneratorApp {
                 .clicked();
             });
             if redo {
-                self.redo_last_mark();
+                self.redo_current_tab();
             }
             if undo {
                 self.undo_current_tab();
@@ -4765,13 +5200,14 @@ impl super::GroupGeneratorApp {
             return;
         };
         self.air_selected = None;
+        let strike_only = def.strike_only();
         self.air_draft = Some(AirPackageDraft {
             name: def.name.to_string(),
             eastern: !def.nato,
             library: Some(library_index),
             roots: Vec::new(),
             path: None,
-            kind: None,
+            kind: strike_only.then_some(PackageKind::Strike),
             static_kind: StaticTargetKind::Airfields,
             target: None,
             home: PackageHome::Rear,
@@ -4780,10 +5216,14 @@ impl super::GroupGeneratorApp {
             targets: Vec::new(),
             editing: None,
         });
-        self.status = Status::Info(format!(
-            "{} is in the middle. Choose Fighter Sweep or Strike, then set the mission.",
-            def.name
-        ));
+        self.status = Status::Info(if strike_only {
+            format!("{} is in the middle. Set the strike target.", def.name)
+        } else {
+            format!(
+                "{} is in the middle. Choose Fighter Sweep or Strike, then set the mission.",
+                def.name
+            )
+        });
     }
 
     /// Show a template package in the center. It is not placed yet.
@@ -4980,7 +5420,7 @@ impl super::GroupGeneratorApp {
         }
         self.set_mode(super::AppMode::Map);
         self.status = Status::Info(format!(
-            "The circle is 500 m. Click to list every block inside it for the {} objective. Esc returns to tasking.",
+            "The circle is 500 m. Click to list every block inside it for the {} objective. Esc returns to Objectives.",
             side.label()
         ));
     }
@@ -4990,7 +5430,7 @@ impl super::GroupGeneratorApp {
             return;
         }
         self.objective_pick = None;
-        self.set_mode(super::AppMode::AirTasking);
+        self.go_page(super::Page::Objectives);
         self.status = Status::Info("Objective pick cancelled.".into());
     }
 
@@ -5441,8 +5881,10 @@ impl super::GroupGeneratorApp {
         let target_z = mission.target_z;
         mission.start_x = home_x.clamp(MAP_MIN, MAP_MAX);
         mission.start_z = home_z.clamp(MAP_MIN, MAP_MAX);
-        let (ip_x, ip_z) = strike_ip_toward(mission.start_x, mission.start_z, target_x, target_z);
-        let (ip_x, ip_z) = keep_ip_clear(ip_x, ip_z, target_x, target_z, true);
+        let ip_min = strike_ip_min_m(&mission.root);
+        let (ip_x, ip_z) =
+            strike_ip_toward_m(mission.start_x, mission.start_z, target_x, target_z, ip_min);
+        let (ip_x, ip_z) = keep_ip_clear_m(ip_x, ip_z, target_x, target_z, true, ip_min);
         mission.ip_x = ip_x;
         mission.ip_z = ip_z;
     }
@@ -5921,93 +6363,69 @@ impl super::GroupGeneratorApp {
 
     /// Placed automatic fighters, one row each. Placement controls sit above
     /// Pack on Automatic fighters.
+    /// Forces, right: one card per placed fighter set, like the unit cards,
+    /// then Load DPRK… / Load NATO… for a saved Automatic Fighters file.
     pub(super) fn task_fighter_list(&mut self, ui: &mut egui::Ui) {
-        let lines = self.placed_fighter_lines();
-        shell::section_title(ui, "Automatic fighters", Some(&lines.len().to_string()));
-        if lines.is_empty() {
-            shell::hint(ui, "None placed.", false);
-            return;
+        self.ensure_map_assets(ui.ctx());
+        let cards = self.fighter_cards();
+        shell::section_title(ui, "Automatic fighters", Some(&cards.len().to_string()));
+        if cards.is_empty() {
+            shell::hint(
+                ui,
+                "None placed. Set up a pack on Automatic Fighters, then Add to Forces.",
+                false,
+            );
         }
-        for (eastern, label) in lines {
-            ui.horizontal(|ui| {
-                shell::side_marker(ui, shell::Side::from_eastern(eastern), 12.0);
-                let width = ui.available_width();
-                ui.add_sized([width, 18.0], egui::Label::new(label).truncate());
-            });
-        }
-    }
-
-    /// One row per placed pack: side, name or pack number, wave, group count.
-    fn placed_fighter_lines(&self) -> Vec<(bool, String)> {
-        if !self.map_imported_fighters.is_empty() {
-            return self
-                .map_imported_fighters
-                .iter()
-                .enumerate()
-                .map(|(i, pack)| {
-                    let title = pack
-                        .root
-                        .name()
-                        .filter(|n| !n.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| format!("pack {}", i + 1));
-                    let label = format!(
-                        "{} · {title} · wave {} · {}",
-                        if pack.eastern { "DPRK" } else { "NATO" },
-                        pack.wave,
-                        group_count_label(pack.spots.len()),
+        let mut remove: Option<FighterCardKind> = None;
+        let mut reload: Option<bool> = None;
+        for card in &cards {
+            let tex = if card.eastern {
+                self.fighter_tex_east.clone()
+            } else {
+                self.fighter_tex_nato.clone()
+            };
+            shell::card(ui, false, |ui| {
+                ui.horizontal(|ui| {
+                    paint_unit_icon(ui, tex.as_ref(), 28.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&card.title).font(FontId::new(13.0, theme::bold_family())),
+                        )
+                        .truncate(),
                     );
-                    (pack.eastern, label)
-                })
-                .collect();
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Remove").clicked() {
+                            remove = Some(card.kind);
+                        }
+                    });
+                });
+                ui.label(RichText::new(&card.meta).small().color(c::NEUTRAL_700));
+                if matches!(card.kind, FighterCardKind::Configured)
+                    && ui
+                        .add_sized(
+                            [ui.available_width(), 28.0],
+                            egui::Button::new("Reload position"),
+                        )
+                        .on_hover_text("Place this pack in its coalition zone again")
+                        .clicked()
+                {
+                    reload = Some(card.eastern);
+                }
+            });
+            ui.add_space(4.0);
         }
-        let Some(layout) = &self.map_fighters else {
-            return Vec::new();
-        };
-        let mut by_pack: std::collections::BTreeMap<u32, (u32, usize)> =
-            std::collections::BTreeMap::new();
-        for spot in &layout.spots {
-            let entry = by_pack.entry(spot.pack).or_insert((spot.wave, 0));
-            entry.0 = spot.wave;
-            entry.1 += 1;
+        match remove {
+            Some(FighterCardKind::Configured) => {
+                if let Some(eastern) = self.map_fighters.as_ref().map(|l| l.eastern) {
+                    self.clear_side_fighters(eastern);
+                }
+            }
+            Some(FighterCardKind::Imported(i)) => self.remove_imported_fighter_pack(i),
+            None => {}
         }
-        let side = if layout.eastern { "DPRK" } else { "NATO" };
-        by_pack
-            .into_iter()
-            .filter(|(_, (_, groups))| *groups > 0)
-            .map(|(pack, (wave, groups))| {
-                (
-                    layout.eastern,
-                    format!(
-                        "{side} · pack {} · wave {wave} · {}",
-                        pack + 1,
-                        group_count_label(groups)
-                    ),
-                )
-            })
-            .collect()
-    }
-
-    /// Place, load, and clear. The map parks them in the coalition zone.
-    pub(super) fn task_fighters(&mut self, ui: &mut egui::Ui) {
-        ui.spacing_mut().slider_width = 110.0;
-        shell::section_title(ui, "Place on the map", None);
-        ui.horizontal(|ui| {
-            if ui
-                .button("Place DPRK")
-                .on_hover_text("Place DPRK fighters in their coalition zone")
-                .clicked()
-            {
-                self.place_map_fighters(true);
-            }
-            if ui
-                .button("Place NATO")
-                .on_hover_text("Place NATO fighters in their coalition zone")
-                .clicked()
-            {
-                self.place_map_fighters(false);
-            }
-        });
+        if let Some(eastern) = reload {
+            self.place_map_fighters(eastern);
+        }
         ui.horizontal(|ui| {
             if ui
                 .button("Load DPRK…")
@@ -6024,67 +6442,227 @@ impl super::GroupGeneratorApp {
                 self.load_map_fighters(false);
             }
         });
-        labeled_slider(ui, "Groups at once", &mut self.fighter_waves, 1..=6);
-        ui.checkbox(
-            &mut self.fighter_fill,
-            format!("Fill AO (up to {MAX_PACKS} at once)"),
-        )
-        .on_hover_text(
-            "Cover the whole coalition zone at Zone In spacing, including narrow parts. Groups at once split the spots evenly, up to 8 packs.",
+    }
+
+    /// Forces, Aircraft column: the automatic fighters, then the air support
+    /// missions set up in the Air Support Library.
+    pub(super) fn forces_aircraft(&mut self, ui: &mut egui::Ui) {
+        shell::section_title(ui, "Aircraft", None);
+        self.task_fighter_list(ui);
+        ui.add_space(8.0);
+        ui.separator();
+        shell::section_title(
+            ui,
+            "Air support",
+            Some(&self.map_missions.len().to_string()),
         );
-        let clear_dprk_f = self.side_has_fighters(true);
-        let clear_nato_f = self.side_has_fighters(false);
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(clear_dprk_f, |ui| {
+        if self.map_missions.is_empty() {
+            shell::hint(
+                ui,
+                "None yet. Set up a package in the Air Support Library, then Add to Forces.",
+                false,
+            );
+        }
+        let mut remove = None;
+        let mut open = None;
+        let mut renamed: Option<(usize, String)> = None;
+        for i in 0..self.map_missions.len() {
+            let mission = &self.map_missions[i];
+            let eastern = mission.eastern;
+            let tex = if eastern {
+                self.strike_tex_east.clone()
+            } else {
+                self.strike_tex_nato.clone()
+            };
+            let mut title = mission.name.clone();
+            let meta = format!(
+                "{} · {} · {}{}",
+                if eastern { "DPRK" } else { "NATO" },
+                if mission.air_task { "sortie" } else { "strike" },
+                mission.target_label,
+                if mission.air_task && !mission.air_enabled {
+                    " · left out"
+                } else {
+                    ""
+                }
+            );
+            shell::card(ui, false, |ui| {
+                ui.horizontal(|ui| {
+                    paint_unit_icon(ui, tex.as_ref(), 28.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Remove").clicked() {
+                            remove = Some(i);
+                        }
+                        if rename_field(ui, ("mission_name", i), &mut title).changed()
+                            && !title.trim().is_empty()
+                        {
+                            renamed = Some((i, title.clone()));
+                        }
+                    });
+                });
+                ui.label(RichText::new(meta).small().color(c::NEUTRAL_700));
                 if ui
-                    .button("Clear DPRK")
-                    .on_hover_text("Clear DPRK fighters. Ctrl Z brings them back.")
+                    .add_sized(
+                        [ui.available_width(), 28.0],
+                        egui::Button::new("Activation"),
+                    )
+                    .on_hover_text("Set when it may launch, its weight and its runs on Activation › Timer")
                     .clicked()
                 {
-                    self.clear_side_fighters(true);
+                    open = Some(i);
                 }
             });
-            ui.add_enabled_ui(clear_nato_f, |ui| {
-                if ui
-                    .button("Clear NATO")
-                    .on_hover_text("Clear NATO fighters. Ctrl Z brings them back.")
-                    .clicked()
-                {
-                    self.clear_side_fighters(false);
+            ui.add_space(4.0);
+        }
+        if let Some((i, name)) = renamed {
+            self.map_missions[i].name = name;
+        }
+        if let Some(i) = remove {
+            let name = self.map_missions[i].name.clone();
+            self.map_missions.remove(i);
+            self.air_selected = None;
+            self.status = Status::Info(format!("{name} was removed from Forces."));
+        } else if let Some(i) = open {
+            self.go_activation(super::ActivationView::Timer);
+            self.air_draft = None;
+            self.air_selected = Some(i);
+        }
+        if ui
+            .add_sized(
+                [ui.available_width(), 28.0],
+                egui::Button::new("Air Support Library ›"),
+            )
+            .clicked()
+        {
+            self.go_page(super::Page::Library);
+        }
+    }
+
+    /// The fighter cards on Forces: one per loaded pack file, or one for the
+    /// pack set up on Automatic Fighters.
+    fn fighter_cards(&self) -> Vec<FighterCard> {
+        if !self.map_imported_fighters.is_empty() {
+            return self
+                .map_imported_fighters
+                .iter()
+                .enumerate()
+                .map(|(i, pack)| FighterCard {
+                    kind: FighterCardKind::Imported(i),
+                    eastern: pack.eastern,
+                    title: pack
+                        .root
+                        .name()
+                        .filter(|n| !n.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("Pack {}", i + 1)),
+                    meta: format!(
+                        "{} · wave {} · {}",
+                        if pack.eastern { "DPRK" } else { "NATO" },
+                        pack.wave,
+                        group_count_label(pack.spots.len())
+                    ),
+                })
+                .collect();
+        }
+        let Some(layout) = self.map_fighters.as_ref().filter(|l| !l.spots.is_empty()) else {
+            return Vec::new();
+        };
+        let mut packs: Vec<u32> = layout.spots.iter().map(|s| s.pack).collect();
+        packs.sort_unstable();
+        packs.dedup();
+        vec![FighterCard {
+            kind: FighterCardKind::Configured,
+            eastern: layout.eastern,
+            title: "Automatic Fighters".into(),
+            meta: format!(
+                "{} · {} · {} pack{} · {}",
+                if layout.eastern { "DPRK" } else { "NATO" },
+                self.fighter_mix_label(),
+                packs.len(),
+                if packs.len() == 1 { "" } else { "s" },
+                group_count_label(layout.spots.len())
+            ),
+        }]
+    }
+
+    /// Removes one loaded fighter pack and its icons; Ctrl Z brings it back.
+    fn remove_imported_fighter_pack(&mut self, index: usize) {
+        if index >= self.map_imported_fighters.len() {
+            return;
+        }
+        self.record_map_undo("Removed a fighter pack".into());
+        self.map_imported_fighters.remove(index);
+        if self.map_imported_fighters.is_empty() {
+            self.map_fighters = None;
+        } else if let Some(layout) = &mut self.map_fighters {
+            layout.spots.retain(|s| s.pack != index as u32);
+            for spot in &mut layout.spots {
+                if spot.pack > index as u32 {
+                    spot.pack -= 1;
                 }
-            });
-        });
+            }
+        }
+        self.fighter_drag = None;
     }
 
     /// Placed units on the Objectives sub-mode. A checked unit scores for the other side.
+    /// Objectives, left: for each side's objective, the other side's forces
+    /// it can destroy (placed units, mission aircraft, automatic fighters)
+    /// and how many of them must go.
     pub(super) fn objective_units_panel(&mut self, ui: &mut egui::Ui) {
-        let (nato, dprk) = self.placed_side_counts();
-        shell::section_title(ui, "Placed Units", None);
-        ui.horizontal(|ui| {
-            shell::side_marker(ui, shell::Side::Nato, 12.0);
-            ui.label(format!("NATO · {}", unit_count_label(nato)));
-        });
-        ui.horizontal(|ui| {
-            shell::side_marker(ui, shell::Side::Dprk, 12.0);
-            ui.label(format!("DPRK · {}", unit_count_label(dprk)));
-        });
         shell::hint(
             ui,
-            "A checked unit scores for the other side. Destroying a DPRK unit counts toward the NATO objective.",
+            "A side completes its objective when it reaches any one goal: the other side's forces below, or its map targets on the right.",
             false,
         );
-        let rows = self.objective_rows();
+        ui.add_space(4.0);
+        self.objective_forces(ui, ObjectiveSide::Nato);
+        ui.add_space(8.0);
+        ui.separator();
+        self.objective_forces(ui, ObjectiveSide::Dprk);
+    }
+
+    /// One side's objective: each kind of enemy force, with the slider that
+    /// says how many of it must be destroyed right under its list.
+    fn objective_forces(&mut self, ui: &mut egui::Ui, side: ObjectiveSide) {
+        self.ensure_map_assets(ui.ctx());
+        // NATO's objective is to destroy DPRK (eastern) forces, and back.
+        let enemy_eastern = side == ObjectiveSide::Nato;
+        let enemy = if enemy_eastern { "DPRK" } else { "NATO" };
+        let enemy_side = shell::Side::from_eastern(enemy_eastern);
+        let bold = |text: &str| RichText::new(text).font(FontId::new(13.0, theme::bold_family()));
+        ui.horizontal(|ui| {
+            shell::side_marker(ui, shell::Side::from_eastern(!enemy_eastern), 14.0);
+            ui.label(
+                RichText::new(format!("{} objective", side.label()))
+                    .font(FontId::new(16.0, theme::heading_family())),
+            );
+        });
+        ui.label(
+            RichText::new(format!("{} must destroy these {enemy} forces", side.label()))
+                .color(c::NEUTRAL_700),
+        );
+        ui.add_space(4.0);
+
+        // Placed units, then their share.
+        ui.label(bold("Placed units"));
+        let rows: Vec<_> = self
+            .objective_rows()
+            .into_iter()
+            .filter(|(source, _)| source.eastern() == enemy_eastern)
+            .collect();
         if rows.is_empty() {
-            shell::hint(ui, "None placed.", false);
+            shell::hint(ui, &format!("No {enemy} units placed."), false);
         }
         for (source, label) in &rows {
             let mut on = self.objective_checked.iter().any(|kept| kept == source);
             ui.horizontal(|ui| {
                 if ui
                     .checkbox(&mut on, "")
-                    .on_hover_text(
-                        "Count every object in this unit toward the other side's Trigger Counter.",
-                    )
+                    .on_hover_text(format!(
+                        "Count every object in this unit toward the {} objective.",
+                        side.label()
+                    ))
                     .changed()
                 {
                     if on {
@@ -6093,39 +6671,41 @@ impl super::GroupGeneratorApp {
                         self.objective_checked.retain(|kept| kept != source);
                     }
                 }
-                shell::side_marker(ui, shell::Side::from_eastern(source.eastern()), 12.0);
+                shell::side_marker(ui, enemy_side, 12.0);
                 let width = ui.available_width();
                 ui.add_sized([width, 18.0], egui::Label::new(label).truncate());
             });
         }
-        ui.add_space(8.0);
-        ui.separator();
-        self.mission_aircraft_panel(ui);
-    }
-
-    /// Missions whose aircraft can count toward the other side's objective.
-    fn mission_aircraft_panel(&mut self, ui: &mut egui::Ui) {
-        let (nato, dprk) = self.magazine_aircraft();
-        shell::section_title(ui, "Mission Aircraft", None);
-        ui.horizontal(|ui| {
-            shell::side_marker(ui, shell::Side::Nato, 12.0);
-            ui.label(format!("NATO · {}", aircraft_count_label(nato)));
-        });
-        ui.horizontal(|ui| {
-            shell::side_marker(ui, shell::Side::Dprk, 12.0);
-            ui.label(format!("DPRK · {}", aircraft_count_label(dprk)));
-        });
-        shell::hint(
-            ui,
-            "Check a mission to count its aircraft. The other side's slider sets how many must be destroyed.",
-            false,
-        );
-        if self.map_missions.is_empty() {
-            shell::hint(ui, "None in the magazine.", false);
-            return;
+        let any_units = rows
+            .iter()
+            .any(|(source, _)| self.objective_checked.iter().any(|kept| kept == source));
+        {
+            let unit_pct = match side {
+                ObjectiveSide::Nato => &mut self.objective_nato_unit_pct,
+                ObjectiveSide::Dprk => &mut self.objective_dprk_unit_pct,
+            };
+            *unit_pct = (*unit_pct).clamp(1, 100);
+            ui.add_enabled_ui(any_units, |ui| {
+                labeled_slider_suffix(
+                    ui,
+                    &format!("{enemy} placed units to destroy"),
+                    unit_pct,
+                    1..=100,
+                    "%",
+                );
+            });
         }
-        for i in 0..self.map_missions.len() {
-            let eastern = self.map_missions[i].eastern;
+
+        // Mission aircraft, then how many.
+        ui.add_space(6.0);
+        ui.label(bold("Mission aircraft"));
+        let missions: Vec<usize> = (0..self.map_missions.len())
+            .filter(|i| self.map_missions[*i].eastern == enemy_eastern)
+            .collect();
+        if missions.is_empty() {
+            shell::hint(ui, &format!("No {enemy} missions."), false);
+        }
+        for &i in &missions {
             let name = self.map_missions[i].name.clone();
             let planes = mission_plane_count(&self.map_missions[i]);
             let mut on = self.map_missions[i].objective_mission;
@@ -6133,39 +6713,93 @@ impl super::GroupGeneratorApp {
                 ui.set_min_height(28.0);
                 if ui
                     .checkbox(&mut on, "")
-                    .on_hover_text(
-                        "Count this mission's aircraft toward the other side's objective.",
-                    )
+                    .on_hover_text(format!(
+                        "Count this mission's aircraft toward the {} objective.",
+                        side.label()
+                    ))
                     .changed()
                 {
                     self.map_missions[i].objective_mission = on;
                 }
-                shell::side_marker(ui, shell::Side::from_eastern(eastern), 12.0);
+                shell::side_marker(ui, enemy_side, 12.0);
                 let width = ui.available_width();
                 ui.add_sized(
                     [width, 18.0],
-                    egui::Label::new(format!(
-                        "{name} · {}",
-                        aircraft_count_label(planes)
-                    ))
-                    .truncate(),
+                    egui::Label::new(format!("{name} · {}", aircraft_count_label(planes)))
+                        .truncate(),
                 );
             });
         }
-    }
-
-    fn magazine_aircraft(&self) -> (u32, u32) {
-        let mut nato = 0u32;
-        let mut dprk = 0u32;
-        for mission in &self.map_missions {
-            let planes = mission_plane_count(mission);
-            if mission.eastern {
-                dprk += planes;
-            } else {
-                nato += planes;
+        let mission_max: u32 = missions
+            .iter()
+            .filter(|i| self.map_missions[**i].objective_mission)
+            .map(|i| mission_plane_count(&self.map_missions[*i]))
+            .sum();
+        {
+            let mission = match side {
+                ObjectiveSide::Nato => &mut self.objective_nato_mission,
+                ObjectiveSide::Dprk => &mut self.objective_dprk_mission,
+            };
+            if mission_max == 0 {
+                *mission = 0;
+            } else if *mission > mission_max {
+                *mission = mission_max;
             }
+            ui.add_enabled_ui(mission_max > 0, |ui| {
+                labeled_slider(
+                    ui,
+                    &format!("{enemy} mission aircraft to destroy"),
+                    mission,
+                    0..=mission_max.max(1),
+                );
+            });
         }
-        (nato, dprk)
+
+        // Automatic fighters, then how many.
+        ui.add_space(6.0);
+        ui.label(bold("Automatic fighters"));
+        let cards: Vec<_> = self
+            .fighter_cards()
+            .into_iter()
+            .filter(|card| card.eastern == enemy_eastern)
+            .collect();
+        if cards.is_empty() {
+            shell::hint(ui, &format!("No {enemy} automatic fighters placed."), false);
+        }
+        let tex = if enemy_eastern {
+            self.fighter_tex_east.clone()
+        } else {
+            self.fighter_tex_nato.clone()
+        };
+        for card in &cards {
+            ui.horizontal(|ui| {
+                paint_unit_icon(ui, tex.as_ref(), 22.0);
+                let width = ui.available_width();
+                ui.add_sized(
+                    [width, 18.0],
+                    egui::Label::new(format!("{} · {}", card.title, card.meta)).truncate(),
+                );
+            });
+        }
+        {
+            let aircraft = match side {
+                ObjectiveSide::Nato => &mut self.objective_nato_aircraft,
+                ObjectiveSide::Dprk => &mut self.objective_dprk_aircraft,
+            };
+            ui.add_enabled_ui(!cards.is_empty(), |ui| {
+                labeled_slider(
+                    ui,
+                    &format!("{enemy} automatic fighters to destroy"),
+                    aircraft,
+                    0..=64,
+                );
+            });
+        }
+        shell::hint(
+            ui,
+            "Check the units and missions that count. 0 aircraft leaves that goal out.",
+            false,
+        );
     }
 
     /// Destruction sliders and the reference-block picks.
@@ -6173,7 +6807,7 @@ impl super::GroupGeneratorApp {
         shell::section_title(ui, "Map Objectives", None);
         shell::hint(
             ui,
-            "Each side has one Trigger Counter. It fires when that share of the selected objects is destroyed, then the mission ends. Neutral objects are written as country 601.",
+            "Targets picked on the map. Each side's counter fires when its share of them is destroyed, then the mission ends. Picked targets are ringed on the Map. Neutral objects are written as country 601.",
             false,
         );
         self.objective_nato_pct = self.objective_nato_pct.clamp(1, 100);
@@ -6198,61 +6832,24 @@ impl super::GroupGeneratorApp {
             ));
         }
         ui.add_space(8.0);
-        let (nato_planes, dprk_planes) = self.magazine_aircraft();
         ui.columns(2, |cols| {
-            self.objective_side_column(&mut cols[0], ObjectiveSide::Nato, dprk_planes);
-            self.objective_side_column(&mut cols[1], ObjectiveSide::Dprk, nato_planes);
+            self.objective_side_column(&mut cols[0], ObjectiveSide::Nato);
+            self.objective_side_column(&mut cols[1], ObjectiveSide::Dprk);
         });
     }
 
-    fn objective_side_column(&mut self, ui: &mut egui::Ui, side: ObjectiveSide, mission_max: u32) {
-        shell::section_title(ui, &format!("{} objectives", side.label()), None);
+    fn objective_side_column(&mut self, ui: &mut egui::Ui, side: ObjectiveSide) {
+        shell::section_title(ui, &format!("{} objective", side.label()), Some("map targets"));
         let pct = match side {
             ObjectiveSide::Nato => &mut self.objective_nato_pct,
             ObjectiveSide::Dprk => &mut self.objective_dprk_pct,
         };
-        labeled_slider_suffix(
-            ui,
-            "Target destruction percent to achieve primary objective",
-            pct,
-            1..=100,
-            "%",
-        );
-        let aircraft = match side {
-            ObjectiveSide::Nato => &mut self.objective_nato_aircraft,
-            ObjectiveSide::Dprk => &mut self.objective_dprk_aircraft,
-        };
-        labeled_slider(
-            ui,
-            "Automatic Fighters destroyed to achieve primary objective",
-            aircraft,
-            0..=64,
-        );
-        let mission = match side {
-            ObjectiveSide::Nato => &mut self.objective_nato_mission,
-            ObjectiveSide::Dprk => &mut self.objective_dprk_mission,
-        };
-        if mission_max == 0 {
-            *mission = 0;
-        } else if *mission > mission_max {
-            *mission = mission_max;
-        }
-        ui.add_enabled_ui(mission_max > 0, |ui| {
-            labeled_slider(
-                ui,
-                "Mission Aircraft destroyed to achieve primary objective",
-                mission,
-                0..=mission_max.max(1),
-            );
-        });
-        let other = match side {
-            ObjectiveSide::Nato => "DPRK",
-            ObjectiveSide::Dprk => "NATO",
-        };
+        labeled_slider_suffix(ui, "Map targets to destroy", pct, 1..=100, "%");
         shell::hint(
             ui,
             &format!(
-                "{other} aircraft from the checked missions. 0 leaves them out. The slider stops at the {other} total in the magazine."
+                "Share of the targets picked below that {} must destroy.",
+                side.label()
             ),
             false,
         );
@@ -6311,11 +6908,7 @@ impl super::GroupGeneratorApp {
     fn objective_rows(&self) -> Vec<(ObjectiveSource, String)> {
         let mut rows = Vec::new();
         for army in &self.map_armies {
-            let stem = army
-                .path
-                .file_stem()
-                .and_then(|name| name.to_str())
-                .unwrap_or("group");
+            let stem = army.name.trim();
             let count = army_scored_count(army);
             let source = ObjectiveSource::Army {
                 eastern: army.eastern,
@@ -6397,6 +6990,8 @@ impl super::GroupGeneratorApp {
             clusters,
             nato_pct: self.objective_nato_pct,
             dprk_pct: self.objective_dprk_pct,
+            nato_unit_pct: self.objective_nato_unit_pct,
+            dprk_unit_pct: self.objective_dprk_unit_pct,
             nato_aircraft: self.objective_nato_aircraft,
             dprk_aircraft: self.objective_dprk_aircraft,
             nato_mission: self.objective_nato_mission,
@@ -6413,34 +7008,11 @@ impl super::GroupGeneratorApp {
         }
     }
 
-    fn placed_side_counts(&self) -> (usize, usize) {
-        let mut nato = 0usize;
-        let mut dprk = 0usize;
-        let mut add = |eastern: bool, n: usize| {
-            if eastern {
-                dprk += n;
-            } else {
-                nato += n;
-            }
-        };
-        for army in &self.map_armies {
-            add(army.eastern, army_scored_count(army));
-        }
-        if let Some(layout) = &self.map_ground_east {
-            add(true, layout.spots.len());
-        }
-        if let Some(layout) = &self.map_ground_nato {
-            add(false, layout.spots.len());
-        }
-        if let Some(layout) = &self.map_ships {
-            add(layout.eastern, layout.spots.len());
-        }
-        (nato, dprk)
-    }
-
     fn restore_mission_objectives(&mut self, saved: crate::objectives::RecalledObjectives) {
         self.objective_nato_pct = saved.nato_pct.clamp(1, 100);
         self.objective_dprk_pct = saved.dprk_pct.clamp(1, 100);
+        self.objective_nato_unit_pct = saved.nato_unit_pct.clamp(1, 100);
+        self.objective_dprk_unit_pct = saved.dprk_unit_pct.clamp(1, 100);
         self.objective_nato_aircraft = saved.nato_aircraft;
         self.objective_dprk_aircraft = saved.dprk_aircraft;
         self.objective_nato_mission = saved.nato_mission;
@@ -6477,14 +7049,19 @@ impl super::GroupGeneratorApp {
         };
         self.map_armies
             .iter()
-            .find(|army| army.path.file_stem().and_then(|name| name.to_str()) == Some(stem.as_str()))
+            .find(|army| army.name.trim() == stem.as_str())
             .and_then(|army| army.entity.name().map(str::to_string))
     }
 
     /// Army Generator groups. Place parks every group along the front.
     pub(super) fn task_units(&mut self, ui: &mut egui::Ui) {
-        shell::section_title(ui, "Units", Some("from Army Generator"));
+        shell::section_title(ui, "Ground units", None);
         if !self.recon_slots.is_empty() {
+            ui.label(
+                RichText::new("In the Army Generator mix (Map › Place DPRK / NATO):")
+                    .small()
+                    .color(c::NEUTRAL_700),
+            );
             for slot in &self.recon_slots {
                 let name = slot
                     .path
@@ -6539,14 +7116,11 @@ impl super::GroupGeneratorApp {
             let mut remove_at: Option<usize> = None;
             let mut reload_at: Option<usize> = None;
             let mut kind_at: Option<(usize, crate::weapon_range::ArmyUnitKind)> = None;
+            let mut choke_at: Option<(usize, bool)> = None;
             let open_icon = self.army_icon_slot;
+            let mut renamed: Option<(usize, String, String)> = None;
             for i in 0..self.map_armies.len() {
-                let name = self.map_armies[i]
-                    .path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("group")
-                    .to_string();
+                let mut name = self.map_armies[i].name.clone();
                 let eastern = self.map_armies[i].eastern;
                 let mix = army_mix_label(&self.map_armies[i].copies);
                 let kind = majority_army_kind(&self.map_armies[i].copies);
@@ -6559,15 +7133,13 @@ impl super::GroupGeneratorApp {
                         if clicked.on_hover_text("Change the unit icon").clicked() {
                             self.army_icon_slot = if open_icon == Some(i) { None } else { Some(i) };
                         }
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(name).font(FontId::new(13.0, theme::bold_family())),
-                            )
-                            .truncate(),
-                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.button("Remove").clicked() {
                                 remove_at = Some(i);
+                            }
+                            let before = name.clone();
+                            if rename_field(ui, ("army_name", i), &mut name).changed() {
+                                renamed = Some((i, before, name.clone()));
                             }
                         });
                     });
@@ -6599,18 +7171,49 @@ impl super::GroupGeneratorApp {
                             }
                         });
                     }
-                    if ui
-                        .add_sized(
-                            [ui.available_width(), 28.0],
-                            egui::Button::new("Reload position"),
-                        )
-                        .on_hover_text("Park this group along the front again, using its unit type")
-                        .clicked()
-                    {
-                        reload_at = Some(i);
-                    }
+                    ui.horizontal(|ui| {
+                        let army = &mut self.map_armies[i];
+                        ui.checkbox(&mut army.recce, "Recce").on_hover_text(
+                            "Armed reconnaissance. The group's own side sees a box around it on the map from the start. The other side sees its box only after one of its planes flies within 1 km, and gets a subtitle. When 60% of its units are killed the boxes go, an X is drawn for both sides, and the whole group is deactivated.",
+                        );
+                        let mut choke = army.choke;
+                        if ui
+                            .checkbox(&mut choke, "Choke point")
+                            .on_hover_text(
+                                "Queue the group on a road in front of a bridge on its side of the front, with bomb craters ahead of it and guns and infantry beside the road. Drag it to another bridge. A road convoy whose route runs into it stops short.",
+                            )
+                            .changed()
+                        {
+                            choke_at = Some((i, choke));
+                        }
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 28.0],
+                                egui::Button::new("Reload position"),
+                            )
+                            .on_hover_text(
+                                "Park this group again: at a bridge with Choke point on, otherwise along the front for its unit type",
+                            )
+                            .clicked()
+                        {
+                            reload_at = Some(i);
+                        }
+                    });
                 });
                 ui.add_space(4.0);
+            }
+            if let Some((i, on)) = choke_at {
+                self.record_map_undo(if on {
+                    "Choke point on".to_string()
+                } else {
+                    "Choke point off".to_string()
+                });
+                self.map_armies[i].choke = on;
+                self.map_armies[i].reposition = true;
+                self.refresh_army_slot(i);
+            }
+            if let Some((i, before, after)) = renamed {
+                self.rename_map_army(i, &before, &after);
             }
             if let Some(i) = reload_at {
                 self.map_armies[i].reposition = true;
@@ -6917,8 +7520,9 @@ impl super::GroupGeneratorApp {
         let target_z = target.z;
         let start_x = (target_x + f64::from(geo.start_north)).clamp(MAP_MIN, MAP_MAX);
         let start_z = (target_z + f64::from(geo.start_east)).clamp(MAP_MIN, MAP_MAX);
-        let (ip_x, ip_z) = strike_ip_toward(start_x, start_z, target_x, target_z);
-        let (ip_x, ip_z) = keep_ip_clear(ip_x, ip_z, target_x, target_z, true);
+        let ip_min = strike_ip_min_m(&root);
+        let (ip_x, ip_z) = strike_ip_toward_m(start_x, start_z, target_x, target_z, ip_min);
+        let (ip_x, ip_z) = keep_ip_clear_m(ip_x, ip_z, target_x, target_z, true, ip_min);
         let attacks = self.flight_aims(&root, eastern, ip_x, ip_z, target_x, target_z);
         self.record_map_undo(format!("Added {name}"));
         let sequence = self.next_mission_sequence();
@@ -7306,6 +7910,8 @@ impl super::GroupGeneratorApp {
     }
 
     /// Later flights' attack points. The primary target is already claimed.
+    /// Later flights' aim points. A heavy raid's start on a ring this far
+    /// from the main target, inside its 1 km attack area.
     fn flight_aims(
         &self,
         root: &crate::ast::Il2Entity,
@@ -7318,15 +7924,27 @@ impl super::GroupGeneratorApp {
         let slots = separable_flight_attacks(root);
         let mut claimed = vec![(target_x, target_z)];
         let mut attacks = Vec::new();
+        // A heavy raid's boxes bomb the main target together (Black
+        // Thursday). Their aim points start just off it, so each one can be
+        // picked up and dragged onto its own target.
+        let heavy = strike_ip_min_m(root) >= crate::template::HEAVY_STRIKE_IP_M;
+        let n = slots.len().max(1) as f64;
         for (i, slot) in slots.into_iter().enumerate() {
-            let (x, z, label, class) =
-                if let Some(obj) = self.pick_unused_target_beside(eastern, &claimed) {
+            let (x, z, label, class) = if heavy {
+                let a = (45.0 + 360.0 * i as f64 / n).to_radians();
+                (
+                    target_x + HEAVY_AIM_RING_M * a.cos(),
+                    target_z + HEAVY_AIM_RING_M * a.sin(),
+                    "Target".into(),
+                    None,
+                )
+            } else if let Some(obj) = self.pick_unused_target_beside(eastern, &claimed) {
                     (obj.x, obj.z, obj.label, Some(obj.class))
                 } else {
                     let z = (target_z + 8_000.0 * (i as f64 + 1.0)).clamp(MAP_MIN, MAP_MAX);
                     (target_x, z, "Custom".into(), None)
                 };
-            let (x, z) = keep_ip_clear(ip_x, ip_z, x, z, false);
+            let (x, z) = keep_ip_clear_m(ip_x, ip_z, x, z, false, strike_ip_min_m(root));
             claimed.push((x, z));
             attacks.push(FlightAim {
                 ordinal: slot.ordinal,
@@ -7588,6 +8206,7 @@ impl super::GroupGeneratorApp {
                     rail = resp.rect;
                     if resp.changed() {
                         if !self.front_locked {
+                            self.record_map_undo("Changed the front date".into());
                             self.custom_front_xz.clear();
                             self.forget_front_marks();
                         }
@@ -8570,7 +9189,6 @@ impl super::GroupGeneratorApp {
                             self.front_cleared = false;
                             self.cleared_base.clear();
                             self.custom_front_xz.push((x, z));
-                            self.map_undo.rebase();
                             if !dragging {
                                 self.note_map_drawing(DrawnMark::Front { prev_len: before });
                             }
@@ -8602,6 +9220,13 @@ impl super::GroupGeneratorApp {
                         }
                     }
                 }
+                MapDrawingMode::Erase => {
+                    if response.clicked_by(egui::PointerButton::Primary)
+                        || response.dragged_by(egui::PointerButton::Primary)
+                    {
+                        self.erase_at(map_rect, pos);
+                    }
+                }
                 MapDrawingMode::AttackArrow => {
                     if response.drag_started_by(egui::PointerButton::Primary) {
                         self.attack_drag = Some(((x, z), (x, z)));
@@ -8627,6 +9252,10 @@ impl super::GroupGeneratorApp {
                     if response.clicked_by(egui::PointerButton::Primary) {
                         let x = x.clamp(MAP_MIN, MAP_MAX);
                         let z = z.clamp(MAP_MIN, MAP_MAX);
+                        self.record_map_undo(format!(
+                            "Placed a {} objective",
+                            if eastern { "DPRK" } else { "NATO" }
+                        ));
                         if eastern {
                             self.east_objectives.push((x, z));
                         } else {
@@ -8638,6 +9267,7 @@ impl super::GroupGeneratorApp {
                         }
                     }
                     if response.clicked_by(egui::PointerButton::Secondary) {
+                        self.record_map_undo("Removed an objective".into());
                         if self.remove_nearest_objective(eastern, map_rect, pos) {
                             self.reaim_map_ground();
                         }
@@ -8652,9 +9282,11 @@ impl super::GroupGeneratorApp {
                             .and_then(|i| self.map_mission_bank.get(i).cloned())
                         {
                             let pose = if let Some(target) = &tmpl.target {
-                                let (ip_x, ip_z) = strike_ip_toward(x, z, target.x, target.z);
+                                let ip_min = strike_ip_min_m(&tmpl.root);
                                 let (ip_x, ip_z) =
-                                    keep_ip_clear(ip_x, ip_z, target.x, target.z, true);
+                                    strike_ip_toward_m(x, z, target.x, target.z, ip_min);
+                                let (ip_x, ip_z) =
+                                    keep_ip_clear_m(ip_x, ip_z, target.x, target.z, true, ip_min);
                                 StrikePose {
                                     target_x: target.x,
                                     target_z: target.z,
@@ -8772,7 +9404,7 @@ impl super::GroupGeneratorApp {
                     }
                     if response.clicked_by(egui::PointerButton::Primary) {
                         if let Some(hit) = self
-                            .hit_waypoint(map_rect, pos)
+                            .hit_route_waypoint(map_rect, pos)
                             .filter(|(h, _)| self.unit_hit_unlocked(h.is_ag()))
                         {
                             self.wp_selected = Some(hit);
@@ -8845,7 +9477,7 @@ impl super::GroupGeneratorApp {
                             self.objective_drag = None;
                             self.map_drag_uv = None;
                         } else if let Some(hit) = self
-                            .hit_waypoint(map_rect, pos)
+                            .hit_route_waypoint(map_rect, pos)
                             .filter(|(h, _)| self.unit_hit_unlocked(h.is_ag()))
                         {
                             self.wp_selected = Some(hit);
@@ -8925,6 +9557,7 @@ impl super::GroupGeneratorApp {
                             if let Some(mission) = self.map_missions.get_mut(i) {
                                 let x = x.clamp(MAP_MIN, MAP_MAX);
                                 let z = z.clamp(MAP_MIN, MAP_MAX);
+                                let ip_min = strike_ip_min_m(&mission.root);
                                 match handle {
                                     MissionHandle::Flight => {
                                         if is_cap_group(&mission.root) {
@@ -8944,33 +9577,44 @@ impl super::GroupGeneratorApp {
                                     }
                                     MissionHandle::Target => {
                                         let (tx, tz, label, class) = if let Some(obj) = snap {
-                                            let (ix, iz) = keep_ip_clear(
+                                            let (ix, iz) = keep_ip_clear_m(
                                                 mission.ip_x,
                                                 mission.ip_z,
                                                 obj.x,
                                                 obj.z,
                                                 true,
+                                                ip_min,
                                             );
                                             mission.ip_x = ix;
                                             mission.ip_z = iz;
                                             (obj.x, obj.z, obj.label, Some(obj.class))
                                         } else {
-                                            let (tx, tz) = keep_ip_clear(
+                                            let (tx, tz) = keep_ip_clear_m(
                                                 mission.ip_x,
                                                 mission.ip_z,
                                                 x,
                                                 z,
                                                 false,
+                                                ip_min,
                                             );
                                             (tx, tz, "Custom".into(), None)
                                         };
-                                        let (tx, tz) = keep_ip_clear(
+                                        let (tx, tz) = keep_ip_clear_m(
                                             mission.ip_x,
                                             mission.ip_z,
                                             tx,
                                             tz,
                                             false,
+                                                ip_min,
                                         );
+                                        // Aim points still on the target move with it.
+                                        let (ox, oz) = (mission.target_x, mission.target_z);
+                                        for aim in &mut mission.attacks {
+                                            if (aim.x - ox).hypot(aim.z - oz) < AIM_ON_TARGET_M {
+                                                aim.x += tx - ox;
+                                                aim.z += tz - oz;
+                                            }
+                                        }
                                         mission.target_x = tx;
                                         mission.target_z = tz;
                                         mission.target_label = label;
@@ -8987,12 +9631,13 @@ impl super::GroupGeneratorApp {
                                             } else {
                                                 (x, z, "Custom".into(), None)
                                             };
-                                            let (tx, tz) = keep_ip_clear(
+                                            let (tx, tz) = keep_ip_clear_m(
                                                 mission.ip_x,
                                                 mission.ip_z,
                                                 tx,
                                                 tz,
                                                 false,
+                                                ip_min,
                                             );
                                             aim.x = tx;
                                             aim.z = tz;
@@ -9001,12 +9646,13 @@ impl super::GroupGeneratorApp {
                                         }
                                     }
                                     MissionHandle::Ip => {
-                                        let (ix, iz) = keep_ip_clear(
+                                        let (ix, iz) = keep_ip_clear_m(
                                             x,
                                             z,
                                             mission.target_x,
                                             mission.target_z,
                                             true,
+                                                ip_min,
                                         );
                                         mission.ip_x = ix;
                                         mission.ip_z = iz;
@@ -9075,6 +9721,25 @@ impl super::GroupGeneratorApp {
                         }
                         if let Some(before) = self.ao_drag_before.take() {
                             self.record_ao_undo(before, "Resized AO");
+                        }
+                        if let Some(GroundHit::Army { slot, i }) = self.ground_drag {
+                            self.snap_choke_spot(slot, i);
+                        }
+                        // A moved choke point can block any convoy; a moved
+                        // convoy (or its hop) only re-checks its own route.
+                        let moved = self.ground_drag.or(self.wp_drag.map(|(hit, _)| hit));
+                        let choke_moved = matches!(
+                            moved,
+                            Some(GroundHit::Army { slot, .. })
+                                if self.map_armies.get(slot).is_some_and(|a| a.choke)
+                        );
+                        if choke_moved {
+                            self.stop_convoys_at_chokes();
+                        } else if let Some(hit) = moved {
+                            let zones = self.choke_zones();
+                            if let Some(spot) = self.ground_spot_mut(hit) {
+                                stop_one_convoy(spot, &zones);
+                            }
                         }
                         self.fighter_drag = None;
                         self.ship_drag = None;
@@ -9300,6 +9965,8 @@ impl super::GroupGeneratorApp {
             self.draw_air_starts(&painter, map_rect);
             self.draw_missions(&painter, map_rect);
         }
+        // Picked objective targets show while picking more, too.
+        self.draw_objective_targets(&painter, map_rect);
 
         // 8. Draw AABB Box
         // AO: dashed ACCENT_800 outline over a ~7 % accent wash (mockup 2f).
@@ -9401,6 +10068,14 @@ impl super::GroupGeneratorApp {
         };
         if let Some((name, hint)) = banner {
             shell::map_tool_banner(&ui.painter_at(area), area, &name, &hint);
+        }
+        if self.map_drawing_mode == MapDrawingMode::Erase
+            && let Some(p) = response.hover_pos()
+        {
+            // What the eraser reaches.
+            let painter = ui.painter_at(rect);
+            painter.circle_filled(p, ERASE_PX, Color32::from_white_alpha(70));
+            painter.circle_stroke(p, ERASE_PX, Stroke::new(1.5_f32, c::NEUTRAL_800));
         }
         if (self.map_drawing_mode != MapDrawingMode::None || self.target_pick.is_some())
             && response.hovered()
@@ -9656,6 +10331,26 @@ impl super::GroupGeneratorApp {
         best
     }
 
+    /// A waypoint under the pointer that a click or drag may take. A unit
+    /// marker under the pointer wins over a waypoint that is not clearly
+    /// nearer: a road column's Zone IN hop can sit on top of its lead truck,
+    /// and grabbing the truck must move the truck, not that hop.
+    fn hit_route_waypoint(&self, map_rect: Rect, pointer: Pos2) -> Option<(GroundHit, usize)> {
+        let (hit, wi) = self.hit_waypoint(map_rect, pointer)?;
+        let wp_d = self
+            .ground_spot(hit)
+            .and_then(|s| s.path_waypoints().get(wi).copied())
+            .map(|(x, z)| world_to_pos(map_rect, x, z).distance(pointer))?;
+        let unit_d = self
+            .hit_ground_spot(map_rect, pointer)
+            .and_then(|unit| self.ground_spot(unit))
+            .map(|s| world_to_pos(map_rect, s.x, s.z).distance(pointer));
+        match unit_d {
+            Some(d) if d <= wp_d + WP_UNIT_PREFER_PX => None,
+            _ => Some((hit, wi)),
+        }
+    }
+
     fn hit_waypoint(&self, map_rect: Rect, pointer: Pos2) -> Option<(GroundHit, usize)> {
         let mut best = None;
         let mut best_d = 12.0_f32;
@@ -9739,6 +10434,75 @@ impl super::GroupGeneratorApp {
         best
     }
 
+    /// Eraser: remove every attack arrow, salient and objective within
+    /// `ERASE_PX` of `pointer`, and the main front when it passes there (as
+    /// Clear front). A drag erases along its path; it is one undo step.
+    fn erase_at(&mut self, map_rect: Rect, pointer: Pos2) {
+        let near_line = |pts: &[(f64, f64)]| {
+            let screen: Vec<Pos2> = pts.iter().map(|&(x, z)| world_to_pos(map_rect, x, z)).collect();
+            match screen.len() {
+                0 => false,
+                1 => screen[0].distance(pointer) <= ERASE_PX,
+                _ => screen
+                    .windows(2)
+                    .any(|w| pointer_segment_distance(pointer, w[0], w[1]) <= ERASE_PX),
+            }
+        };
+        let mut erased: Vec<&str> = Vec::new();
+        let arrows = self.attack_arrows.len();
+        self.attack_arrows.retain(|&(tail, tip)| !near_line(&[tail, tip]));
+        let gone = arrows - self.attack_arrows.len();
+        if gone > 0 {
+            erased.push(if gone == 1 { "an arrow" } else { "arrows" });
+            let mut left = self.attack_arrows.len();
+            // Keep one AttackArrow mark per arrow left.
+            self.drawn_marks.retain(|m| {
+                if *m != DrawnMark::AttackArrow {
+                    return true;
+                }
+                if left == 0 {
+                    return false;
+                }
+                left -= 1;
+                true
+            });
+        }
+        let salients = self.salients.len();
+        self.salients.retain(|s| !near_line(s));
+        let gone = salients - self.salients.len();
+        if gone > 0 {
+            erased.push(if gone == 1 { "a salient" } else { "salients" });
+            let mut left = self.salients.len();
+            self.drawn_marks.retain(|m| {
+                if *m != DrawnMark::Salient {
+                    return true;
+                }
+                if left == 0 {
+                    return false;
+                }
+                left -= 1;
+                true
+            });
+        }
+        let objectives = self.east_objectives.len() + self.nato_objectives.len();
+        let off = |p: &(f64, f64)| world_to_pos(map_rect, p.0, p.1).distance(pointer) > ERASE_PX + 6.0;
+        self.east_objectives.retain(off);
+        self.nato_objectives.retain(off);
+        if self.east_objectives.len() + self.nato_objectives.len() < objectives {
+            erased.push("an objective");
+            self.objective_drag = None;
+            self.reaim_map_ground();
+        }
+        let front = self.map_front_xz();
+        if erased.is_empty() && !front.is_empty() && near_line(&front) {
+            self.clear_main_front();
+            erased.push("the front");
+        }
+        if !erased.is_empty() {
+            self.record_map_undo(format!("Erased {}", erased.join(" and ")));
+        }
+    }
+
     fn remove_nearest_objective(&mut self, eastern: bool, map_rect: Rect, pointer: Pos2) -> bool {
         let list = if eastern {
             &mut self.east_objectives
@@ -9762,42 +10526,36 @@ impl super::GroupGeneratorApp {
         }
     }
 
+    /// Face off-road ground groups at their side's objectives (or the front).
+    /// Only a group whose heading or objective changed gets its Goto WP hops
+    /// laid out again, so hops the user dragged elsewhere stay where they are.
     fn reaim_map_ground(&mut self) {
         let front = self.map_front_xz();
-        if let Some(layout) = &mut self.map_ground_east {
-            layout.aim_at_objectives_or_front(&self.east_objectives, &front);
-        }
-        if let Some(layout) = &mut self.map_ground_nato {
-            layout.aim_at_objectives_or_front(&self.nato_objectives, &front);
-        }
-        let east_obj = self.east_objectives.clone();
-        let nato_obj = self.nato_objectives.clone();
-        for army in &mut self.map_armies {
-            if let Some(layout) = &mut army.ground {
-                let objs = if army.eastern {
-                    east_obj.as_slice()
-                } else {
-                    nato_obj.as_slice()
-                };
-                layout.aim_at_objectives_or_front(objs, &front);
+        let terrain = crate::watermap::WaterMap::builtin().ok();
+        let aim = |layout: &mut MapGroundLayout, objectives: &[(f64, f64)]| {
+            let was: Vec<_> = layout.spots.iter().map(|s| (s.heading_deg, s.objective)).collect();
+            layout.aim_at_objectives_or_front(objectives, &front);
+            let Some(terrain) = terrain else { return };
+            for (spot, (heading, objective)) in layout.spots.iter_mut().zip(was) {
+                if spot.heading_deg != heading || spot.objective != objective {
+                    spot.layout_offroad_waypoints(terrain);
+                }
             }
-        }
-        self.relayout_offroad_waypoints();
-    }
-
-    fn relayout_offroad_waypoints(&mut self) {
-        let Ok(terrain) = crate::watermap::WaterMap::builtin() else {
-            return;
         };
         if let Some(layout) = &mut self.map_ground_east {
-            layout.layout_offroad_waypoints(terrain);
+            aim(layout, &self.east_objectives);
         }
         if let Some(layout) = &mut self.map_ground_nato {
-            layout.layout_offroad_waypoints(terrain);
+            aim(layout, &self.nato_objectives);
         }
         for army in &mut self.map_armies {
             if let Some(layout) = &mut army.ground {
-                layout.layout_offroad_waypoints(terrain);
+                let objectives = if army.eastern {
+                    &self.east_objectives
+                } else {
+                    &self.nato_objectives
+                };
+                aim(layout, objectives);
             }
         }
     }
@@ -9819,7 +10577,7 @@ impl super::GroupGeneratorApp {
     }
 
     /// Geometry salients attach to. Clear front hides the stroke and keeps this line.
-    fn front_line_xz(&self) -> Vec<(f64, f64)> {
+    pub(super) fn front_line_xz(&self) -> Vec<(f64, f64)> {
         if self.front_cleared {
             self.cleared_base.clone()
         } else {
@@ -10126,15 +10884,21 @@ impl super::GroupGeneratorApp {
                 Color32::WHITE,
                 Align2::LEFT_TOP,
             );
+            let mut labelled: Vec<Pos2> = vec![target];
             for aim in &mission.attacks {
                 let at = world_to_pos(map_rect, aim.x, aim.z);
                 painter.line_segment([ip, at], Stroke::new(1.0_f32, color));
                 draw_nav_arrow(painter, ip, at, color);
+                // Each flight turns for home from its own aim point.
+                painter.line_segment([at, start], Stroke::new(0.8_f32, color));
                 painter.circle_stroke(at, 6.0, Stroke::new(1.6_f32, color));
+                // Labels of points drawn on top of each other stack downwards.
+                let stack = labelled.iter().filter(|p| p.distance(at) < 24.0).count();
+                labelled.push(at);
                 draw_map_label(
                     painter,
-                    at + Vec2::new(8.0, 4.0),
-                    &aim.lead_name,
+                    at + Vec2::new(8.0, 4.0 + 14.0 * stack as f32),
+                    &format!("{} aim", aim.lead_name),
                     Color32::WHITE,
                     Align2::LEFT_TOP,
                 );
@@ -10319,6 +11083,34 @@ impl super::GroupGeneratorApp {
                     heading,
                     Color32::WHITE,
                 );
+            }
+        }
+    }
+
+    /// Objective map targets: a gold dot in a ring of the colour of the side
+    /// whose objective it is, with a crosshair, so picked targets stand out.
+    fn draw_objective_targets(&self, painter: &egui::Painter, map_rect: Rect) {
+        let gold = Color32::from_rgb(255, 200, 40);
+        for (eastern, picks) in [
+            (false, self.objective_nato_picks.as_slice()),
+            (true, self.objective_dprk_picks.as_slice()),
+        ] {
+            let ring = faction_map_color(eastern);
+            for pick in picks {
+                for &(x, z) in &pick.positions {
+                    let pos = world_to_pos(map_rect, x, z);
+                    painter.circle_filled(pos, 9.0, Color32::from_black_alpha(90));
+                    painter.circle_stroke(pos, 9.0, Stroke::new(2.5_f32, ring));
+                    painter.circle_filled(pos, 3.5, gold);
+                    for (a, b) in [
+                        (Vec2::new(-14.0, 0.0), Vec2::new(-10.0, 0.0)),
+                        (Vec2::new(10.0, 0.0), Vec2::new(14.0, 0.0)),
+                        (Vec2::new(0.0, -14.0), Vec2::new(0.0, -10.0)),
+                        (Vec2::new(0.0, 10.0), Vec2::new(0.0, 14.0)),
+                    ] {
+                        painter.line_segment([pos + a, pos + b], Stroke::new(2.0_f32, ring));
+                    }
+                }
             }
         }
     }
@@ -10925,8 +11717,8 @@ impl super::GroupGeneratorApp {
         }
     }
 
-    fn load_map_armies(&mut self) {
-        let Some(paths) = dialog::FileDialog::new()
+    pub(super) fn load_map_armies(&mut self) {
+        let Some(paths) = super::settings::in_folder(dialog::FileDialog::new(), &self.army_folder)
             .add_filter("IL-2 Group", &["Group", "group"])
             .pick_files()
         else {
@@ -10940,54 +11732,16 @@ impl super::GroupGeneratorApp {
             if self.map_armies.iter().any(|a| a.path == path) {
                 continue;
             }
-            if self.map_ref_sources().iter().any(|g| g.path == path) {
-                errors.push(format!(
-                    "{} is already a reference group — remove it there first to load it as an army.",
-                    path.file_stem().and_then(|s| s.to_str()).unwrap_or("group")
-                ));
-                continue;
-            }
-            match std::fs::read_to_string(&path) {
-                Ok(text) => match parse_il2_document(&text).or_else(|_| parse_group_file(&text)) {
-                    Ok(entity) => {
-                        let copies = inspect_army_copies(&entity);
-                        if copies.is_empty() {
-                            errors.push(format!(
-                                "{} has no units to place.",
-                                path.file_stem().and_then(|s| s.to_str()).unwrap_or("group")
-                            ));
-                            continue;
-                        }
-                        if looks_like_base_map(&entity) {
-                            errors.push(format!(
-                                "{} is a Korea base map — use Load Base Map to restore the AO, front, and unit placement.",
-                                path.file_stem().and_then(|s| s.to_str()).unwrap_or("group")
-                            ));
-                            continue;
-                        }
-                        let eastern = group_is_eastern(&entity, &path);
-                        if eastern {
-                            dprk += 1;
-                        } else {
-                            nato += 1;
-                        }
-                        self.map_armies.push(MapArmySlot {
-                            path,
-                            entity,
-                            eastern,
-                            reposition: true,
-                            copies,
-                            ground: None,
-                            ships: None,
-                            shown: true,
-                        });
-                        let idx = self.map_armies.len() - 1;
-                        self.refresh_army_slot(idx);
-                        added += 1;
-                    }
-                    Err(err) => errors.push(err),
-                },
-                Err(err) => errors.push(format!("Could not read {}: {err}", path.display())),
+            match self.push_map_army(path) {
+                Ok(true) => {
+                    dprk += 1;
+                    added += 1;
+                }
+                Ok(false) => {
+                    nato += 1;
+                    added += 1;
+                }
+                Err(err) => errors.push(err),
             }
         }
         let loaded = format!("Loaded {added} group(s): {dprk} DPRK, {nato} NATO.");
@@ -11009,6 +11763,79 @@ impl super::GroupGeneratorApp {
         }
     }
 
+    /// Reads one army `.Group` and places it along the front. Returns true
+    /// for a DPRK group.
+    fn push_map_army(&mut self, path: PathBuf) -> Result<bool, String> {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("group")
+            .to_string();
+        if self.map_ref_sources().iter().any(|g| g.path == path) {
+            return Err(format!(
+                "{stem} is already a reference group — remove it there first to load it as an army."
+            ));
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|err| format!("Could not read {}: {err}", path.display()))?;
+        let entity = parse_il2_document(&text).or_else(|_| parse_group_file(&text))?;
+        let copies = inspect_army_copies(&entity);
+        if copies.is_empty() {
+            return Err(format!("{stem} has no units to place."));
+        }
+        if looks_like_base_map(&entity) {
+            return Err(format!(
+                "{stem} is a Korea base map — use Load Base Map to restore the AO, front, and unit placement."
+            ));
+        }
+        let eastern = group_is_eastern(&entity, &path);
+        let (recce, choke) = MapArmySlot::overlay_flags(&entity);
+        self.record_map_undo(format!("Added {stem}"));
+        self.map_armies.push(MapArmySlot {
+            name: stem.clone(),
+            path,
+            entity: entity.into(),
+            eastern,
+            reposition: true,
+            copies,
+            ground: None,
+            ships: None,
+            shown: true,
+            recce,
+            choke,
+        });
+        let idx = self.map_armies.len() - 1;
+        self.refresh_army_slot(idx);
+        Ok(eastern)
+    }
+
+    /// Forces › Ground units: a new name for a group. Objective picks that
+    /// named the old name follow it.
+    pub(super) fn rename_map_army(&mut self, index: usize, before: &str, after: &str) {
+        let Some(army) = self.map_armies.get_mut(index) else {
+            return;
+        };
+        army.name = after.to_string();
+        let eastern = army.eastern;
+        for source in &mut self.objective_checked {
+            if let ObjectiveSource::Army { eastern: e, stem } = source
+                && *e == eastern
+                && stem.as_str() == before.trim()
+            {
+                *stem = after.trim().to_string();
+            }
+        }
+    }
+
+    /// Template or Army Generator › Send to Forces › Units: adds the group at `path`
+    /// (in the session library) to the Units list. Sending the same name
+    /// again replaces the earlier group. Returns "DPRK" or "NATO".
+    pub(super) fn add_map_army_file(&mut self, path: PathBuf) -> Result<&'static str, String> {
+        self.map_armies.retain(|army| army.path != path);
+        let eastern = self.push_map_army(path)?;
+        Ok(if eastern { "DPRK" } else { "NATO" })
+    }
+
     fn refresh_army_slot(&mut self, idx: usize) {
         if idx >= self.map_armies.len() {
             return;
@@ -11017,6 +11844,76 @@ impl super::GroupGeneratorApp {
             self.place_army_slot(idx);
         } else {
             self.keep_army_slot_positions(idx);
+        }
+        self.stop_convoys_at_chokes();
+    }
+
+    /// A dragged choke point drops onto the nearest bridge approach.
+    fn snap_choke_spot(&mut self, slot: usize, i: usize) {
+        let Some(army) = self.map_armies.get_mut(slot).filter(|a| a.choke) else {
+            return;
+        };
+        let Some(spot) = army.ground.as_mut().and_then(|g| g.spots.get_mut(i)) else {
+            return;
+        };
+        if let Some(site) = crate::chokepoint::nearest_site(spot.x, spot.z) {
+            let (x, z) = site.anchor();
+            spot.x = x;
+            spot.z = z;
+            spot.heading_deg = site.heading();
+            spot.in_ao = self.front_aabb.contains(x, z);
+        }
+    }
+
+    /// Road stretch each placed choke point blocks, for convoy routing.
+    fn choke_zones(&self) -> Vec<Vec<(f64, f64)>> {
+        let mut out = Vec::new();
+        for slot in self.map_armies.iter().filter(|a| a.choke) {
+            let Some(ground) = &slot.ground else { continue };
+            let paths = crate::recon::army_copy_paths(&slot.entity);
+            let ground_paths: Vec<&Vec<usize>> = paths
+                .iter()
+                .zip(&slot.copies)
+                .filter(|(_, c)| c.kind != ArmyUnitKind::Ship)
+                .map(|(p, _)| p)
+                .collect();
+            for (gi, spot) in ground.spots.iter().enumerate() {
+                let Some(site) = crate::chokepoint::nearest_site(spot.x, spot.z) else {
+                    continue;
+                };
+                let road_n = ground_paths
+                    .get(gi)
+                    .map(|p| crate::chokepoint::road_unit_count(crate::recon::entity_at(&slot.entity, p)))
+                    .unwrap_or(12);
+                out.push(site.zone(road_n));
+            }
+        }
+        out
+    }
+
+    /// A road convoy (two-waypoint truck column) whose route runs into a
+    /// choke point stops short of it. Moves the map's waypoints; Generate
+    /// does the same for the written group.
+    fn stop_convoys_at_chokes(&mut self) {
+        let zones = self.choke_zones();
+        if zones.is_empty() {
+            return;
+        }
+        let stop = |spots: &mut [GroundSpot]| {
+            for spot in spots {
+                stop_one_convoy(spot, &zones);
+            }
+        };
+        for slot in self.map_armies.iter_mut().filter(|a| !a.choke) {
+            if let Some(ground) = &mut slot.ground {
+                stop(&mut ground.spots);
+            }
+        }
+        for layout in [self.map_ground_east.as_mut(), self.map_ground_nato.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            stop(&mut layout.spots);
         }
     }
 
@@ -11187,6 +12084,86 @@ impl super::GroupGeneratorApp {
             }
         }
 
+        if self.map_armies[idx].choke && !ground_jobs.is_empty() {
+            let allowed = crate::mapground::own_side_test(
+                eastern,
+                &raw_base,
+                self.front_aabb,
+                &[],
+                stretch_east,
+            );
+            let sites = crate::chokepoint::pick_sites(
+                ground_jobs.len(),
+                self.front_aabb,
+                &allowed,
+                &raw_base,
+                &occupied,
+                seed,
+            );
+            if sites.len() < ground_jobs.len() {
+                warnings.push(format!(
+                    "Only {} road bridge{} free on the {side} side inside the AO; {} group{} kept where {} were.",
+                    sites.len(),
+                    if sites.len() == 1 { " is" } else { "s are" },
+                    ground_jobs.len() - sites.len(),
+                    if ground_jobs.len() - sites.len() == 1 { "" } else { "s" },
+                    if ground_jobs.len() - sites.len() == 1 { "it" } else { "they" },
+                ));
+            }
+            let ground_copies: Vec<&ArmyCopyInfo> = copies
+                .iter()
+                .filter(|c| UnitKind::from_army(c.kind).ground().is_some())
+                .collect();
+            for (k, job) in ground_jobs.iter().enumerate() {
+                let spot = match sites.get(k) {
+                    Some(site) => {
+                        let (x, z) = site.anchor();
+                        GroundSpot::at(x, z, self.front_aabb.contains(x, z), site.heading(), job.kind, None)
+                    }
+                    None => {
+                        let c = ground_copies[k];
+                        GroundSpot::at(
+                            c.x,
+                            c.z,
+                            self.front_aabb.contains(c.x, c.z),
+                            c.heading,
+                            job.kind,
+                            None,
+                        )
+                    }
+                };
+                placed_ground.push(spot);
+            }
+            notes.push(format!(
+                "{} {side} choke point{} at road bridges.",
+                sites.len(),
+                if sites.len() == 1 { "" } else { "s" }
+            ));
+            if let Some(slot) = self.map_armies.get_mut(idx) {
+                slot.ships = if placed_ships.is_empty() {
+                    None
+                } else {
+                    Some(MapShipLayout {
+                        eastern,
+                        spots: placed_ships,
+                    })
+                };
+                slot.ground = Some(MapGroundLayout {
+                    eastern,
+                    spots: placed_ground,
+                    warnings: warnings.clone(),
+                });
+            }
+            notes.push("Drag a choke point to move it to the nearest bridge.".into());
+            self.ground_drag = None;
+            self.ground_heading_drag = None;
+            self.wp_drag = None;
+            self.wp_selected = None;
+            self.route_focus = None;
+            self.set_place_status(notes, warnings);
+            return;
+        }
+
         let (mut aaa_jobs, rest): (Vec<GroundJob>, Vec<GroundJob>) = ground_jobs
             .into_iter()
             .partition(|job| job.kind == GroundKind::AntiAir);
@@ -11270,43 +12247,74 @@ impl super::GroupGeneratorApp {
         self.set_place_status(notes, warnings);
     }
 
-    fn build_loaded_army_packs(&self) -> Result<(Vec<MapShipPack>, Vec<MapGroundPack>), String> {
+    fn build_loaded_army_packs(
+        &self,
+        text: &mut crate::recce::RecceText,
+    ) -> Result<(Vec<MapShipPack>, Vec<MapGroundPack>), String> {
         let mut ships = Vec::new();
         let mut ground = Vec::new();
+        let zones = self.choke_zones();
         for slot in &self.map_armies {
             let ship_poses: Vec<(f64, f64, f64)> = slot
                 .ships
                 .as_ref()
                 .map(|s| s.spots.iter().map(|p| (p.x, p.z, p.heading_deg)).collect())
                 .unwrap_or_default();
-            let ground_spots = slot
+            let mut ground_spots: Vec<GroundSpot> = slot
                 .ground
                 .as_ref()
-                .map(|g| g.spots.as_slice())
-                .unwrap_or(&[]);
+                .map(|g| g.spots.clone())
+                .unwrap_or_default();
             if ship_poses.is_empty() && ground_spots.is_empty() {
                 continue;
             }
-            let mut root = slot.entity.clone();
-            park_army_mixed(&mut root, &slot.copies, &ship_poses, ground_spots);
+            if !slot.choke {
+                for spot in &mut ground_spots {
+                    stop_one_convoy(spot, &zones);
+                }
+            }
+            let mut root = (*slot.entity).clone();
+            park_army_mixed(&mut root, &slot.copies, &ship_poses, &ground_spots);
+            if slot.choke {
+                lay_out_choke_points(&mut root, slot, &ground_spots);
+            } else {
+                for path in crate::recon::army_copy_paths(&root) {
+                    crate::chokepoint::strip_choke(crate::recon::entity_at_mut(&mut root, &path));
+                }
+            }
             if slot.reposition {
                 snap_army_placed_attack_areas(
                     &mut root,
                     &slot.copies,
-                    ground_spots,
+                    &ground_spots,
                     &self.map_front_xz(),
                     slot.eastern,
                 );
             }
+            let name = if slot.name.trim().is_empty() {
+                "Army"
+            } else {
+                slot.name.trim()
+            };
+            let copy_n = crate::recon::army_copy_paths(&root).len();
+            let labels: Vec<String> = (0..copy_n)
+                .map(|k| {
+                    if copy_n == 1 {
+                        name.to_string()
+                    } else {
+                        format!("{name} {}", k + 1)
+                    }
+                })
+                .collect();
+            let recce_copies: Vec<crate::recce::RecceCopy<'_>> = labels
+                .iter()
+                .map(|label| crate::recce::RecceCopy { label })
+                .collect();
+            crate::recce::apply_recce(&mut root, slot.eastern, slot.recce, &recce_copies, text);
             let country = country_for_coalition(slot.eastern, self.country);
             apply_overrides(&mut root, "", country);
             // Written into the generated .Group as a group name: keep "Eastern".
             let side = if slot.eastern { "Eastern" } else { "NATO" };
-            let name = slot
-                .path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Army");
             root.set_name(&format!("{side} {name}"));
             let ships_only = slot.copies.iter().all(|c| c.kind == ArmyUnitKind::Ship);
             if ships_only {
@@ -11450,10 +12458,15 @@ impl super::GroupGeneratorApp {
                 spawn_all: self.recon_strip_randomizer,
             },
         )?;
-        park_recon_copies_spots(&mut root, &layout.spots);
+        let mut spots = layout.spots.clone();
+        let zones = self.choke_zones();
+        for spot in &mut spots {
+            stop_one_convoy(spot, &zones);
+        }
+        park_recon_copies_spots(&mut root, &spots);
         snap_placed_attack_areas(
             &mut root,
-            &layout.spots,
+            &spots,
             &self.map_front_xz(),
             layout.eastern,
         );
@@ -11465,7 +12478,7 @@ impl super::GroupGeneratorApp {
         Ok(MapGroundPack { root })
     }
 
-    fn place_map_fighters(&mut self, eastern: bool) {
+    pub(super) fn place_map_fighters(&mut self, eastern: bool) {
         let (types, _) = self.selected_types();
         if types.is_empty() {
             self.status =
@@ -11678,12 +12691,13 @@ impl super::GroupGeneratorApp {
             delete_orders: self.delete_orders,
             altitude_min: self.altitude_min,
             altitude_max: self.altitude_max,
+            overrides: self.fighter_overrides.clone(),
         };
         configure_aircraft(&mut root, &cfg)?;
         Ok(root)
     }
 
-    fn build_map_fighter_packs(&self) -> Result<Vec<MapFighterPack>, String> {
+    pub(super) fn build_map_fighter_packs(&self) -> Result<Vec<MapFighterPack>, String> {
         if !self.map_imported_fighters.is_empty() {
             return self.stamp_imported_fighters();
         }
@@ -11728,6 +12742,7 @@ impl super::GroupGeneratorApp {
 
     fn snap_timeline(&mut self, idx: usize) {
         if !self.front_locked {
+            self.record_map_undo("Changed the front date".into());
             self.custom_front_xz.clear();
             self.salients.clear();
             self.current_salient.clear();
@@ -11764,74 +12779,6 @@ impl super::GroupGeneratorApp {
         self.salients
             .push(std::mem::take(&mut self.current_salient));
         self.note_map_drawing(DrawnMark::Salient);
-    }
-
-    /// Undo the last drawing: first a stroke still in progress, then the
-    /// newest finished mark (front stroke, salient or arrow).
-    pub(super) fn remove_last_mark(&mut self) {
-        if self.cancel_map_stroke() {
-            return;
-        }
-        if let Some(mark) = self.drawn_marks.pop() {
-            match mark {
-                DrawnMark::Salient => {
-                    if let Some(s) = self.salients.pop() {
-                        self.redo_salients.push(s);
-                        self.redo_marks.push(mark);
-                    }
-                }
-                DrawnMark::AttackArrow => {
-                    if let Some(a) = self.attack_arrows.pop() {
-                        self.redo_attack_arrows.push(a);
-                        self.redo_marks.push(mark);
-                    }
-                }
-                DrawnMark::Front { prev_len } => {
-                    let cut = prev_len.min(self.custom_front_xz.len());
-                    self.redo_fronts.push(self.custom_front_xz.split_off(cut));
-                    self.redo_marks.push(mark);
-                }
-            }
-            self.map_undo.rebase();
-        }
-        // Back below the marks drawn after the last Clear: that Clear is next.
-        if self.map_undo.label().is_some() && self.drawn_marks.len() <= self.map_undo_marks {
-            self.map_last = MapAction::Clear;
-        }
-    }
-
-    pub(super) fn redo_last_mark(&mut self) {
-        if let Some(mark) = self.redo_marks.pop() {
-            match mark {
-                DrawnMark::Salient => {
-                    if let Some(s) = self.redo_salients.pop() {
-                        self.salients.push(s);
-                        self.drawn_marks.push(mark);
-                    }
-                }
-                DrawnMark::AttackArrow => {
-                    if let Some(a) = self.redo_attack_arrows.pop() {
-                        self.attack_arrows.push(a);
-                        self.drawn_marks.push(mark);
-                    }
-                }
-                DrawnMark::Front { .. } => {
-                    if let Some(points) = self.redo_fronts.pop() {
-                        self.custom_front_xz.extend(points);
-                        self.drawn_marks.push(mark);
-                    }
-                }
-            }
-            self.map_last = MapAction::Drawing;
-            self.map_undo.rebase();
-        }
-    }
-
-    fn clear_redo_stack(&mut self) {
-        self.redo_marks.clear();
-        self.redo_salients.clear();
-        self.redo_attack_arrows.clear();
-        self.redo_fronts.clear();
     }
 
     fn apply_timeline_mark(&mut self, idx: usize, clear_focus: bool) {
@@ -11925,6 +12872,12 @@ impl super::GroupGeneratorApp {
     fn stamp_exclusive_plans(&self, root: &mut crate::ast::Il2Entity) -> Vec<String> {
         if self.bomber_slots.is_empty() {
             return Vec::new();
+        }
+        if !self.bomber_in_forces {
+            return vec![format!(
+                "{} exclusive plan(s) are not in Forces. Use Activation › Exclusive › Send to Forces to write them.",
+                self.bomber_slots.len()
+            )];
         }
         let mut notes = Vec::new();
         let mut inputs = Vec::new();
@@ -12079,7 +13032,7 @@ impl super::GroupGeneratorApp {
     ) -> (String, Option<StrikeTargetClass>) {
         let mut attacks_units = false;
         group.for_each(&mut |entity| {
-            if !attacks_units && entity.block_type == "MCU_CMD_AttackArea" {
+            if !attacks_units && entity.block_type == "MCU_CMD_AttackArea" && !crate::template::is_engage_area(entity) {
                 attacks_units = read_attack_flags(entity).targets;
             }
         });
@@ -12247,7 +13200,8 @@ impl super::GroupGeneratorApp {
         let air = if air_inputs.is_empty() {
             None
         } else {
-            match crate::airtask::link_air_task(&air_inputs, &self.air_options) {
+            let scrambles = crate::scramble::request_counts(root);
+            match crate::airtask::link_air_task_with(&air_inputs, &self.air_options, scrambles) {
                 Ok(group) => {
                     let minutes = self.air_options.window_min.clamp(5, 360);
                     let flights: u32 = air_inputs.iter().map(|item| item.runs.max(1)).sum();
@@ -12301,7 +13255,7 @@ impl super::GroupGeneratorApp {
         }
         let mut ordinal = 0usize;
         group.for_each_mut(&mut |e| {
-            if e.block_type != "MCU_CMD_AttackArea" {
+            if e.block_type != "MCU_CMD_AttackArea" || crate::template::is_engage_area(e) {
                 return;
             }
             if let Some(edit) = edits.iter().find(|edit| edit.ordinal == ordinal) {
@@ -12388,7 +13342,7 @@ impl super::GroupGeneratorApp {
         let mut ordinal = 0usize;
         let mut edits = Vec::new();
         group.for_each(&mut |e| {
-            if e.block_type != "MCU_CMD_AttackArea" {
+            if e.block_type != "MCU_CMD_AttackArea" || crate::template::is_engage_area(e) {
                 return;
             }
             let (x, z, class) = if ordinal == 0 {
@@ -12574,9 +13528,24 @@ impl super::GroupGeneratorApp {
         };
         let mut next = root.max_index().saturating_add(1);
         let air_i = ensure_direct_group(root, "Airfields", &mut next);
+        // One player in the mission: an airbase in play writes it first, then
+        // the first placed air start that carries one.
+        let mut player_free = !self.airbases.iter().any(|slot| {
+            airstart::single_player_plane(&slot.planes).is_some() && self.airbase_in_play(slot)
+        });
         for (i, placed) in self.placed_air_starts.iter().enumerate() {
             let y = ys.get(i).copied().unwrap_or(0.0);
-            let group = airstart::field_group(&placed.field, placed.x, placed.z, y);
+            let mut field = placed.field.clone();
+            if airstart::single_player_plane(&field.planes).is_some() {
+                if player_free {
+                    player_free = false;
+                } else {
+                    for plane in &mut field.planes {
+                        plane.single_player = false;
+                    }
+                }
+            }
+            let group = airstart::field_group(&field, placed.x, placed.z, y);
             let (clone, _) = duplicate_template(&group, &mut next);
             let side = if placed.field.nato { "NATO" } else { "DPRK" };
             let side_i = ensure_direct_group(&mut root.children[air_i], side, &mut next);
@@ -12589,7 +13558,8 @@ impl super::GroupGeneratorApp {
         let fighter_packs = self.build_map_fighter_packs()?;
         let mut ship_packs = self.build_map_ship_packs()?;
         let mut ground_packs = self.build_map_ground_packs()?;
-        let (loaded_ships, loaded_ground) = self.build_loaded_army_packs()?;
+        let mut recce_text = crate::recce::RecceText::default();
+        let (loaded_ships, loaded_ground) = self.build_loaded_army_packs(&mut recce_text)?;
         ship_packs.extend(loaded_ships);
         ground_packs.extend(loaded_ground);
         let (ref_groups, spawn_notes) = self.ref_groups_for_export();
@@ -12619,6 +13589,11 @@ impl super::GroupGeneratorApp {
         self.stamp_air_starts(&mut pack.root);
         let mut strike_notes = self.stamp_missions(&mut pack.root);
         strike_notes.extend(self.stamp_exclusive_plans(&mut pack.root));
+        // Scrambles take Active at once credits like sorties.
+        pack.notes.extend(crate::scramble::link_activation(
+            &mut pack.root,
+            &self.air_options,
+        ));
         let terrain_note = self.apply_terrain(&mut pack.root);
         // Each following group waits 0.5 s so zone arming and timers do not share a tick.
         stagger_sibling_starts(&mut pack.root);
@@ -12640,6 +13615,8 @@ impl super::GroupGeneratorApp {
             lc + 1,
         );
         pack.notes.extend(objective_notes);
+        let recce_lc = pack.locale.max_id().unwrap_or(0).max(lc) + 1;
+        crate::recce::assign_text(&mut pack.root, &mut pack.locale, &recce_text, recce_lc);
         let text = serialize_group(&pack.root);
         for ext in LANG_EXTS {
             tables
@@ -12769,6 +13746,15 @@ impl super::GroupGeneratorApp {
                     park_rtbs(&mut root, &rtbs);
                 }
             }
+            // AI RTB off, as configured packs write it: with it on, a fighter
+            // can head home by itself (light damage raises no event), skip
+            // the cleanup's delete and land at the nearest runway of either
+            // side.
+            root.for_each_mut(&mut |e| {
+                if e.block_type == "Plane" {
+                    e.set_existing_property("AiRTBDecision", "0");
+                }
+            });
             out.push(MapFighterPack { root });
         }
         Ok(out)
@@ -12809,6 +13795,10 @@ impl super::GroupGeneratorApp {
         path: &Path,
     ) -> Result<String, String> {
         let imported = inspect_base_map(&entity)?;
+        self.record_map_undo(format!(
+            "Loaded {}",
+            path.file_stem().and_then(|n| n.to_str()).unwrap_or("base map")
+        ));
         let saved_objectives = crate::objectives::recall_objectives(&entity);
         let counter_ids = saved_objectives
             .as_ref()
@@ -12828,7 +13818,6 @@ impl super::GroupGeneratorApp {
         self.attack_drag = None;
         self.front_stroke = None;
         self.drawn_marks.clear();
-        self.clear_redo_stack();
         for _ in &self.salients {
             self.drawn_marks.push(DrawnMark::Salient);
         }
@@ -12861,6 +13850,7 @@ impl super::GroupGeneratorApp {
         self.route_focus = None;
         self.map_missions.clear();
         self.bomber_slots.clear();
+        self.bomber_in_forces = false;
         self.bomber_selected = None;
         self.mission_drag = None;
         self.mission_place = None;
@@ -12899,15 +13889,19 @@ impl super::GroupGeneratorApp {
                 continue;
             }
             let slot_path = path.with_file_name(format!("{stem}-{name}.Group"));
+            let (recce, choke) = MapArmySlot::overlay_flags(&entity);
             self.map_armies.push(MapArmySlot {
+                name: format!("{stem}-{name}"),
                 path: slot_path,
-                entity,
+                entity: entity.into(),
                 eastern,
                 reposition: false,
                 copies,
                 ground: None,
                 ships: None,
                 shown: true,
+                recce,
+                choke,
             });
             let idx = self.map_armies.len() - 1;
             self.refresh_army_slot(idx);
@@ -12924,6 +13918,8 @@ impl super::GroupGeneratorApp {
             }
         }
         if !self.bomber_slots.is_empty() {
+            // They came out of a base map, so they were in Forces.
+            self.bomber_in_forces = true;
             self.bomber_loaded_path = Some(path.to_path_buf());
             self.bomber_keep_positions = true;
             if self.bomber_selected.is_none() {
@@ -12984,6 +13980,8 @@ impl super::GroupGeneratorApp {
         self.objective_dprk_picks.clear();
         self.objective_nato_pct = 33;
         self.objective_dprk_pct = 33;
+        self.objective_nato_unit_pct = 33;
+        self.objective_dprk_unit_pct = 33;
         self.objective_nato_aircraft = 0;
         self.objective_dprk_aircraft = 0;
         self.objective_nato_mission = 0;
@@ -13053,11 +14051,26 @@ impl super::GroupGeneratorApp {
             let n = self.placed_air_starts.len();
             parts.push(format!("{n} air start{}", if n == 1 { "" } else { "s" }));
         }
-        if !self.imported_fields.is_empty() {
-            let n = self.imported_fields.len();
+        let lists = self
+            .imported_fields
+            .iter()
+            .filter(|f| !f.planes.is_empty())
+            .count();
+        if lists > 0 {
             parts.push(format!(
-                "{n} airfield aircraft list{}",
-                if n == 1 { "" } else { "s" }
+                "{lists} airfield aircraft list{}",
+                if lists == 1 { "" } else { "s" }
+            ));
+        }
+        let scrambles = self
+            .imported_fields
+            .iter()
+            .filter(|f| crate::scramble::read_scramble(&f.group).is_some())
+            .count();
+        if scrambles > 0 {
+            parts.push(format!(
+                "{scrambles} airfield scramble{}",
+                if scrambles == 1 { "" } else { "s" }
             ));
         }
         let extra = if imported.notes.is_empty() {
@@ -13365,10 +14378,24 @@ impl super::GroupGeneratorApp {
                 entity: slot.root.clone(),
             })
             .collect();
+        // Each field's objects follow the side it is listed under: a DPRK
+        // field harvested with US trucks and Country 601 turns Soviet.
+        let mut convert_notes = Vec::new();
+        for group in &mut groups {
+            let Some(slot) = self.airbases.iter().find(|slot| slot.path == group.path) else {
+                continue;
+            };
+            let nato = self.airbase_listed_nato(slot);
+            let report = crate::field_convert::convert_field(&mut group.entity, nato);
+            convert_notes.extend(report.note(&slot.info.name, nato));
+        }
         let takeoff = self.mission_takeoff_heading();
         self.ramp_start_notes = Self::stamp_harvested_ramps(&mut groups, takeoff);
         let mut notes = self.airfield_coalition_notes.clone();
+        notes.extend(convert_notes);
         notes.extend(self.ramp_start_notes.iter().cloned());
+        // One player in the mission: the first airbase in play with a single player start.
+        let mut player_written = false;
         for group in &mut groups {
             let Some((_, planes, name)) = spawns.iter().find(|(path, _, _)| path == &group.path)
             else {
@@ -13376,9 +14403,63 @@ impl super::GroupGeneratorApp {
             };
             let country = Self::airfield_country(&group.entity);
             let source = group.entity.clone();
-            if let Err(err) = place_field_spawn(&mut group.entity, planes, takeoff, country) {
-                notes.push(format!("{name}: field spawn was not written ({err})"));
-                group.entity = source;
+            match place_field_spawn(&mut group.entity, planes, takeoff, country) {
+                Ok(spot) => {
+                    if let Some(plane) = crate::airstart::single_player_plane(planes)
+                        && !player_written
+                    {
+                        crate::airstart::add_player_on_field(
+                            &mut group.entity,
+                            plane,
+                            (spot.x, spot.z, spot.heading_deg),
+                            country,
+                        );
+                        player_written = true;
+                    }
+                }
+                Err(err) => {
+                    notes.push(format!("{name}: field spawn was not written ({err})"));
+                    if crate::airstart::single_player_plane(planes).is_some() {
+                        notes.push(format!("{name}: single player start was not written"));
+                    }
+                    group.entity = source;
+                }
+            }
+        }
+        for slot in &self.airbases {
+            if crate::airstart::single_player_plane(&slot.planes).is_some()
+                && !self.airbase_in_play(slot)
+            {
+                notes.push(format!(
+                    "{}: single player start is outside the area and was not written",
+                    slot.info.name
+                ));
+            }
+        }
+        let mut stagger = 0.0;
+        for group in &mut groups {
+            let Some(slot) = self
+                .airbases
+                .iter()
+                .find(|slot| slot.path == group.path && slot.scramble.enabled)
+            else {
+                continue;
+            };
+            // Each field's checks start half a second after the last.
+            let delay = stagger;
+            stagger += 0.5;
+            let name = slot.info.name.clone();
+            let source = group.entity.clone();
+            match crate::scramble::add_scramble(&mut group.entity, &slot.scramble, takeoff, delay) {
+                Ok(report) if report.short > 0 => notes.push(format!(
+                    "{name}: scramble has {} aircraft fewer (no room on the field)",
+                    report.short
+                )),
+                Ok(_) => {}
+                Err(err) => {
+                    notes.push(format!("{name}: scramble was not written ({err})"));
+                    group.entity = source;
+                }
             }
         }
         (groups, notes)
@@ -14930,16 +16011,19 @@ mod tests {
         entity.children = vec![live, off, bridge, folder];
         let mut app = super::super::GroupGeneratorApp::default();
         app.map_armies.push(super::MapArmySlot {
+            name: "Tanks".into(),
             path: std::path::PathBuf::from("Tanks.Group"),
-            entity,
+            entity: entity.into(),
             eastern: false,
             reposition: false,
             copies: Vec::new(),
             ground: None,
             ships: None,
             shown: true,
+            recce: false,
+            choke: false,
         });
-        assert_eq!(app.placed_side_counts(), (2, 0));
+        assert_eq!(super::army_scored_count(&app.map_armies[0]), 2);
         let rows = app.objective_rows();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].1.contains("2 units"), "{}", rows[0].1);

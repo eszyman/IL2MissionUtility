@@ -47,7 +47,7 @@ use crate::template::{
     is_follower, lead_indexes, load_catalog, load_catalog_as_user_added, load_template,
     merge_catalog, mission_path_segments, move_seat, near_visual_range, next_waypoint_number,
     normalize_order_chain, offset_label, order_chip_detail, order_seat_indexes, order_tree_columns,
-    order_tree_layout, path_waypoint_display_m, place_offset, priority_label, receives_orders,
+    order_tree_layout, insert_trigger_nodes, path_waypoint_display_m, seat_place_offset, moved_seat_count, priority_label, receives_orders,
     refresh_attack_areas_for_seat, remap_event_then, remap_index_vec, remap_seat_index,
     replace_seat_unit, set_report_following, shift_tree_order, tree_order_can_shift,
     used_waypoint_count, visual_range_m, waypoint_area_m, waypoint_display_altitude,
@@ -57,8 +57,8 @@ use crate::template::{
 use crate::theme::{self, c};
 
 use super::{
-    AppMode, Status, country_short, dialog, load_model_png, paint_seat_marker, save_with_sidecars,
-    seat_side, section_heading,
+    AppMode, Status, TplSend, TplView, country_short, dialog, load_model_png, paint_seat_marker,
+    save_with_sidecars, seat_side, section_heading, write_library_group,
 };
 
 /// What Template Reset / Remove / Load can take away; restored by Ctrl Z.
@@ -87,6 +87,44 @@ pub(super) enum TplSelect {
     Seat(usize),
     Order { seat: usize, order: usize },
     Event { seat: usize, event: usize },
+    /// A strike special chip in the tree, with its own settings.
+    Special { seat: usize, special: TplSpecial },
+}
+
+/// The strike specials drawn as their own chips in the order tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TplSpecial {
+    /// Bombs Away on the Time on Target at this order index.
+    BombsAway(usize),
+    /// Leave early (out of bombs / ammo) on the Time on Target at this index.
+    Exit(usize),
+    Abort,
+    Engage,
+}
+
+impl TplSpecial {
+    fn title(self) -> &'static str {
+        match self {
+            TplSpecial::BombsAway(_) => "Bombs Away",
+            TplSpecial::Exit(_) => "Leave early",
+            TplSpecial::Abort => "Abort on losses",
+            TplSpecial::Engage => "Engage enemy aircraft",
+        }
+    }
+
+    /// Still there on this seat? (The order may have changed or gone.)
+    fn valid(self, seat: &TemplateSeat) -> bool {
+        let tot = |oi: usize| {
+            seat.orders
+                .get(oi)
+                .filter(|o| o.kind == OrderKind::TimeOnTarget)
+        };
+        match self {
+            TplSpecial::BombsAway(oi) => tot(oi).is_some_and(|o| o.bombs_start),
+            TplSpecial::Exit(oi) => tot(oi).is_some_and(|o| o.bingo_exit),
+            TplSpecial::Abort | TplSpecial::Engage => true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -102,6 +140,14 @@ enum AddTreeItem {
     Mission {
         seat: usize,
         package: MissionPackage,
+    },
+    /// Turn on abort on losses for a strike lead.
+    Abort {
+        seat: usize,
+    },
+    /// Turn on engage enemy aircraft for a strike lead.
+    Engage {
+        seat: usize,
     },
 }
 
@@ -215,7 +261,7 @@ fn tree_mission_menu(ui: &mut egui::Ui, si: usize, add: &mut Option<AddTreeItem>
         }
         if ui
             .button("Strike")
-            .on_hover_text("Formation follows the aircraft: Column - Pairs for fighters, Column - Flights wedge for attack aircraft, Heavy - Wedge for bombers. 1500 m airstart, IP 8 km, 3 km ground attack for 2 min, then home. Time on Target runs with the attack and sends the flight home if OnAreaAttacked does not fire. Aborts on bingo bombs, critical damage, or wounded, once per flight. OnKilled on each attacker ticks ALL DESTROYED, which pulses MISSION END once the flight is gone. Turns Zone Out off. Replaces this lead's orders.")
+            .on_hover_text("Formation follows the aircraft: Column - Pairs for fighters, Column - Flights wedge for attack aircraft, Heavy - Wedge for bombers. 1500 m airstart, IP 8 km, 3 km ground attack, Time on Target from a proximity over the target, then home. A B-29 lead flies the heavy raid instead: Combat box at 8000 m for the whole flight, IP at least 10 km out, a bomb-run waypoint over the target (10 km Area) that starts a 1 km AttackArea for 10 min at medium priority, Time on Target from Bombs Away, and abort when half the flight is killed or damaged. OnKilled on each aircraft ticks ALL DESTROYED, which pulses MISSION END once the flight is gone. Turns Zone Out off. Replaces this lead's orders.")
             .clicked()
         {
             *add = Some(AddTreeItem::Mission {
@@ -249,10 +295,31 @@ fn tree_event_menu(
     ui: &mut egui::Ui,
     si: usize,
     unit_kind: CatalogKind,
+    strike_lead: bool,
     add: &mut Option<AddTreeItem>,
 ) {
     ui.menu_button("+ Event ▾", |ui| {
         ui.set_max_height(280.0);
+        if strike_lead {
+            ui.label(RichText::new("Strike").small().color(c::NEUTRAL_700));
+            if ui
+                .button("Abort on losses")
+                .on_hover_text("Abort this strike when part of the flight is killed or damaged: emergency bomb drop on the lead, scrub the IP and bomb run, then the normal Goto home.")
+                .clicked()
+            {
+                *add = Some(AddTreeItem::Abort { seat: si });
+                ui.close();
+            }
+            if ui
+                .button("Engage enemy aircraft")
+                .on_hover_text("When an enemy aircraft comes close to the lead, break off the ground attack, fight in the air for a set time, then head home.")
+                .clicked()
+            {
+                *add = Some(AddTreeItem::Engage { seat: si });
+                ui.close();
+            }
+            ui.separator();
+        }
         egui::ScrollArea::vertical().show(ui, |ui| {
             for k in EntityEvent::available(unit_kind) {
                 if ui.button(k.label()).clicked() {
@@ -412,6 +479,13 @@ fn clamp_tpl_select(select: &mut Option<TplSelect>, seats: &[TemplateSeat]) {
                 *select = Some(TplSelect::Seat(seat));
             }
         }
+        Some(TplSelect::Special { seat, special }) => {
+            if seat >= seats.len() {
+                *select = seats.last().map(|_| TplSelect::Seat(seats.len() - 1));
+            } else if !special.valid(&seats[seat]) {
+                *select = Some(TplSelect::Seat(seat));
+            }
+        }
         _ => {}
     }
 }
@@ -430,6 +504,7 @@ fn swap_tpl_select(select: &mut Option<TplSelect>, a: usize, b: usize) {
         Some(TplSelect::Seat(i)) => *i = map(*i),
         Some(TplSelect::Order { seat, .. }) => *seat = map(*seat),
         Some(TplSelect::Event { seat, .. }) => *seat = map(*seat),
+        Some(TplSelect::Special { seat, .. }) => *seat = map(*seat),
         None => {}
     }
 }
@@ -678,7 +753,7 @@ fn formation_card_rect(canvas: Rect) -> Rect {
 
 /// The part of the formation view to the right of the unit-options card.
 /// With no card, the formation uses the whole window.
-fn formation_open_rect(canvas: Rect, show_card: bool) -> Rect {
+pub(super) fn formation_open_rect(canvas: Rect, show_card: bool) -> Rect {
     if !show_card {
         return canvas;
     }
@@ -923,6 +998,212 @@ fn draw_template_event_chip(
         }
     });
     chip_rect
+}
+
+/// What starts a Time on Target (proximity or Bombs Away), drawn above it.
+/// Clicking selects that Time on Target, where the start is chosen.
+#[allow(clippy::too_many_arguments)]
+fn draw_template_trigger_chip(
+    ui: &mut egui::Ui,
+    si: usize,
+    oi: usize,
+    tot: &OrderSpec,
+    bombers: &str,
+    selected: bool,
+    chain_fill: Color32,
+    clicked: &mut Option<TplSelect>,
+) -> Rect {
+    let mut chip_rect = Rect::NOTHING;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.add_space(TREE_ARROW_SLOT);
+        let (title, detail, hover) = match crate::template::TotStart::of(tot) {
+            crate::template::TotStart::BombsAway => (
+                "Bombs Away".to_string(),
+                format!("{bombers} · {:.1} km", tot.bombs_radius_m / 1000.0),
+                format!(
+                    "Complex Trigger over the target, armed by the waypoint before the attack. It fires when this flight's country and bomber type ({bombers}) drop bombs inside {:.1} km. Any of these bombers running out of bombs (BingoBombs), or FAILSAFE TARGET after the AttackArea time, starts Time on Target too. Click to change the radius, failsafe and turn-home delay.",
+                    tot.bombs_radius_m / 1000.0
+                ),
+            ),
+            _ => (
+                "Over target".to_string(),
+                "Proximity".to_string(),
+                "A proximity between the lead and a fake object at the target starts Time on Target. Click to choose the start on the Time on Target.".to_string(),
+            ),
+        };
+        let resp = draw_tree_chip(
+            ui,
+            &title,
+            &detail,
+            chain_fill,
+            selected,
+            true,
+            Vec2::new(TREE_CHIP_W, TREE_CHIP_H),
+            false,
+        );
+        resp.clone().on_hover_text(hover);
+        if resp.clicked() {
+            *clicked = Some(if tot.bombs_start {
+                TplSelect::Special {
+                    seat: si,
+                    special: TplSpecial::BombsAway(oi),
+                }
+            } else {
+                TplSelect::Order { seat: si, order: oi }
+            });
+        }
+        chip_rect = resp.rect;
+    });
+    chip_rect
+}
+
+/// Leave-early exit of a Time on Target, drawn under it. Clicking selects
+/// that Time on Target, where it is switched on and off.
+fn draw_template_exit_chip(
+    ui: &mut egui::Ui,
+    si: usize,
+    oi: usize,
+    tot: &OrderSpec,
+    selected: bool,
+    chain_fill: Color32,
+    clicked: &mut Option<TplSelect>,
+) -> Rect {
+    let mut chip_rect = Rect::NOTHING;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.add_space(TREE_ARROW_SLOT);
+        let detail = if tot.bingo_count == 0 {
+            "whole flight · leave".to_string()
+        } else {
+            format!("{} aircraft · leave", tot.bingo_count)
+        };
+        let resp = draw_tree_chip(
+            ui,
+            if tot.bingo_guns { "Out of ammo" } else { "Out of bombs" },
+            &detail,
+            chain_fill,
+            selected,
+            true,
+            Vec2::new(TREE_CHIP_W, TREE_CHIP_H),
+            false,
+        );
+        resp.clone().on_hover_text(
+            "Leave the target early: each aircraft's OnPlaneBingoBombs (OnPlaneBingoMainMG for gun ammunition) or OnKilled counts once (50 ms apart). When every aircraft is out of bombs or lost, the next order starts and the Time on Target timer is switched off. Otherwise the Time on Target runs out as usual. Click to change how many aircraft, bombs or gun ammo, and the longest stay.",
+        );
+        if resp.clicked() {
+            *clicked = Some(TplSelect::Special {
+                seat: si,
+                special: TplSpecial::Exit(oi),
+            });
+        }
+        chip_rect = resp.rect;
+    });
+    chip_rect
+}
+
+/// Abort on losses for a strike lead, beside the flight's other events.
+#[allow(clippy::too_many_arguments)]
+fn draw_template_abort_chip(
+    ui: &mut egui::Ui,
+    selected: bool,
+    si: usize,
+    losses: u32,
+    flight: usize,
+    on_damage: bool,
+    enemy_m: f32,
+    event_fill: Color32,
+    clicked: &mut Option<TplSelect>,
+    abort_off: &mut Option<usize>,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.add_space(TREE_ARROW_SLOT);
+        let resp = draw_tree_chip(
+            ui,
+            "Abort on losses",
+            &{
+                let what = if on_damage { "lost" } else { "killed" };
+                let gate = if enemy_m > 0.0 {
+                    format!(" · enemy ≤{:.1} km", enemy_m / 1000.0)
+                } else {
+                    String::new()
+                };
+                format!("{} of {flight} {what}{gate}", losses.min(flight as u32))
+            },
+            event_fill,
+            selected,
+            true,
+            Vec2::new(TREE_CHIP_W, TREE_CHIP_H),
+            false,
+        );
+        resp.clone().on_hover_text(
+            "OnKilled (and OnDamaged when set) on each aircraft counts once. With an enemy distance, losses count only while an enemy aircraft is that close to the lead, so flak losses do not abort. At this many: emergency bomb drop on the lead, scrub the route to the target, then the normal Goto home. Turned off once the flight leaves the target. Click to change the losses, what counts, the drop and the delay home.",
+        );
+        if resp.clicked() {
+            *clicked = Some(TplSelect::Special {
+                seat: si,
+                special: TplSpecial::Abort,
+            });
+        }
+        ui.add_space(TREE_ARROW_SLOT);
+        if ui.button("×").on_hover_text("Turn off abort on losses").clicked() {
+            *abort_off = Some(si);
+        }
+    });
+}
+
+/// Engage enemy aircraft for a strike lead, beside the flight's other events.
+#[allow(clippy::too_many_arguments)]
+fn draw_template_engage_chip(
+    ui: &mut egui::Ui,
+    selected: bool,
+    si: usize,
+    enemy_m: f32,
+    fight_s: f32,
+    route_only: bool,
+    dump: bool,
+    event_fill: Color32,
+    clicked: &mut Option<TplSelect>,
+    engage_off: &mut Option<usize>,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.add_space(TREE_ARROW_SLOT);
+        let resp = draw_tree_chip(
+            ui,
+            "Engage aircraft",
+            &format!(
+                "{}enemy ≤{:.1} km · {:.0} min{}",
+                if route_only { "way in · " } else { "" },
+                enemy_m / 1000.0,
+                fight_s / 60.0,
+                if dump { " · dump" } else { " · home" }
+            ),
+            event_fill,
+            selected,
+            true,
+            Vec2::new(TREE_CHIP_W, TREE_CHIP_H),
+            false,
+        );
+        resp.clone().on_hover_text(
+            "When an enemy aircraft comes this close to the lead (on the way in, and over the target unless set to the way in only), Force Complete ends the ground attack (dropping the ordnance when set), the route and Time on Target are switched off, and an Attack Air area around the target runs for the fight time. Then the flight takes its normal Goto home. Abort on losses still applies during the fight. Click to change the distance, fight time, area, priority and options.",
+        );
+        if resp.clicked() {
+            *clicked = Some(TplSelect::Special {
+                seat: si,
+                special: TplSpecial::Engage,
+            });
+        }
+        ui.add_space(TREE_ARROW_SLOT);
+        if ui
+            .button("×")
+            .on_hover_text("Turn off engage enemy aircraft")
+            .clicked()
+        {
+            *engage_off = Some(si);
+        }
+    });
 }
 
 fn split_trailing_events(
@@ -1176,13 +1457,44 @@ fn paint_order_tree_lines(
             if row == spine_i {
                 continue;
             }
-            if node_is_tot(node, orders) {
-                let feeder = if node_is_attack(spine_node, orders) {
-                    prev_spine.unwrap_or(spine_rect)
-                } else {
-                    spine_rect
-                };
+            let feeder = if node_is_attack(spine_node, orders) {
+                prev_spine.unwrap_or(spine_rect)
+            } else {
+                spine_rect
+            };
+            if let OrderTreeNode::Trigger(oi) = node {
+                // The waypoint arms the trigger; the trigger starts the TOT
+                // drawn right under it.
                 push_polyline(&mut shapes, right_into_left(feeder, rect), stroke);
+                if let Some(tot) = order_rect_in(columns, oi) {
+                    push_polyline(
+                        &mut shapes,
+                        vec![rect.center_bottom(), tot.center_top()],
+                        stroke,
+                    );
+                }
+                continue;
+            }
+            if let OrderTreeNode::Exit(oi) = node {
+                // The TOT above it hands over to the exit, which (like the
+                // TOT running out) starts the next order.
+                if let Some(tot) = order_rect_in(columns, oi) {
+                    push_polyline(
+                        &mut shapes,
+                        vec![tot.center_bottom(), rect.center_top()],
+                        stroke,
+                    );
+                }
+                if let Some(next) = next_spine {
+                    push_polyline(&mut shapes, right_into_left(rect, next), stroke);
+                }
+                continue;
+            }
+            if node_is_tot(node, orders) {
+                let triggered = row > 0 && matches!(col[row - 1].0, OrderTreeNode::Trigger(_));
+                if !triggered {
+                    push_polyline(&mut shapes, right_into_left(feeder, rect), stroke);
+                }
                 if let Some(next) = next_spine {
                     push_polyline(&mut shapes, right_into_left(rect, next), stroke);
                 }
@@ -1225,6 +1537,7 @@ fn draw_tree_node_chip(
     unit_kind: CatalogKind,
     orders: &[OrderSpec],
     events: &[EventHook],
+    bombers: &str,
     select: Option<TplSelect>,
     selected_fill: Color32,
     order_fill: Color32,
@@ -1264,6 +1577,23 @@ fn draw_tree_node_chip(
                 move_order,
                 drag_order,
             )
+        }
+        OrderTreeNode::Trigger(oi) => {
+            let selected = matches!(
+                select,
+                Some(TplSelect::Special { seat, special: TplSpecial::BombsAway(o) }) if seat == si && o == oi
+            ) || matches!(
+                select,
+                Some(TplSelect::Order { seat, order }) if seat == si && order == oi
+            );
+            draw_template_trigger_chip(ui, si, oi, &orders[oi], bombers, selected, chain_fill, clicked)
+        }
+        OrderTreeNode::Exit(oi) => {
+            let selected = matches!(
+                select,
+                Some(TplSelect::Special { seat, special: TplSpecial::Exit(o) }) if seat == si && o == oi
+            );
+            draw_template_exit_chip(ui, si, oi, &orders[oi], selected, chain_fill, clicked)
         }
         OrderTreeNode::Event(ei) => {
             let selected = matches!(
@@ -1309,6 +1639,7 @@ fn draw_order_tree_columns(
     let unit_kind = seats[si].unit.kind;
     let orders = &seats[si].orders;
     let events = &seats[si].events;
+    let bombers = crate::template::bombs_away_types(seats, si);
     let line_idx = ui.painter().add(egui::Shape::Noop);
     let mut geom: Vec<Vec<(OrderTreeNode, Rect)>> = Vec::new();
     let max_events = columns
@@ -1349,6 +1680,7 @@ fn draw_order_tree_columns(
                                 unit_kind,
                                 orders,
                                 events,
+                                &bombers,
                                 select,
                                 selected_fill,
                                 order_fill,
@@ -1376,6 +1708,7 @@ fn draw_order_tree_columns(
                                 unit_kind,
                                 orders,
                                 events,
+                                &bombers,
                                 select,
                                 selected_fill,
                                 order_fill,
@@ -1493,11 +1826,10 @@ impl super::GroupGeneratorApp {
     /// Each panel scrolls on its own.
     pub(super) fn template_page(&mut self, ctx: &egui::Context) {
         self.sync_template_zone_defaults();
-        // Allocated before the side columns so the tree runs under both of them.
-        egui::TopBottomPanel::bottom("tpl_tree")
-            .exact_height(360.0)
-            .resizable(false)
-            .show(ctx, |ui| self.template_order_tree(ui));
+        if self.tpl_view == TplView::Battle {
+            self.template_battle_page(ctx);
+            return;
+        }
         egui::SidePanel::left("tpl_left")
             .exact_width(270.0)
             .resizable(false)
@@ -1524,13 +1856,56 @@ impl super::GroupGeneratorApp {
             .show(ctx, |ui| self.draw_template_schematic(ui));
     }
 
+    /// Order of battle sub-mode: the order tree fills the page, and the
+    /// selected unit, order or event is edited on the right.
+    fn template_battle_page(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::right("tpl_battle_right")
+            .exact_width(360.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("tpl_battle_right_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().slider_width = 110.0;
+                        ui.add_space(6.0);
+                        if self.selected_tpl_seat().is_some() {
+                            self.template_selection_block(ui);
+                        } else {
+                            shell::section_title(ui, "Selected", None);
+                            shell::hint(
+                                ui,
+                                "Select a unit, order or event in the order of battle to edit it here.",
+                                false,
+                            );
+                        }
+                    });
+            });
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if self.tpl_seats.is_empty() {
+                ui.add_space(12.0);
+                shell::hint(
+                    ui,
+                    "No units yet. Add them on Formation, then give them orders here.",
+                    false,
+                );
+                if ui.button("Go to Formation").clicked() {
+                    self.tpl_view = TplView::Formation;
+                }
+                return;
+            }
+            self.template_order_tree(ui);
+        });
+    }
+
     /// The seat the current selection belongs to (unit, order or event).
     pub(super) fn selected_tpl_seat(&self) -> Option<usize> {
         match self.tpl_select {
             Some(
                 TplSelect::Seat(s)
                 | TplSelect::Order { seat: s, .. }
-                | TplSelect::Event { seat: s, .. },
+                | TplSelect::Event { seat: s, .. }
+                | TplSelect::Special { seat: s, .. },
             ) if s < self.tpl_seats.len() => Some(s),
             _ => None,
         }
@@ -1663,10 +2038,54 @@ impl super::GroupGeneratorApp {
             .color(c::NEUTRAL_700),
         );
         ui.add_space(6.0);
+        self.template_folder_section(ui);
         self.template_placement_section(ui);
         self.template_bring_up_section(ui);
         self.template_waypoints_section(ui);
         self.template_catalog_section(ui);
+    }
+
+    /// The .Group files in the Templates folder (Settings). Click one to
+    /// load it here, as Load… does.
+    fn template_folder_section(&mut self, ui: &mut egui::Ui) {
+        let files = self.folder_groups(&self.tpl_folder);
+        let summary = format!("{} file{}", files.len(), if files.len() == 1 { "" } else { "s" });
+        let mut pick = None;
+        let mut settings = false;
+        shell::settings_section(ui, "tpl_folder", "Templates folder", &summary, false, |ui| {
+            if files.is_empty() {
+                shell::hint(ui, "No .Group files at the top of this folder.", false);
+            }
+            for path in &files {
+                let name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("group");
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 28.0],
+                        egui::Button::selectable(
+                            self.tpl_loaded_path.as_ref() == Some(path),
+                            name,
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(format!("Load {} here", path.display()))
+                    .clicked()
+                {
+                    pick = Some(path.clone());
+                }
+            }
+            settings = shell::link(ui, "Change the folder in Settings ›").clicked();
+        });
+        if settings {
+            self.go_page(super::Page::Settings);
+        }
+        if let Some(path) = pick {
+            self.tpl_pending_load = Some(path);
+            if self.is_dirty(AppMode::Template) {
+                self.confirm = Some(super::Confirm::LoadTemplate);
+            } else {
+                self.load_template_now();
+            }
+        }
     }
 
     /// Picture and a plain-language description of the selected unit, or of the
@@ -1762,7 +2181,11 @@ impl super::GroupGeneratorApp {
             ui.label(section_heading("Order of battle"));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(seat.is_some(), |ui| {
-                    tree_event_menu(ui, seat.unwrap_or(0), unit_kind, &mut add);
+                    let strike_lead = seat.is_some_and(|s| {
+                        receives_orders(&self.tpl_seats, s)
+                            && crate::template::is_attack_route_lead(&self.tpl_seats, s)
+                    });
+                    tree_event_menu(ui, seat.unwrap_or(0), unit_kind, strike_lead, &mut add);
                 });
                 ui.add_enabled_ui(can_orders, |ui| {
                     tree_order_menu(ui, seat.unwrap_or(0), unit_kind, &mut add);
@@ -1842,6 +2265,38 @@ impl super::GroupGeneratorApp {
                     event: ei,
                 });
             }
+            AddTreeItem::Abort { seat: si } => {
+                let flight = crate::template::flight_planes(&self.tpl_seats, si).len();
+                if self.tpl_seats[si].abort_losses == 0 {
+                    self.tpl_seats[si].abort_losses =
+                        crate::template::default_abort_losses(flight);
+                }
+                self.tpl_select = Some(TplSelect::Special {
+                    seat: si,
+                    special: TplSpecial::Abort,
+                });
+                self.status = Status::Info(format!(
+                    "Unit {} aborts when {} of {flight} are killed or damaged. Click its chip to change it.",
+                    si + 1,
+                    self.tpl_seats[si].abort_losses
+                ));
+            }
+            AddTreeItem::Engage { seat: si } => {
+                let s = &mut self.tpl_seats[si];
+                if s.engage_enemy_m <= 0.0 {
+                    s.engage_enemy_m = crate::template::DEFAULT_ENGAGE_ENEMY_M;
+                }
+                self.tpl_select = Some(TplSelect::Special {
+                    seat: si,
+                    special: TplSpecial::Engage,
+                });
+                self.status = Status::Info(format!(
+                    "Unit {} engages enemy aircraft within {:.1} km for {:.0} min, then heads home. Click its chip to change it.",
+                    si + 1,
+                    s.engage_enemy_m / 1000.0,
+                    s.engage_s / 60.0
+                ));
+            }
             AddTreeItem::Mission { seat: si, package } => {
                 match apply_mission_package(&mut self.tpl_seats, si, package, self.tpl_wp_spacing) {
                     Ok(applied) => {
@@ -1895,6 +2350,10 @@ impl super::GroupGeneratorApp {
                     &format!("Selected · Unit {} · Event {}", si + 1, event + 1),
                 );
                 title(ui, self.tpl_seats[si].events[event].kind.label());
+            }
+            Some(TplSelect::Special { special, .. }) => {
+                kicker(ui, &format!("Selected · Unit {} · Strike special", si + 1));
+                title(ui, special.title());
             }
             _ => {
                 let unit = self.tpl_seats[si].unit.clone();
@@ -2031,12 +2490,50 @@ impl super::GroupGeneratorApp {
                                 });
                         });
                         if self.tpl_place_layout != prev_layout {
-                            self.tpl_per_group = self.tpl_place_layout.default_per_group();
+                            // Picking a layout lays the whole group out in it,
+                            // including units a loaded file or a drag placed by hand.
+                            let picked = self.tpl_place_layout;
+                            self.tpl_place_layout = prev_layout;
+                            self.record_tpl_undo(format!("Layout {}", picked.label()));
+                            self.tpl_place_layout = picked;
+                            self.tpl_per_group = picked.default_per_group();
+                            let moved = moved_seat_count(&self.tpl_seats);
+                            if moved > 0 {
+                                for seat in &mut self.tpl_seats {
+                                    seat.custom_place = None;
+                                }
+                                self.status = Status::Info(format!(
+                                    "{moved} hand-placed unit(s) now sit in {}. Ctrl Z puts them back.",
+                                    picked.label()
+                                ));
+                            }
                         }
-                        ui.add(egui::DragValue::new(&mut self.tpl_per_group).range(1..=8))
-                            .on_hover_text("Units per group");
+                        let most = self.tpl_place_layout.max_per_group();
+                        self.tpl_per_group = self.tpl_per_group.min(most);
+                        ui.add(egui::DragValue::new(&mut self.tpl_per_group).range(1..=most))
+                            .on_hover_text(if self.tpl_place_layout == PlaceLayout::CombatBox {
+                                "Units per group. A combat box is one formation of up to 16 following its leader, placed as four diamonds of 4 like the developers' Black Thursday B-29s."
+                            } else {
+                                "Units per group"
+                            });
                     });
                     ui.end_row();
+                    let moved = moved_seat_count(&self.tpl_seats);
+                    if moved > 0 {
+                        field_label(ui, "Moved");
+                        ui.horizontal(|ui| {
+                            ui.label(format!("{moved} by hand"))
+                                .on_hover_text("These units keep where you dragged them (or where a loaded file had them) instead of the Layout. A file saved like this loads back as non-standard placement with the same positions.");
+                            if ui
+                                .add_sized([120.0, 28.0], egui::Button::new("Reset to layout"))
+                                .on_hover_text("Put every moved unit back in its Layout place")
+                                .clicked()
+                            {
+                                self.reset_tpl_formation();
+                            }
+                        });
+                        ui.end_row();
+                    }
 
                     field_label(ui, "Trigger coalition");
                     egui::ComboBox::from_id_salt("tpl_zone_coalition")
@@ -2157,6 +2654,8 @@ impl super::GroupGeneratorApp {
         let event_fill = c::BG;
         let mut remove_order = None;
         let mut remove_event = None;
+        let mut abort_off: Option<usize> = None;
+        let mut engage_off: Option<usize> = None;
         let mut move_order: Option<(usize, usize, i32)> = None;
         let mut move_seat_dir: Option<(usize, i32)> = None;
         let mut clicked = None;
@@ -2263,7 +2762,8 @@ impl super::GroupGeneratorApp {
                         &self.tpl_seats[si].orders,
                         &self.tpl_seats[si].events,
                     );
-                    let (columns, trailing) = split_trailing_events(laid);
+                    let (mut columns, trailing) = split_trailing_events(laid);
+                    insert_trigger_nodes(&mut columns, &self.tpl_seats[si].orders);
                     draw_order_tree_columns(
                         ui,
                         si,
@@ -2282,9 +2782,61 @@ impl super::GroupGeneratorApp {
                         &mut drag_order,
                         &mut column_bands,
                     );
-                    if !trailing.is_empty() {
+                    let abort = (self.tpl_seats[si].abort_losses > 0
+                        && crate::template::is_attack_route_lead(&self.tpl_seats, si))
+                    .then(|| {
+                        (
+                            self.tpl_seats[si].abort_losses,
+                            crate::template::flight_planes(&self.tpl_seats, si).len(),
+                            self.tpl_seats[si].abort_on_damage,
+                            self.tpl_seats[si].abort_enemy_m,
+                        )
+                    });
+                    let engage = (self.tpl_seats[si].engage_enemy_m > 0.0
+                        && crate::template::is_attack_route_lead(&self.tpl_seats, si))
+                    .then(|| {
+                        let s = &self.tpl_seats[si];
+                        (s.engage_enemy_m, s.engage_s, s.engage_route_only, s.engage_dump)
+                    });
+                    if !trailing.is_empty() || abort.is_some() || engage.is_some() {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 8.0;
+                            if let Some((enemy_m, fight_s, route_only, dump)) = engage {
+                                draw_template_engage_chip(
+                                    ui,
+                                    self.tpl_select
+                                        == Some(TplSelect::Special {
+                                            seat: si,
+                                            special: TplSpecial::Engage,
+                                        }),
+                                    si,
+                                    enemy_m,
+                                    fight_s,
+                                    route_only,
+                                    dump,
+                                    event_fill,
+                                    &mut clicked,
+                                    &mut engage_off,
+                                );
+                            }
+                            if let Some((losses, flight, on_damage, enemy_m)) = abort {
+                                draw_template_abort_chip(
+                                    ui,
+                                    self.tpl_select
+                                        == Some(TplSelect::Special {
+                                            seat: si,
+                                            special: TplSpecial::Abort,
+                                        }),
+                                    si,
+                                    losses,
+                                    flight,
+                                    on_damage,
+                                    enemy_m,
+                                    event_fill,
+                                    &mut clicked,
+                                    &mut abort_off,
+                                );
+                            }
                             for node in trailing {
                                 if let OrderTreeNode::Event(ei) = node {
                                     let selected = matches!(
@@ -2348,6 +2900,16 @@ impl super::GroupGeneratorApp {
         }
         if let Some((si, ei)) = remove_event {
             self.remove_tpl_event(si, ei);
+        }
+        if let Some(si) = abort_off
+            && let Some(seat) = self.tpl_seats.get_mut(si)
+        {
+            seat.abort_losses = 0;
+        }
+        if let Some(si) = engage_off
+            && let Some(seat) = self.tpl_seats.get_mut(si)
+        {
+            seat.engage_enemy_m = 0.0;
         }
         if let Some((si, oi)) = drag_order {
             self.tpl_order_drag = Some((si, oi));
@@ -2613,6 +3175,11 @@ impl super::GroupGeneratorApp {
             {
                 self.draw_template_event_fields(ui, seat, event);
             }
+            Some(TplSelect::Special { seat, special })
+                if seat < self.tpl_seats.len() && special.valid(&self.tpl_seats[seat]) =>
+            {
+                self.draw_template_special_fields(ui, seat, special);
+            }
             _ => {
                 ui.label(
                     RichText::new("Select a unit or an order in the order of battle.")
@@ -2624,6 +3191,7 @@ impl super::GroupGeneratorApp {
 
     pub(super) fn draw_template_seat_fields(&mut self, ui: &mut egui::Ui, si: usize) {
         let ctrl_w = field_control_w(ui);
+        let mut open_special: Option<(usize, TplSpecial)> = None;
         let mut moved = false;
         let mut payload_note = None;
         let mut picked_model = None;
@@ -2783,6 +3351,14 @@ impl super::GroupGeneratorApp {
                             .clicked()
                         {
                             self.tpl_seats[si].role = FlightRole::Follows(*i);
+                            // A wingman flies at its lead's height and start.
+                            if self.tpl_seats[si].unit.is_air() && self.tpl_seats[*i].unit.is_air() {
+                                let lead_alt = self.tpl_seats[*i].altitude;
+                                let ceiling =
+                                    crate::model_spec::ceiling_m(&self.tpl_seats[si].unit.script);
+                                self.tpl_seats[si].altitude = lead_alt.min(ceiling).max(0.0);
+                                self.tpl_seats[si].start_type = self.tpl_seats[*i].start_type;
+                            }
                             let n = self
                                 .tpl_seats
                                 .iter()
@@ -2795,6 +3371,22 @@ impl super::GroupGeneratorApp {
                     }
                 });
             ui.end_row();
+
+            if self.tpl_seats[si].custom_place.is_some() {
+                field_label(ui, "Place");
+                ui.horizontal(|ui| {
+                    ui.label("Moved by hand");
+                    if ui
+                        .add_sized([110.0, 28.0], egui::Button::new("Back to layout"))
+                        .on_hover_text("Put this unit back in its Layout place")
+                        .clicked()
+                    {
+                        self.record_tpl_undo(format!("Unit {} back to layout", si + 1));
+                        self.tpl_seats[si].custom_place = None;
+                    }
+                });
+                ui.end_row();
+            }
 
             if self.tpl_seats[si].role == FlightRole::Lead {
                 field_label(ui, "In formation");
@@ -2811,6 +3403,29 @@ impl super::GroupGeneratorApp {
                     apply_formation_numbers(&mut self.tpl_seats, si, count);
                 }
                 ui.end_row();
+
+                if crate::template::is_attack_route_lead(&self.tpl_seats, si) {
+                    field_label(ui, "Specials");
+                    ui.horizontal(|ui| {
+                        let abort = self.tpl_seats[si].abort_losses > 0;
+                        if ui
+                            .selectable_label(abort, "Abort…")
+                            .on_hover_text("Abort on losses: open its settings (turns it on).")
+                            .clicked()
+                        {
+                            open_special = Some((si, TplSpecial::Abort));
+                        }
+                        let engage = self.tpl_seats[si].engage_enemy_m > 0.0;
+                        if ui
+                            .selectable_label(engage, "Engage…")
+                            .on_hover_text("Engage enemy aircraft: open its settings (turns it on).")
+                            .clicked()
+                        {
+                            open_special = Some((si, TplSpecial::Engage));
+                        }
+                    });
+                    ui.end_row();
+                }
             }
 
             field_label(ui, "Country");
@@ -2935,6 +3550,291 @@ impl super::GroupGeneratorApp {
         if self.tpl_seats[si].unit.is_train() {
             self.draw_train_carriages(ui, si);
         }
+        if let Some((seat, special)) = open_special {
+            self.open_tpl_special(seat, special);
+        }
+    }
+
+    /// Select a special's chip, turning abort / engage on with the defaults.
+    pub(super) fn open_tpl_special(&mut self, si: usize, special: TplSpecial) {
+        let flight = crate::template::flight_planes(&self.tpl_seats, si).len();
+        let seat = &mut self.tpl_seats[si];
+        match special {
+            TplSpecial::Abort if seat.abort_losses == 0 => {
+                seat.abort_losses = crate::template::default_abort_losses(flight);
+            }
+            TplSpecial::Engage if seat.engage_enemy_m <= 0.0 => {
+                seat.engage_enemy_m = crate::template::DEFAULT_ENGAGE_ENEMY_M;
+            }
+            _ => {}
+        }
+        self.tpl_select = Some(TplSelect::Special { seat: si, special });
+    }
+
+    /// Settings of a strike special (its chip in the tree was clicked).
+    pub(super) fn draw_template_special_fields(
+        &mut self,
+        ui: &mut egui::Ui,
+        si: usize,
+        special: TplSpecial,
+    ) {
+        let ctrl_w = field_control_w(ui);
+        let mut notes: Vec<(String, NoteStyle)> = Vec::new();
+        field_grid(ui, ("tpl_special_fields", si), |ui| match special {
+            TplSpecial::BombsAway(oi) => {
+                let tot = &mut self.tpl_seats[si].orders[oi];
+                field_label(ui, "Radius");
+                let mut km = tot.bombs_radius_m / 1000.0;
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut km)
+                            .range(0.5..=20.0)
+                            .speed(0.05)
+                            .max_decimals(1)
+                            .suffix(" km"),
+                    )
+                    .on_hover_text("Complex Trigger radius around the target. It sees the bomber where it releases, which at 8 km height is a few kilometres short of the aim point.")
+                    .changed()
+                {
+                    tot.bombs_radius_m = km * 1000.0;
+                }
+                ui.end_row();
+                field_label(ui, "Turn home");
+                ui.add(
+                    egui::DragValue::new(&mut tot.time_s)
+                        .range(0.0..=600.0)
+                        .speed(0.5)
+                        .suffix(" s after bombs"),
+                )
+                .on_hover_text("Time on Target timer: the pause after the first bombs fall before the Goto home.");
+                ui.end_row();
+                field_label(ui, "Failsafe");
+                ui.add(
+                    egui::DragValue::new(&mut tot.bombs_failsafe_s)
+                        .range(0.0..=1800.0)
+                        .speed(1.0)
+                        .suffix(" s after attack"),
+                )
+                .on_hover_text("FAILSAFE TARGET: if no bombs are seen, the flight turns home this long after the AttackArea time runs out.");
+                ui.end_row();
+                let bombers = crate::template::bombs_away_types(&self.tpl_seats, si);
+                notes.push((
+                    format!(
+                        "Fires when this flight's country ({}) and bomber type ({bombers}) drop bombs inside the radius, armed by the waypoint before the attack. Any of these bombers running out of bombs (BingoBombs) also turns the flight home.",
+                        self.tpl_seats[si].country
+                    ),
+                    NoteStyle::Plain,
+                ));
+            }
+            TplSpecial::Exit(oi) => {
+                let flight =
+                    crate::template::flight_planes(&self.tpl_seats, si).len().max(1) as u32;
+                let tot = &mut self.tpl_seats[si].orders[oi];
+                field_label(ui, "Out of");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut tot.bingo_guns, false, "Bombs")
+                        .on_hover_text("OnPlaneBingoBombs: bombs and rockets gone");
+                    ui.selectable_value(&mut tot.bingo_guns, true, "Gun ammo")
+                        .on_hover_text("OnPlaneBingoMainMG: main guns empty");
+                });
+                ui.end_row();
+                field_label(ui, "Aircraft");
+                ui.horizontal(|ui| {
+                    let mut n = if tot.bingo_count == 0 {
+                        flight
+                    } else {
+                        tot.bingo_count.min(flight)
+                    };
+                    if ui
+                        .add(egui::DragValue::new(&mut n).range(1..=flight))
+                        .on_hover_text("How many aircraft must be out (or lost) before the flight leaves. The whole flight is the default.")
+                        .changed()
+                    {
+                        tot.bingo_count = if n >= flight { 0 } else { n };
+                    }
+                    ui.label(format!("of {flight} out or lost"));
+                });
+                ui.end_row();
+                field_label(ui, "Longest stay");
+                ui.add(
+                    egui::DragValue::new(&mut tot.time_s)
+                        .range(0.0..=7200.0)
+                        .speed(1.0)
+                        .suffix(" s"),
+                )
+                .on_hover_text("Time on Target timer: the flight leaves when it runs out even if it still has ordnance.");
+                ui.end_row();
+                field_label(ui, "");
+                if ui.button("Turn off").clicked() {
+                    tot.bingo_exit = false;
+                }
+                ui.end_row();
+                notes.push((
+                    "Each aircraft's OnPlaneBingoBombs (or OnPlaneBingoMainMG) or OnKilled counts once, 50 ms apart. When the count is reached, the next order starts and the Time on Target timer is switched off.".into(),
+                    NoteStyle::Plain,
+                ));
+            }
+            TplSpecial::Abort => {
+                let flight = crate::template::flight_planes(&self.tpl_seats, si).len().max(1);
+                field_label(ui, "Abort");
+                ui.horizontal(|ui| {
+                    let mut on = self.tpl_seats[si].abort_losses > 0;
+                    if ui
+                        .checkbox(&mut on, "on losses")
+                        .on_hover_text("Abort the strike when this many of the flight are killed or damaged: emergency bomb drop on the lead, scrub the IP and bomb run, then the normal Goto home. Losses are counted per aircraft once, 50 ms apart, so losses in the same moment all count.")
+                        .changed()
+                    {
+                        self.tpl_seats[si].abort_losses = if on {
+                            crate::template::default_abort_losses(flight)
+                        } else {
+                            0
+                        };
+                    }
+                    if on {
+                        let mut n = self.tpl_seats[si].abort_losses.clamp(1, flight as u32);
+                        if ui
+                            .add(egui::DragValue::new(&mut n).range(1..=flight as u32))
+                            .on_hover_text("Killed or damaged aircraft that abort the strike")
+                            .changed()
+                        {
+                            self.tpl_seats[si].abort_losses = n;
+                        }
+                        ui.label(format!("of {flight}"));
+                    }
+                });
+                ui.end_row();
+                if self.tpl_seats[si].abort_losses > 0 {
+                    field_label(ui, "Abort counts");
+                    ui.checkbox(&mut self.tpl_seats[si].abort_on_damage, "damaged too")
+                        .on_hover_text("Count OnDamaged as a loss as well as OnKilled. The IL-10 raid counts kills only.");
+                    ui.end_row();
+                    field_label(ui, "Abort near");
+                    ui.horizontal(|ui| {
+                        let mut gated = self.tpl_seats[si].abort_enemy_m > 0.0;
+                        if ui
+                            .checkbox(&mut gated, "enemy within")
+                            .on_hover_text("Count losses only while an enemy aircraft is this close to the lead, so flak losses do not abort the strike. The IL-10 raid uses 2500 m.")
+                            .changed()
+                        {
+                            self.tpl_seats[si].abort_enemy_m =
+                                if gated { 2_500.0 } else { 0.0 };
+                        }
+                        if gated {
+                            ui.add(
+                                egui::DragValue::new(&mut self.tpl_seats[si].abort_enemy_m)
+                                    .range(500.0..=20_000.0)
+                                    .speed(50.0)
+                                    .suffix(" m"),
+                            );
+                        }
+                    });
+                    ui.end_row();
+                }
+                if self.tpl_seats[si].abort_losses > 0 {
+                    field_label(ui, "On abort");
+                    ui.checkbox(&mut self.tpl_seats[si].abort_drop, "emergency drop")
+                        .on_hover_text("Force Complete with EmergencyOrdnanceDrop on the lead before turning home.");
+                    ui.end_row();
+                    field_label(ui, "Turn home");
+                    ui.add(
+                        egui::DragValue::new(&mut self.tpl_seats[si].abort_rtb_s)
+                            .range(0.1..=120.0)
+                            .speed(0.1)
+                            .suffix(" s after abort"),
+                    )
+                    .on_hover_text("Abort RTB: delay from the abort to the normal Goto home.");
+                    ui.end_row();
+                }
+                notes.push((
+                    "OnKilled (and OnDamaged when set) on each aircraft counts once, 50 ms apart. At the count: the drop above, the route to the target switched off, then the Goto home. Switched off once the flight leaves the target.".into(),
+                    NoteStyle::Plain,
+                ));
+            }
+            TplSpecial::Engage => {
+                field_label(ui, "Engage");
+                ui.horizontal(|ui| {
+                    let mut on = self.tpl_seats[si].engage_enemy_m > 0.0;
+                    if ui
+                        .checkbox(&mut on, "enemy within")
+                        .on_hover_text("Break off the ground attack and fight enemy aircraft that come this close to the lead, then head home.")
+                        .changed()
+                    {
+                        self.tpl_seats[si].engage_enemy_m = if on {
+                            crate::template::DEFAULT_ENGAGE_ENEMY_M
+                        } else {
+                            0.0
+                        };
+                    }
+                    if on {
+                        ui.add(
+                            egui::DragValue::new(&mut self.tpl_seats[si].engage_enemy_m)
+                                .range(500.0..=20_000.0)
+                                .speed(50.0)
+                                .suffix(" m"),
+                        );
+                    }
+                });
+                ui.end_row();
+                if self.tpl_seats[si].engage_enemy_m > 0.0 {
+                    field_label(ui, "Engage when");
+                    ui.checkbox(&mut self.tpl_seats[si].engage_route_only, "on the way in only")
+                        .on_hover_text("Watch for enemy aircraft only until the attack starts. The fight area then reaches back over the IP and home, wherever the flight is jumped.");
+                    ui.end_row();
+                    field_label(ui, "On engage");
+                    ui.checkbox(&mut self.tpl_seats[si].engage_dump, "dump bombs and rockets")
+                        .on_hover_text("Engage Break drops the remaining ordnance (EmergencyOrdnanceDrop) so the flight fights clean, then heads home after the fight.");
+                    ui.end_row();
+                    field_label(ui, "Fight for");
+                    let mut min = self.tpl_seats[si].engage_s / 60.0;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut min)
+                                .range(0.5..=30.0)
+                                .speed(0.1)
+                                .max_decimals(1)
+                                .suffix(" min"),
+                        )
+                        .on_hover_text("Air combat time before the flight heads home (Attack Air time and Engage Time).")
+                        .changed()
+                    {
+                        self.tpl_seats[si].engage_s = min * 60.0;
+                    }
+                    ui.end_row();
+                    field_label(ui, "Fight area");
+                    let mut km = self.tpl_seats[si].engage_area_m / 1000.0;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut km)
+                                .range(1.0..=40.0)
+                                .speed(0.1)
+                                .max_decimals(1)
+                                .suffix(" km"),
+                        )
+                        .on_hover_text("Radius of the Attack Air area around the target. The developers' fighter patrols use 18–25 km.")
+                        .changed()
+                    {
+                        self.tpl_seats[si].engage_area_m = km * 1000.0;
+                    }
+                    ui.end_row();
+                }
+
+                if self.tpl_seats[si].engage_enemy_m > 0.0 {
+                    field_label(ui, "Priority");
+                    draw_priority_combo(
+                        ui,
+                        format!("tpl_engage_pri_{si}"),
+                        &mut self.tpl_seats[si].engage_priority,
+                    );
+                    ui.end_row();
+                }
+                notes.push((
+                    "Engage Near (a proximity between the lead and any enemy aircraft) fires once: Force Complete on the lead, the route and Time on Target switched off, an Attack Air area around the target for the fight time, then the normal Goto home. The developers' fighter patrols use Low priority.".into(),
+                    NoteStyle::Plain,
+                ));
+            }
+        });
+        let _ = ctrl_w;
+        show_field_notes(ui, &notes);
     }
 
     pub(super) fn draw_template_order_fields(
@@ -3113,6 +4013,52 @@ impl super::GroupGeneratorApp {
                     &mut self.tpl_seats[seat].orders[order].priority,
                 );
                 ui.end_row();
+                field_label(ui, "Area");
+                let default_area: f32 = waypoint_area_m(&self.tpl_seats).parse().unwrap_or(300.0);
+                let mut area = self.tpl_seats[seat].orders[order]
+                    .wp_area_m
+                    .unwrap_or(default_area);
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut area)
+                            .range(50.0..=20_000.0)
+                            .speed(50.0)
+                            .suffix(" m"),
+                    )
+                    .on_hover_text("Waypoint radius (MCU_Waypoint Area). The hop is complete when the lead is this close. A 10 km Area on a waypoint over the target starts the attack 10 km out, as the developers' raids do. Follows the template default until you enter a value.")
+                    .changed()
+                {
+                    self.tpl_seats[seat].orders[order].wp_area_m =
+                        if (area - default_area).abs() < 0.5 {
+                            None
+                        } else {
+                            Some(area)
+                        };
+                }
+                ui.end_row();
+                field_label(ui, "Speed");
+                let template_speed = self.tpl_wp_speed;
+                let mut speed = self.tpl_seats[seat].orders[order]
+                    .wp_speed_kmh
+                    .unwrap_or(template_speed);
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut speed)
+                            .range(10.0..=1_200.0)
+                            .speed(5.0)
+                            .suffix(" km/h"),
+                    )
+                    .on_hover_text("Speed the lead flies to this waypoint (MCU_Waypoint Speed). Follows the template's waypoint speed until you enter a value. A large formation needs its lead well under top speed, or wingmen that fall behind cannot catch up.")
+                    .changed()
+                {
+                    self.tpl_seats[seat].orders[order].wp_speed_kmh =
+                        if (speed - template_speed).abs() < 0.5 {
+                            None
+                        } else {
+                            Some(speed)
+                        };
+                }
+                ui.end_row();
                 if self.tpl_seats[seat].unit.is_air() {
                     field_label(ui, "Altitude");
                     let hop_ceiling = model_spec::ceiling_m(&self.tpl_seats[seat].unit.script);
@@ -3146,10 +4092,78 @@ impl super::GroupGeneratorApp {
                 ));
             }
             OrderKind::TimeOnTarget => {
-                notes.push((
-                    "Timer pulsed from the same waypoint as Attack / AttackArea, in parallel (not after the attack delay, and not blocked by OnAreaAttacked). When it expires, the next order fires — the home Goto, even when abort events also Then that Goto. OnAreaAttacked does not always fire; this timer is the failsafe that still sends the flight home.".into(),
-                    NoteStyle::Plain,
-                ));
+                use crate::template::TotStart;
+                let start = TotStart::of(&self.tpl_seats[seat].orders[order]);
+                field_label(ui, "Starts on");
+                let mut picked = start;
+                egui::ComboBox::from_id_salt(format!("tpl_tot_start_{seat}_{order}"))
+                    .selected_text(start.label())
+                    .width(ctrl_w)
+                    .show_ui(ui, |ui| {
+                        for option in TotStart::ALL {
+                            ui.selectable_value(&mut picked, option, option.label());
+                        }
+                    })
+                    .response
+                    .on_hover_text("What starts this timer: the waypoint, a proximity over the target, or Bombs Away (the flight's own bombers dropping bombs over the target).");
+                if picked != start {
+                    picked.apply(&mut self.tpl_seats[seat].orders[order]);
+                }
+                ui.end_row();
+                let start = picked;
+                match start {
+                    TotStart::Waypoint => notes.push((
+                        "Timer pulsed from the same waypoint as Attack / AttackArea, in parallel (not after the attack delay, and not blocked by OnAreaAttacked). When it expires, the next order fires — the home Goto, even when abort events also Then that Goto. OnAreaAttacked does not always fire; this timer is the failsafe that still sends the flight home.".into(),
+                        NoteStyle::Plain,
+                    )),
+                    TotStart::Proximity => notes.push((
+                        "A proximity between the lead and a fake object at the attack point (half the attack radius) starts this timer, so the time counts from over the target, not from the IP. FAILSAFE IP and FAILSAFE WP2 bound the legs.".into(),
+                        NoteStyle::Plain,
+                    )),
+                    TotStart::BombsAway => {
+                        let bombers =
+                            crate::template::bombs_away_types(&self.tpl_seats, seat);
+                        notes.push((
+                            format!(
+                                "Bombs Away: a Complex Trigger over the target ({:.0} km), off until the waypoint before the attack arms it. It fires only when this flight's country ({}) and bomber type ({bombers}) drop bombs inside it. Any of these bombers running out of bombs (BingoBombs) or FAILSAFE TARGET (AttackArea time + 60 s) starts this timer too, through one gate. This timer is then the pause before the turn for home.",
+                                crate::template::BOMBS_AWAY_RADIUS_M / 1000.0,
+                                self.tpl_seats[seat].country
+                            ),
+                            NoteStyle::Plain,
+                        ));
+                    }
+                }
+                field_label(ui, "Leave early");
+                ui.checkbox(
+                    &mut self.tpl_seats[seat].orders[order].bingo_exit,
+                    "when the flight is out of bombs",
+                )
+                .on_hover_text("Leave the target as soon as every aircraft in the flight is out of bombs (OnPlaneBingoBombs) or killed, as the developers' IL-10 raid does. The timer below stays the longest time over the target.");
+                ui.end_row();
+                let bingo_exit = self.tpl_seats[seat].orders[order].bingo_exit;
+                if bingo_exit {
+                    field_label(ui, "Out of");
+                    let guns = &mut self.tpl_seats[seat].orders[order].bingo_guns;
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(guns, false, "Bombs")
+                            .on_hover_text("OnPlaneBingoBombs: bombs and rockets gone");
+                        ui.selectable_value(guns, true, "Gun ammo")
+                            .on_hover_text("OnPlaneBingoMainMG: main guns empty, for a guns-only strike");
+                    });
+                    ui.end_row();
+                    notes.push((
+                        "Leave early: each aircraft's OnPlaneBingoBombs (or OnPlaneBingoMainMG for gun ammo) or OnKilled counts once (50 ms apart) into a counter of the flight size. When it fills, the next order starts and this timer is switched off.".into(),
+                        NoteStyle::Plain,
+                    ));
+                }
+                if (start != TotStart::Waypoint || bingo_exit)
+                    && !crate::template::tot_trigger_ready(&self.tpl_seats[seat].orders, order)
+                {
+                    notes.push((
+                        "Not wired yet: this needs a Goto (IP) before the AttackArea, this Time on Target right after the attack, a Goto home after it, and Mission Complete. Until then the waypoint starts the timer and the flight does not leave early.".into(),
+                        NoteStyle::Warn,
+                    ));
+                }
                 field_label(ui, "Time on target");
                 ui.add(
                     egui::DragValue::new(&mut self.tpl_seats[seat].orders[order].time_s)
@@ -3187,6 +4201,13 @@ impl super::GroupGeneratorApp {
                     format!("tpl_fc_pri_{seat}_{order}"),
                     &mut self.tpl_seats[seat].orders[order].priority,
                 );
+                ui.end_row();
+                field_label(ui, "Ordnance");
+                ui.checkbox(
+                    &mut self.tpl_seats[seat].orders[order].emergency_drop,
+                    "Emergency drop",
+                )
+                .on_hover_text("EmergencyOrdnanceDrop: the aircraft drop whatever bombs and rockets they still carry. The IL-10 raid does this when its time over the target runs out, before it turns for home.");
                 ui.end_row();
             }
             OrderKind::RtbOnZoneOut => {
@@ -3866,15 +4887,29 @@ impl super::GroupGeneratorApp {
         }
         ui.add_space(6.0);
         let picked = models[self.tpl_add_pick].label().to_string();
-        if ui
-            .add_sized(
-                Vec2::new(ui.available_width(), 28.0),
-                egui::Button::new("Add to Template"),
+        let mut add_now = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.add(
+                egui::DragValue::new(&mut self.tpl_add_count)
+                    .range(1..=16)
+                    .speed(0.1)
+                    .prefix("× "),
             )
-            .on_hover_text(format!("Add {picked}"))
-            .clicked()
-        {
-            self.template_add_model(models[self.tpl_add_pick].clone());
+            .on_hover_text("How many of this model Add to Template puts in the formation");
+            add_now = ui
+                .add_sized(
+                    Vec2::new(ui.available_width(), 28.0),
+                    egui::Button::new("Add to Template"),
+                )
+                .on_hover_text(format!("Add {} × {picked}", self.tpl_add_count.max(1)))
+                .clicked();
+        });
+        if add_now {
+            let unit = models[self.tpl_add_pick].clone();
+            for _ in 0..self.tpl_add_count.clamp(1, 16) {
+                self.template_add_model(unit.clone());
+            }
         }
     }
 
@@ -4237,21 +5272,32 @@ impl super::GroupGeneratorApp {
         self.tpl_zone_mix = Some(mix);
     }
 
-    pub(super) fn generate_unit_template(&mut self) {
+    /// The group Export Group and Send to write: the current seats, orders
+    /// and options. `name` overrides the group name (Send to); Export keeps
+    /// the name it always wrote, so its files do not change.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn build_unit_template(
+        &mut self,
+        name: Option<&str>,
+    ) -> Result<(crate::ast::Il2Entity, TemplateOptions, Option<(String, bool)>), String> {
         if self.tpl_zone_out < self.tpl_zone_in + 200.0 {
             self.tpl_zone_out = self.tpl_zone_in + 200.0;
         }
         self.tpl_zone_coalition =
             zone_watching_the_other_side(&self.tpl_seats, self.tpl_zone_coalition);
+        // Strike wingmen take the lead's height and ALL DESTROYED hook, here
+        // as well as in generate, so the builder shows what is written.
+        crate::template::sync_strike_flights(&mut self.tpl_seats);
         let opts = TemplateOptions {
-            name: self
-                .tpl_loaded_path
-                .as_ref()
-                .or(self.tpl_path.as_ref())
-                .and_then(|p| p.file_stem())
-                .and_then(|s| s.to_str())
-                .unwrap_or("Unit Template")
-                .to_string(),
+            name: name.map(str::to_owned).unwrap_or_else(|| {
+                self.tpl_loaded_path
+                    .as_ref()
+                    .or(self.tpl_path.as_ref())
+                    .and_then(|p| p.file_stem())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Unit Template")
+                    .to_string()
+            }),
             zone_in: self.tpl_zone_in,
             zone_out: self.tpl_zone_out,
             spacing: PLACEMENT_SPACING,
@@ -4269,14 +5315,28 @@ impl super::GroupGeneratorApp {
             zone_coalition: self.tpl_zone_coalition,
             zone_out_enabled: self.tpl_zone_out_enabled,
         };
-        let mut pack = match generate_template(&opts) {
-            Ok(p) => p,
+        let mut pack = generate_template(&opts)?;
+        let terrain_note = self.apply_terrain(&mut pack);
+        Ok((pack, opts, terrain_note))
+    }
+
+    /// Translation sidecars Export and Send to copy next to the group.
+    fn template_locale_paths(&self) -> Vec<PathBuf> {
+        self.tpl_loaded_path
+            .as_ref()
+            .or(self.tpl_path.as_ref())
+            .map(|p| vec![p.clone()])
+            .unwrap_or_default()
+    }
+
+    pub(super) fn generate_unit_template(&mut self) {
+        let (pack, opts, terrain_note) = match self.build_unit_template(None) {
+            Ok(built) => built,
             Err(err) => {
                 self.status = Status::Error(err);
                 return;
             }
         };
-        let terrain_note = self.apply_terrain(&mut pack);
         let text = serialize_group(&pack);
         let default_name = self
             .tpl_loaded_path
@@ -4284,19 +5344,14 @@ impl super::GroupGeneratorApp {
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
             .unwrap_or("Unit_Template.Group");
-        let Some(save_path) = dialog::FileDialog::new()
+        let Some(save_path) = super::settings::in_folder(dialog::FileDialog::new(), &self.tpl_folder)
             .add_filter("IL-2 Group", &["Group"])
             .set_file_name(default_name)
             .save_file()
         else {
             return;
         };
-        let locale = self
-            .tpl_loaded_path
-            .as_ref()
-            .or(self.tpl_path.as_ref())
-            .map(|p| vec![p.clone()])
-            .unwrap_or_default();
+        let locale = self.template_locale_paths();
         self.status = save_with_sidecars(
             &save_path,
             &text,
@@ -4307,6 +5362,103 @@ impl super::GroupGeneratorApp {
                 opts.bring_up.label()
             ),
         );
+        self.add_terrain_note(terrain_note);
+    }
+
+    /// The name Send to uses when its field is empty: the loaded file, or
+    /// the first unit and the unit count.
+    pub(super) fn tpl_default_send_name(&self) -> String {
+        if let Some(stem) = self
+            .tpl_loaded_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+        {
+            return stem.to_string();
+        }
+        match self.tpl_seats.first() {
+            Some(seat) if self.tpl_seats.len() > 1 => {
+                format!("{} x{}", seat.unit.label(), self.tpl_seats.len())
+            }
+            Some(seat) => seat.unit.label().to_string(),
+            None => "Unit Template".to_string(),
+        }
+    }
+
+    /// Template › Send to: build the group, keep it in the session library
+    /// and hand it to Army Generator or Mission Tasking. No dialog opens.
+    pub(super) fn send_template(&mut self, target: TplSend) {
+        if self.tpl_seats.is_empty() {
+            self.status = Status::Error("Add at least one unit first.".into());
+            return;
+        }
+        let name = match self.tpl_send_name.trim() {
+            "" => self.tpl_default_send_name(),
+            typed => typed.to_string(),
+        };
+        let (pack, _opts, terrain_note) = match self.build_unit_template(Some(&name)) {
+            Ok(built) => built,
+            Err(err) => {
+                self.status = Status::Error(err);
+                return;
+            }
+        };
+        if target == TplSend::Missions
+            && crate::airtask::inspect_air_plan(&pack).is_err()
+            && crate::template::strike_side(&pack).is_none()
+        {
+            self.status = Status::Error(
+                "Missions take a strike package. Add a Strike order to the lead in Order of battle first."
+                    .into(),
+            );
+            return;
+        }
+        let text = serialize_group(&pack);
+        let path = match write_library_group(&name, &text, &self.template_locale_paths()) {
+            Ok(path) => path,
+            Err(err) => {
+                self.status = Status::Error(err);
+                return;
+            }
+        };
+        match target {
+            TplSend::Army => {
+                // Sending again replaces the card and keeps its influence and type.
+                let old = self.recon_slots.iter().position(|slot| slot.path == path);
+                let kept = old.map(|i| self.recon_slots.remove(i));
+                match self.add_recon_from_path(path.clone()) {
+                    Ok(()) => {
+                        if let (Some(kept), Some(slot)) = (kept, self.recon_slots.last_mut()) {
+                            slot.influence = kept.influence;
+                            slot.kind = kept.kind;
+                        }
+                        let verb = if old.is_some() { "Updated" } else { "Sent" };
+                        self.status = Status::Info(format!(
+                            "{verb} {name} on Army Generator › New from templates."
+                        ));
+                    }
+                    Err(err) => self.status = Status::Error(err),
+                }
+            }
+            TplSend::Missions => {
+                let title = super::map::package_title(&pack, &name);
+                self.stage_air_group(title.clone(), pack, path);
+                if !matches!(self.status, Status::Error(_)) {
+                    self.go_page(super::Page::Library);
+                    self.status = Status::Info(format!(
+                        "{title} is open in the Air Support Library. Set Sweep or Strike to make it a mission."
+                    ));
+                }
+            }
+            TplSend::Units => match self.add_map_army_file(path) {
+                Ok(side) => {
+                    self.status = Status::Info(format!(
+                        "Sent {name} to Forces › Units ({side}). It is placed along the front."
+                    ));
+                }
+                Err(err) => self.status = Status::Error(err),
+            },
+        }
         self.add_terrain_note(terrain_note);
     }
 
@@ -4335,11 +5487,17 @@ impl super::GroupGeneratorApp {
     }
 
     pub(super) fn load_template_group(&mut self) {
-        let Some(path) = dialog::FileDialog::new()
-            .add_filter("IL-2 Group", &["Group"])
-            .pick_file()
-        else {
-            return;
+        let path = match self.tpl_pending_load.take() {
+            Some(path) => path,
+            None => {
+                let pick = super::settings::in_folder(dialog::FileDialog::new(), &self.tpl_folder)
+                    .add_filter("IL-2 Group", &["Group"])
+                    .pick_file();
+                let Some(path) = pick else {
+                    return;
+                };
+                path
+            }
         };
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
@@ -4442,7 +5600,13 @@ impl super::GroupGeneratorApp {
         let n = self.tpl_seats.len();
         let mut world: Vec<(f64, f64)> = Vec::new();
         for i in 0..n {
-            world.push(place_offset(self.tpl_place_layout, i, per, spacing));
+            world.push(seat_place_offset(
+                &self.tpl_seats,
+                self.tpl_place_layout,
+                i,
+                per,
+                spacing,
+            ));
         }
         let (min_x, max_x, min_z, max_z) = if world.is_empty() {
             (-150.0, 150.0, -150.0, 150.0)
@@ -4466,6 +5630,11 @@ impl super::GroupGeneratorApp {
         let fit_scale = (open.width().min(open.height()) * 0.72) / span as f32;
         let mid_x = (min_x + max_x) * 0.5;
         let mid_z = (min_z + max_z) * 0.5;
+        // While a unit is dragged the view holds still under the pointer.
+        let (mid_x, mid_z, fit_scale) = match self.tpl_drag {
+            Some((_, mx, mz, fs)) => (mx, mz, fs),
+            None => (mid_x, mid_z, fit_scale),
+        };
         let c = open.center();
         self.tpl_view_zoom = self.tpl_view_zoom.clamp(0.04, 12.0);
         let pointer_on_card = show_card
@@ -4527,7 +5696,8 @@ impl super::GroupGeneratorApp {
             Some(
                 TplSelect::Seat(s)
                 | TplSelect::Order { seat: s, .. }
-                | TplSelect::Event { seat: s, .. },
+                | TplSelect::Event { seat: s, .. }
+                | TplSelect::Special { seat: s, .. },
             ) => Some(s),
             None => None,
         };
@@ -4719,6 +5889,34 @@ impl super::GroupGeneratorApp {
         if hover.is_some() || hover_wp.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
+        // Drag a unit to place it by hand. It then keeps that point instead of
+        // the Layout's; the file loads back as non-standard placement.
+        if response.drag_started_by(egui::PointerButton::Primary)
+            && !pointer_on_card
+            && let Some(i) = hover
+        {
+            self.record_tpl_undo(format!("Move unit {}", i + 1));
+            self.tpl_drag = Some((i, mid_x, mid_z, fit_scale));
+            self.tpl_select = Some(TplSelect::Seat(i));
+            self.tpl_preview_from_catalog = false;
+        }
+        if let Some((i, _, _, _)) = self.tpl_drag {
+            if response.dragged_by(egui::PointerButton::Primary)
+                && let Some(pos) = response.interact_pointer_pos()
+                && i < self.tpl_seats.len()
+                && scale > 1e-6
+            {
+                let north = mid_x + f64::from(pan.x) + f64::from(c.y - pos.y) / f64::from(scale);
+                let east = mid_z + f64::from(pan.y) + f64::from(pos.x - c.x) / f64::from(scale);
+                self.tpl_seats[i].custom_place = Some((north as f32, east as f32));
+                world[i] = (north, east);
+                points[i] = to_screen(north, east);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
+            if !response.dragged_by(egui::PointerButton::Primary) {
+                self.tpl_drag = None;
+            }
+        }
 
         for (i, p) in points.iter().enumerate() {
             let selected = selected_seat == Some(i);
@@ -4793,6 +5991,9 @@ impl super::GroupGeneratorApp {
             }
             if selected {
                 painter.circle_stroke(*p, r + 5.0, Stroke::new(1.5_f32, c::ACCENT));
+            } else if self.tpl_seats[i].custom_place.is_some() {
+                // Placed by hand, off the Layout.
+                shell::dashed_circle(&painter, *p, r + 4.0, Stroke::new(1.0_f32, c::NEUTRAL_600));
             }
             let role = match self.tpl_seats[i].role {
                 FlightRole::Lead => "Lead",
@@ -4866,9 +6067,13 @@ impl super::GroupGeneratorApp {
             rect.min + Vec2::new(FORMATION_MARGIN, 32.0),
             Align2::LEFT_TOP,
             format!(
-                "{} · {} / group · 150 m   Zone In {:.1} km{} · Out {:.1} km{}",
+                "{} · {} / group · 150 m{}   Zone In {:.1} km{} · Out {:.1} km{}",
                 self.tpl_place_layout.label(),
                 self.tpl_per_group,
+                match moved_seat_count(&self.tpl_seats) {
+                    0 => String::new(),
+                    m => format!(" · {m} moved"),
+                },
                 self.tpl_zone_in / 1000.0,
                 if near_visual_range(self.tpl_zone_in, visual_range_m(self.template_zone_mix())) {
                     " · visual"
@@ -4896,10 +6101,29 @@ impl super::GroupGeneratorApp {
         if n == 0 {
             self.template_empty_state(ui, rect);
         }
+        // Hand-placed units (dragged, or a non-standard file): one click puts
+        // the whole group back in the Layout. Top right, on top of the canvas.
+        let moved = moved_seat_count(&self.tpl_seats);
+        if moved > 0 {
+            let reset_rect = Rect::from_min_size(
+                Pos2::new(rect.right() - FORMATION_MARGIN - 170.0, rect.top() + 10.0),
+                Vec2::new(170.0, 28.0),
+            );
+            if ui
+                .put(reset_rect, egui::Button::new(format!("Reset formation ({moved})")))
+                .on_hover_text(format!(
+                    "Put the {moved} hand-placed unit(s) back in their {} places. Ctrl Z undoes it.",
+                    self.tpl_place_layout.label()
+                ))
+                .clicked()
+            {
+                self.reset_tpl_formation();
+            }
+        }
         painter.text(
             rect.left_bottom() + Vec2::new(FORMATION_MARGIN, -14.0),
             Align2::LEFT_BOTTOM,
-            "Scroll to zoom · right-drag to pan",
+            "Scroll to zoom · right-drag to pan · drag a unit to move it",
             FontId::proportional(12.0),
             c::NEUTRAL_700,
         );
@@ -5098,6 +6322,22 @@ impl super::GroupGeneratorApp {
         self.tpl_zone_coalition = s.zone_coalition;
         self.tpl_loaded_path = s.loaded_path;
         clamp_tpl_select(&mut self.tpl_select, &self.tpl_seats);
+    }
+
+    /// Every hand-placed unit back in its Layout place (undoable).
+    fn reset_tpl_formation(&mut self) {
+        let moved = moved_seat_count(&self.tpl_seats);
+        if moved == 0 {
+            return;
+        }
+        self.record_tpl_undo("Reset formation".into());
+        for seat in &mut self.tpl_seats {
+            seat.custom_place = None;
+        }
+        self.status = Status::Info(format!(
+            "{moved} unit(s) back in {}. Ctrl Z puts them where they were.",
+            self.tpl_place_layout.label()
+        ));
     }
 
     pub(super) fn record_tpl_undo(&mut self, label: String) {

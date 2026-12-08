@@ -42,12 +42,13 @@ use crate::korea_fields::{self, HarvestHit};
 use crate::mapclip::{WorldAabb, in_salient_zone, on_dprk_side};
 use crate::parser::parse_il2_document;
 use crate::provisions::{self, guess_nato};
+use crate::scramble::{ScrambleConfig, read_scramble};
 use crate::serialize::serialize_group;
 use crate::shell;
 use crate::theme::{self, c};
 
 use super::{
-    AppMode, MapDrawingMode, Status, builder, center_panel, country_short, dialog, empty_state,
+    AirfieldView, AppMode, MapDrawingMode, Status, builder, center_panel, country_short, dialog,
     group_digits, labeled_slider_suffix, mode_slot, save_with_sidecars, side_panel,
 };
 
@@ -60,6 +61,7 @@ pub(super) struct PooledAirbase {
     pub planes: Vec<AirStartPlane>,
     pub nato: Option<bool>,
     pub western: Option<bool>,
+    pub scramble: Option<ScrambleConfig>,
 }
 
 /// One row of `catalog.Group`. Kept so a field inside the map area can be
@@ -99,6 +101,12 @@ pub(super) struct AirbaseSlot {
     pub planes: Vec<AirStartPlane>,
     /// False when the user loaded a file that is not in the database folder.
     pub from_folder: bool,
+    /// The side the user chose for this field (true = NATO) with Friendly
+    /// plane coalition or the field-spawn coalition. It decides the list
+    /// the field is under, whatever its file's country.
+    pub side_override: Option<bool>,
+    /// AI scramble written into this field (`crate::scramble`).
+    pub scramble: ScrambleConfig,
 }
 
 fn same_imported_field(slot: &AirbaseSlot, imported: &provisions::AirfieldIdentity) -> bool {
@@ -132,7 +140,26 @@ fn slot_from_imported(imported: &crate::airstart::ImportedField) -> AirbaseSlot 
         nato,
         planes: imported.planes.clone(),
         from_folder: false,
+        side_override: None,
+        scramble: read_scramble(&imported.group)
+            .unwrap_or_else(|| field_scramble_default(&imported.group)),
     }
+}
+
+/// Scramble off, with the fighters of the field's own side.
+fn field_scramble_default(root: &Il2Entity) -> ScrambleConfig {
+    ScrambleConfig::new(field_is_nato(root))
+}
+
+/// Side of the field's `Airfield` Country (the side its scramble flies for).
+pub(super) fn field_is_nato(root: &Il2Entity) -> bool {
+    let mut country = None;
+    root.for_each(&mut |e| {
+        if country.is_none() && e.block_type == "Airfield" {
+            country = e.property("Country").and_then(|v| v.parse::<i32>().ok());
+        }
+    });
+    country.and_then(country_is_nato).unwrap_or(true)
 }
 
 impl AirbaseSlot {
@@ -141,12 +168,14 @@ impl AirbaseSlot {
         let info = inspect_airfield(&root);
         Self {
             path,
-            root,
             info,
             western: nato,
             nato,
             planes: Vec::new(),
             from_folder: true,
+            side_override: None,
+            scramble: read_scramble(&root).unwrap_or_else(|| field_scramble_default(&root)),
+            root,
         }
     }
 }
@@ -154,52 +183,108 @@ impl AirbaseSlot {
 impl super::GroupGeneratorApp {
     // ── Airfield (README §5.5) ─────────────────────────────────────────────
 
+    /// Airfields has two sub-modes. Airfields: the fields in this area and
+    /// the air starts on the left, the selected field's spawn aircraft in
+    /// the middle. Harvester: harvest tools, the database ready to use, and
+    /// what Export changes in the selected file.
     pub(super) fn airfield_page(&mut self, ctx: &egui::Context) {
         self.remember_airbase_edits();
         self.sync_airbases();
-        side_panel(ctx, "airfield_left", true, 290.0, |ui| {
-            self.airfield_left_panel(ui)
-        });
-        side_panel(ctx, "airfield_right", false, 270.0, |ui| {
-            self.airfield_right_panel(ui)
-        });
-        center_panel(ctx, "airfield_center", |ui| self.airfield_center(ui));
+        match self.airfield_view {
+            AirfieldView::Fields => {
+                side_panel(ctx, "airfield_left", true, 330.0, |ui| {
+                    self.airfield_fields_list(ui)
+                });
+                center_panel(ctx, "airfield_center", |ui| self.airfield_fields_center(ui));
+            }
+            AirfieldView::Scramble => self.airfield_scramble_page(ctx),
+            AirfieldView::Harvester => {
+                side_panel(ctx, "harvest_left", true, 300.0, |ui| {
+                    self.harvester_tools_panel(ui)
+                });
+                side_panel(ctx, "harvest_right", false, 320.0, |ui| {
+                    self.harvester_selected_panel(ui)
+                });
+                center_panel(ctx, "harvest_center", |ui| self.harvester_database_panel(ui));
+            }
+        }
     }
 
-    fn airfield_left_panel(&mut self, ui: &mut egui::Ui) {
-        shell::settings_section(
+    fn harvester_tools_panel(&mut self, ui: &mut egui::Ui) {
+        shell::section_title(ui, "Get the file", Some("one airfield"));
+        numbered_step(
             ui,
-            "airfield_harvester",
-            "Harvester",
-            "file or watch",
-            true,
-            |ui| {
-                shell::section_title(ui, "Get the file", None);
-                numbered_step(
-                    ui,
-                    1,
-                    "In game, open a Freeflight mission and take off from the airfield.",
-                );
-                numbered_step(
-                    ui,
-                    2,
-                    "Open /missions/_gen.mission in the mission editor. Select the field, then File › Save Selection to File.",
-                );
-                numbered_step(ui, 3, "Load that file here.");
-                if shell::link(ui, "Help ›").clicked() {
-                    self.open_help(HelpTopic::Airfield);
+            1,
+            "In game, open a Freeflight mission and take off from the airfield.",
+        );
+        numbered_step(
+            ui,
+            2,
+            "Open /missions/_gen.mission in the mission editor. Select the field, then File › Save Selection to File.",
+        );
+        numbered_step(ui, 3, "Load that file with Load airfield… (Ctrl O).");
+        if shell::link(ui, "Help ›").clicked() {
+            self.open_help(HelpTopic::Airfield);
+        }
+        ui.add_space(6.0);
+        ui.separator();
+        self.harvest_section(ui);
+    }
+
+    /// Airfields sub-mode, middle: the selected field, its checkzone side,
+    /// and its spawn aircraft (or the selected air start).
+    fn airfield_fields_center(&mut self, ui: &mut egui::Ui) {
+        if self.airfield_recenter {
+            ui.scroll_to_cursor(Some(Align::TOP));
+            self.airfield_recenter = false;
+        }
+        if !(self.air_start_focus && self.air_start_open()) {
+            match self.airfield_info.clone() {
+                Some(info) => {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&info.name)
+                                .font(FontId::new(20.0, theme::heading_family())),
+                        );
+                        if let Some((x, z)) = info.origin_xz {
+                            ui.label(
+                                RichText::new(format!("{}, {}", group_digits(x), group_digits(z)))
+                                    .monospace()
+                                    .color(c::NEUTRAL_700),
+                            );
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Friendly plane coalition");
+                        shell::segmented(
+                            ui,
+                            &mut self.airfield_western,
+                            &[(true, "NATO [2]"), (false, "DPRK [1]")],
+                        );
+                    })
+                    .response
+                    .on_hover_text("The side the field's checkzones watch for when Generate File cleans it.");
+                    if let Some(i) = self
+                        .airfield_path
+                        .as_ref()
+                        .and_then(|path| self.airbases.iter().position(|s| &s.path == path))
+                    {
+                        self.field_conversion_hint(ui, i);
+                    }
+                    ui.add_space(8.0);
+                    ui.separator();
                 }
-                ui.add_space(6.0);
-                self.harvest_section(ui);
-            },
-        );
-        shell::section_title(ui, "Friendly plane coalition", None);
-        shell::segmented(
-            ui,
-            &mut self.airfield_western,
-            &[(true, "NATO [2]"), (false, "DPRK [1]")],
-        );
-        shell::hint(ui, "Checkzone Logic", false);
+                None => {
+                    shell::hint(
+                        ui,
+                        "Pick an airbase or an air start on the left. Harvester adds more airfields.",
+                        false,
+                    );
+                    ui.add_space(8.0);
+                }
+            }
+        }
+        self.field_editors(ui);
     }
 
     fn air_start_bank(&mut self, ui: &mut egui::Ui) {
@@ -244,96 +329,215 @@ impl super::GroupGeneratorApp {
         });
     }
 
-    fn airfield_center(&mut self, ui: &mut egui::Ui) {
-        if self.airfield_recenter {
-            ui.scroll_to_cursor(Some(Align::TOP));
-            self.airfield_recenter = false;
-        }
+    /// What Generate File strips from the selected airfield, what it relinks
+    /// and what it keeps.
+    fn export_changes(&mut self, ui: &mut egui::Ui, info: &crate::airfield::AirfieldInfo) {
         shell::section_title(ui, "What Generate will change", None);
-        ui.label("Strips the player and SP logic, then retargets the checkzones that were linked to the player.");
-        ui.add_space(10.0);
-        let loaded = self.airfield_info.clone();
-        let Some(info) = loaded else {
-            if empty_state(
-                ui,
-                "Load an airfield group exported from _gen.mission.",
-                "Load airfield…",
-            ) {
-                self.load_airfield();
-            }
-            ui.add_space(16.0);
-            self.field_editors(ui);
-            self.harvest_log_panel(ui);
-            return;
-        };
+        shell::hint(
+            ui,
+            "Strips the player and SP logic, then retargets the checkzones that were linked to the player.",
+            false,
+        );
+        ui.add_space(6.0);
         let side = if self.airfield_western {
             "NATO [2]"
         } else {
             "DPRK [1]"
         };
-        ui.columns(2, |cols| {
-            shell::blueprint(&mut cols[0], c::DIVIDER, |ui| {
-                shell::section_title(ui, "Removed", None);
-                if info.player_planes.is_empty() {
-                    shell::warning(
-                        ui,
-                        "No player aircraft found; this file may already be cleaned.",
-                    );
-                } else {
-                    for p in &info.player_planes {
-                        fact_row(
-                            ui,
-                            &format!("Player · {}", p.name),
-                            &country_name(p.country),
-                        );
-                    }
-                }
-                if info.has_autoremove {
-                    fact_row(ui, "AutoRemove subgroup", "");
-                }
-                fact_row(
+        shell::blueprint(ui, c::DIVIDER, |ui| {
+            shell::section_title(ui, "Removed", None);
+            if info.player_planes.is_empty() {
+                shell::warning(
                     ui,
-                    "Player / SP graph objects",
-                    &info.strip_count.to_string(),
+                    "No player aircraft found; this file may already be cleaned.",
                 );
-            });
-            shell::blueprint(&mut cols[1], c::ACCENT, |ui| {
-                let n = info.unlink_zones.len();
-                let note = format!("{n} checkzone{}", if n == 1 { "" } else { "s" });
-                shell::section_title(ui, &format!("Relinked to {side}"), Some(&note));
-                if info.unlink_zones.is_empty() {
-                    ui.label("No checkzones are linked to the player.");
+            } else {
+                for p in &info.player_planes {
+                    fact_row(
+                        ui,
+                        &format!("Player · {}", p.name),
+                        &country_name(p.country),
+                    );
                 }
-                for name in &info.unlink_zones {
-                    fact_row(ui, name, "");
-                }
-            });
+            }
+            if info.has_autoremove {
+                fact_row(ui, "AutoRemove subgroup", "");
+            }
+            fact_row(
+                ui,
+                "Player / SP graph objects",
+                &info.strip_count.to_string(),
+            );
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
+        shell::blueprint(ui, c::ACCENT, |ui| {
+            let n = info.unlink_zones.len();
+            let note = format!("{n} checkzone{}", if n == 1 { "" } else { "s" });
+            shell::section_title(ui, &format!("Relinked to {side}"), Some(&note));
+            if info.unlink_zones.is_empty() {
+                ui.label("No checkzones are linked to the player.");
+            }
+            for name in &info.unlink_zones {
+                fact_row(ui, name, "");
+            }
+        });
+        ui.add_space(6.0);
         shell::blueprint(ui, c::DIVIDER, |ui| {
             shell::section_title(ui, "Kept", None);
-            ui.columns(4, |cols| {
-                for (col, (n, label)) in cols.iter_mut().zip([
-                    (info.vehicle_count, "vehicles / ships"),
-                    (info.ai_plane_count, "AI aircraft"),
-                    (info.block_count, "blocks"),
-                    (info.checkzone_count, "checkzones"),
-                ]) {
-                    col.label(
-                        RichText::new(n.to_string())
-                            .font(FontId::new(24.0, theme::heading_family())),
-                    );
-                    col.label(RichText::new(label).small().color(c::NEUTRAL_700));
-                }
-            });
+            for (n, label) in [
+                (info.vehicle_count, "vehicles / ships"),
+                (info.ai_plane_count, "AI aircraft"),
+                (info.block_count, "blocks"),
+                (info.checkzone_count, "checkzones"),
+            ] {
+                fact_row(ui, label, &n.to_string());
+            }
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
         shell::warning(
             ui,
-            "Still required after export: add planes to fly and set the starting location.",
+            "Still required after export: add planes to fly (Airfields › Field spawn) and set the starting location.",
         );
-        ui.add_space(16.0);
-        self.field_editors(ui);
+    }
+
+    /// Harvester, middle: every airfield in the database folder, ready to
+    /// use, with the database buttons, the Korea fields still to harvest and
+    /// the harvest log.
+    fn harvester_database_panel(&mut self, ui: &mut egui::Ui) {
+        let shipped = crate::bundled_airfields::shipped_groups();
+        let ready = provisions::harvested_airfield_paths(Path::new(self.harvest_db_dir.trim())).len();
+        shell::section_title(ui, "Airfields ready to use", Some(&ready.to_string()));
+        ui.label(
+            RichText::new(format!("Database: {}", self.harvest_db_dir.trim()))
+                .small()
+                .color(c::NEUTRAL_700),
+        );
+        if shipped > 0 {
+            ui.label(
+                RichText::new(format!(
+                    "{shipped} harvested airfields ship with the utility. Restore preloaded copies any that are missing into this folder."
+                ))
+                .small()
+                .color(c::NEUTRAL_700),
+            );
+        }
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Refresh airbases")
+                .on_hover_text("Read the database folder again.")
+                .clicked()
+            {
+                self.airbase_scan_dir.clear();
+                self.provisions_loaded_for.clear();
+            }
+            if ui
+                .button("Restore preloaded")
+                .on_hover_text("Put removed airbases back on the list, and copy the airfields that ship with the utility into the database folder where they are missing.")
+                .clicked()
+            {
+                self.restore_preloaded_airbases();
+            }
+            if ui
+                .button("Add airbase…")
+                .on_hover_text("Load one airbase group onto the list.")
+                .clicked()
+            {
+                self.add_airbase_file();
+            }
+        });
+        ui.add_space(6.0);
+        // Every airfield file in the folder, also the ones the Airbases list
+        // leaves out (the other side's copy, outside the area, removed).
+        let mut files = provisions::harvested_airfield_paths(Path::new(self.harvest_db_dir.trim()));
+        for slot in &self.airbases {
+            if !files.contains(&slot.path) {
+                files.push(slot.path.clone());
+            }
+        }
+        files.sort_by_key(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        });
+        let mut pick = None;
+        let mut remove = None;
+        egui::Grid::new("harvest_db_list")
+            .num_columns(3)
+            .striped(true)
+            .spacing([12.0, 2.0])
+            .show(ui, |ui| {
+                for path in &files {
+                    let listed = self.airbases.iter().position(|slot| &slot.path == path);
+                    let stem = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("airfield")
+                        .to_string();
+                    let label = listed.map_or(stem, |i| airbase_label(&self.airbases[i]));
+                    let selected = listed.is_some()
+                        && !self.air_start_focus
+                        && self.airfield_path.as_ref() == Some(path);
+                    let clicked = ui
+                        .add_enabled_ui(listed.is_some(), |ui| {
+                            ui.add_sized(
+                                [240.0, 28.0],
+                                egui::Button::selectable(selected, label.as_str()).truncate(),
+                            )
+                        })
+                        .inner
+                        .on_hover_text(path.display().to_string())
+                        .on_disabled_hover_text(
+                            "Not on the Airbases list: the other coalition's copy, or removed. Restore preloaded puts removed ones back.",
+                        )
+                        .clicked();
+                    if clicked {
+                        pick = listed;
+                    }
+                    let state = match listed {
+                        Some(i) if airbase_needs_data(&self.airbases[i].root) => {
+                            RichText::new("Data required").color(c::WARN_TEXT)
+                        }
+                        Some(i) if self.airbase_in_play(&self.airbases[i]) => {
+                            RichText::new("In this area").color(c::ACCENT_700)
+                        }
+                        Some(_) => RichText::new("Outside the area").color(c::NEUTRAL_700),
+                        None if self.airbase_hidden.contains(path) => {
+                            RichText::new("Removed").color(c::NEUTRAL_700)
+                        }
+                        None => RichText::new("Other side's copy").color(c::NEUTRAL_700),
+                    };
+                    ui.label(state);
+                    match listed {
+                        Some(i) => {
+                            if shell::link(ui, "Remove")
+                                .on_hover_text("Take it off the list. The file stays in the folder.")
+                                .clicked()
+                            {
+                                remove = Some(i);
+                            }
+                        }
+                        None => {
+                            ui.label("");
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+        if files.is_empty() {
+            shell::hint(
+                ui,
+                "No airfields yet. Harvest them on the left, or Restore preloaded to copy the shipped set.",
+                false,
+            );
+        }
+        if let Some(i) = remove {
+            self.remove_listed_airbase(i);
+        } else if let Some(i) = pick {
+            self.show_airbase(i);
+        }
+        self.korea_fields_panel(ui);
         self.harvest_log_panel(ui);
     }
 
@@ -375,6 +579,7 @@ impl super::GroupGeneratorApp {
         let mut copy_plane: Option<usize> = None;
         let mut copy_all = false;
         let mut paste = false;
+        let mut player_on: Option<usize> = None;
         ui.add_enabled_ui(!self.field_planes.is_empty(), |ui| {
             if ui
                 .add_sized([ui.available_width(), 28.0], egui::Button::new("Copy all"))
@@ -409,7 +614,9 @@ impl super::GroupGeneratorApp {
                 .id_salt(("field_spawn_plane", pi))
                 .default_open(false)
                 .show(ui, |ui| {
-                    plane_card(ui, &mut self.field_planes[pi], &format!("field_{pi}"), true);
+                    if plane_card(ui, &mut self.field_planes[pi], &format!("field_{pi}"), true) {
+                        player_on = Some(pi);
+                    }
                     if ui
                         .add_sized(
                             [ui.available_width(), 28.0],
@@ -441,6 +648,9 @@ impl super::GroupGeneratorApp {
         } else if copy_all {
             self.copy_planes(self.field_planes.clone());
         }
+        if let Some(pi) = player_on {
+            self.claim_single_player(PlayerStart::Airbase(pi));
+        }
         if let Some(pi) = remove_plane {
             self.field_planes.remove(pi);
         }
@@ -466,6 +676,107 @@ impl super::GroupGeneratorApp {
         self.status = Status::Info(format!(
             "Copied {n} aircraft. Paste them onto another airfield."
         ));
+    }
+
+    /// One single player start in the mission: the aircraft just ticked keeps
+    /// it and every other airbase and air start loses it. A placed air start
+    /// and its bank entry (same name and side) are one start, so the copy
+    /// carrying the same aircraft is ticked too.
+    fn claim_single_player(&mut self, keep: PlayerStart) {
+        let clear_all = |planes: &mut [AirStartPlane]| {
+            for plane in planes {
+                plane.single_player = false;
+            }
+        };
+        let keep_only = |planes: &mut [AirStartPlane], pi: usize| {
+            for (i, plane) in planes.iter_mut().enumerate() {
+                plane.single_player = i == pi;
+            }
+        };
+        let mut others: Vec<String> = Vec::new();
+        let current = self.airfield_path.clone();
+        let edited = match keep {
+            PlayerStart::AirStart(pi) => self
+                .edited_air_start()
+                .and_then(|f| f.planes.get(pi).map(|p| (f.name.clone(), f.nato, p.type_id.clone()))),
+            PlayerStart::Airbase(_) => None,
+        };
+        let same_start = |field: &airstart::AirStartField| {
+            edited
+                .as_ref()
+                .is_some_and(|(name, nato, _)| &field.name == name && field.nato == *nato)
+        };
+        for slot in &mut self.airbases {
+            let mine = matches!(keep, PlayerStart::Airbase(_)) && current.as_ref() == Some(&slot.path);
+            if !mine && slot.planes.iter().any(|p| p.single_player) {
+                others.push(slot.info.name.clone());
+            }
+            clear_all(&mut slot.planes);
+        }
+        let placed_edit = self
+            .air_start_placed
+            .filter(|i| *i < self.placed_air_starts.len());
+        let bank_edit = self.air_start_edit;
+        let fields = self
+            .placed_air_starts
+            .iter_mut()
+            .enumerate()
+            .map(|(i, p)| (placed_edit == Some(i), &mut p.field))
+            .chain(
+                self.air_starts
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(i, f)| (placed_edit.is_none() && i == bank_edit, f)),
+            );
+        for (is_edited, field) in fields {
+            let had = field.planes.iter().any(|p| p.single_player);
+            match keep {
+                PlayerStart::AirStart(pi) if is_edited => keep_only(&mut field.planes, pi),
+                PlayerStart::AirStart(_) if same_start(field) => {
+                    let type_id = edited.as_ref().map(|e| e.2.as_str()).unwrap_or("");
+                    let at = field.planes.iter().position(|p| p.type_id == type_id);
+                    clear_all(&mut field.planes);
+                    if let Some(i) = at {
+                        field.planes[i].single_player = true;
+                    }
+                }
+                _ => {
+                    if had && !others.contains(&field.name) {
+                        others.push(field.name.clone());
+                    }
+                    clear_all(&mut field.planes);
+                }
+            }
+        }
+        let (label, place) = match keep {
+            PlayerStart::Airbase(pi) => {
+                keep_only(&mut self.field_planes, pi);
+                let name = self
+                    .airbases
+                    .iter()
+                    .find(|s| current.as_ref() == Some(&s.path))
+                    .map(|s| s.info.name.clone())
+                    .unwrap_or_else(|| "this airbase".into());
+                let label = self
+                    .field_planes
+                    .get(pi)
+                    .map(|p| airstart::aircraft_label(&p.type_id))
+                    .unwrap_or_default();
+                self.remember_airbase_edits();
+                (label, name)
+            }
+            PlayerStart::AirStart(_) => {
+                clear_all(&mut self.field_planes);
+                self.remember_airbase_edits();
+                let (name, _, type_id) = edited.clone().unwrap_or_default();
+                (airstart::aircraft_label(&type_id), name)
+            }
+        };
+        let mut text = format!("Single player start: {label} at {place}.");
+        if !others.is_empty() {
+            text.push_str(&format!(" Removed from {}.", others.join(", ")));
+        }
+        self.status = Status::Info(text);
     }
 
     fn add_air_start(&mut self) {
@@ -571,6 +882,9 @@ impl super::GroupGeneratorApp {
         if let Some(planes) = copied {
             self.copy_planes(planes);
         }
+        if let Some(pi) = edit.player_on {
+            self.claim_single_player(PlayerStart::AirStart(pi));
+        }
         if let Some(pi) = edit.remove_plane {
             self.edited_air_start()
                 .expect("air start")
@@ -653,20 +967,22 @@ impl super::GroupGeneratorApp {
         }
     }
 
-    /// The front that decides which coalition owns a field. A line drawn on
-    /// the map wins. With none, the 38th parallel is the front.
+    /// The front that decides which coalition owns a field: the line the
+    /// Map shows (a drawn front, or the dated front for the strip date, or
+    /// the locked or cleared line). With no line at all, the 38th parallel.
     pub(super) fn front_for_sides(&self) -> Vec<(f64, f64)> {
-        let raw = if self.custom_front_xz.len() >= 2 {
-            self.custom_front_xz.clone()
+        let line = self.front_line_xz();
+        let raw = if line.len() >= 2 {
+            line
         } else {
             crate::geo::parallel_38_xz()
         };
         crate::frontlines::densify(&raw, 4_000.0)
     }
 
-    /// Salients belong to a line the user drew. They do not ride the 38th.
+    /// Salients ride the Map's front line. They do not ride the 38th.
     pub(super) fn salients_for_sides(&self) -> &[Vec<(f64, f64)>] {
-        if self.custom_front_xz.len() >= 2 {
+        if self.front_line_xz().len() >= 2 {
             self.salients.as_slice()
         } else {
             &[]
@@ -961,7 +1277,9 @@ impl super::GroupGeneratorApp {
         rows
     }
 
-    fn airfield_right_panel(&mut self, ui: &mut egui::Ui) {
+    /// Airfields sub-mode, left: the fields in this area by side, then the
+    /// air starts.
+    fn airfield_fields_list(&mut self, ui: &mut egui::Ui) {
         let area = self.front_aabb;
         let starts = self.start_rows();
         let listed = self
@@ -973,7 +1291,7 @@ impl super::GroupGeneratorApp {
         shell::section_title(ui, "Airbases", Some(&count.to_string()));
         shell::hint(
             ui,
-            "DPRK is north of the front and NATO is south. A country on the wrong side of that line is left out. A field inside a salient can be placed as NATO or as DPRK. With no front drawn, the line is the 38th parallel. Data required means that field has no runway group. Air starts are listed on the same side. Korea fields, under the list, are the sites in this area that still need a harvest.",
+            "Fields in the map area. DPRK is north of the front and NATO south; a field in a salient can be either. Data required: no runway group yet — see Harvester.",
             false,
         );
         if self.front_aabb == WorldAabb::full_map() {
@@ -982,36 +1300,6 @@ impl super::GroupGeneratorApp {
                 "The map area is the whole Korea map. Draw a box on the Map tab to crop it.",
                 false,
             );
-        }
-        if ui
-            .add_sized(
-                [ui.available_width(), 28.0],
-                egui::Button::new("Refresh airbases"),
-            )
-            .clicked()
-        {
-            self.airbase_scan_dir.clear();
-            self.provisions_loaded_for.clear();
-        }
-        if ui
-            .add_sized(
-                [ui.available_width(), 28.0],
-                egui::Button::new("Restore preloaded"),
-            )
-            .on_hover_text("Put removed preloaded airbases back on the list.")
-            .clicked()
-        {
-            self.restore_preloaded_airbases();
-        }
-        if ui
-            .add_sized(
-                [ui.available_width(), 28.0],
-                egui::Button::new("Add airbase…"),
-            )
-            .on_hover_text("Load one airbase group onto the list.")
-            .clicked()
-        {
-            self.add_airbase_file();
         }
         let front = self.front_for_sides();
         let salients = self.salients_for_sides();
@@ -1025,7 +1313,11 @@ impl super::GroupGeneratorApp {
             uncovered_in_area(&self.airbase_index, &self.airbases, area, &front, salients);
         gaps.retain(|gap| !self.catalog_hidden.iter().any(|file| file == &gap.file));
         if inside.is_empty() && gaps.is_empty() && starts.is_empty() {
-            shell::hint(ui, "None yet. Harvest airfields, or load a file.", false);
+            shell::hint(
+                ui,
+                "None in this area yet. Harvester lists every airfield ready to use.",
+                false,
+            );
         } else {
             let in_count = inside.len() + gaps.len() + starts.len();
             if in_count > 0 {
@@ -1085,12 +1377,18 @@ impl super::GroupGeneratorApp {
             }
         }
         self.air_start_bank(ui);
-        self.korea_fields_panel(ui);
-        ui.add_space(8.0);
-        ui.separator();
-        shell::section_title(ui, "Airfield", None);
-        let Some(info) = &self.airfield_info else {
-            shell::hint(ui, "Load an airfield to see it here.", false);
+    }
+
+    /// Harvester, right: the selected file's facts and what Generate File
+    /// will change in it.
+    fn harvester_selected_panel(&mut self, ui: &mut egui::Ui) {
+        shell::section_title(ui, "Selected airfield", None);
+        let Some(info) = self.airfield_info.clone() else {
+            shell::hint(
+                ui,
+                "Pick an airfield in the list, or load one with Load airfield… (Ctrl O).",
+                false,
+            );
             return;
         };
         egui::Grid::new("airfield_facts")
@@ -1116,6 +1414,9 @@ impl super::GroupGeneratorApp {
                     ui.end_row();
                 }
             });
+        ui.add_space(8.0);
+        ui.separator();
+        self.export_changes(ui, &info);
     }
 
     pub(super) fn load_airfield(&mut self) {
@@ -1207,56 +1508,19 @@ impl super::GroupGeneratorApp {
             }
         });
         ui.add_space(4.0);
-        let mut ignored_browse = false;
-        let mut db_browsed = false;
-        let folder_row = |ui: &mut egui::Ui,
-                          label: &str,
-                          value: &mut String,
-                          browsed: &mut bool| {
-            ui.label(RichText::new(label).small().color(c::NEUTRAL_700));
-            // Right to left: the button takes its real width, the path the rest,
-            // so the row never overflows the 290 px panel.
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 28.0),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    if ui.button("Browse…").clicked()
-                        && let Some(dir) = dialog::FileDialog::new().pick_folder()
-                    {
-                        *value = dir.display().to_string();
-                        *browsed = true;
-                    }
-                    ui.add(egui::TextEdit::singleline(value).desired_width(ui.available_width()));
-                },
-            );
-        };
-        folder_row(
-            ui,
-            "Game Missions folder",
-            &mut self.harvest_missions_dir,
-            &mut ignored_browse,
+        ui.label(
+            RichText::new(format!("Missions folder: {}", self.harvest_missions_dir.trim()))
+                .small()
+                .color(c::NEUTRAL_700),
         );
-        folder_row(
-            ui,
-            "Database folder",
-            &mut self.harvest_db_dir,
-            &mut db_browsed,
+        ui.label(
+            RichText::new(format!("Airfields folder: {}", self.harvest_db_dir.trim()))
+                .small()
+                .color(c::NEUTRAL_700),
         );
-        if db_browsed {
-            self.airbase_scan_dir.clear();
-            self.provisions_loaded_for.clear();
+        if shell::link(ui, "Folders, radius and AI planes are in Settings ›").clicked() {
+            self.go_page(super::Page::Settings);
         }
-        ui.horizontal(|ui| {
-            ui.label("Radius");
-            ui.add(
-                egui::DragValue::new(&mut self.harvest_cfg.radius_m)
-                    .range(1000.0..=10000.0)
-                    .speed(50.0)
-                    .suffix(" m"),
-            )
-            .on_hover_text("Objects this close to the field are cut out with it; logic further out is kept through links.");
-            ui.checkbox(&mut self.harvest_cfg.keep_ai_planes, "Keep AI planes");
-        });
     }
 
     /// Airfield tab, center: what the last harvests did (newest first).
@@ -1320,7 +1584,7 @@ impl super::GroupGeneratorApp {
     /// Runs `f` with `mode`'s status as `self.status`, so what it reports
     /// lands on that tab even when another tab is shown.
     fn with_tab_status(&mut self, mode: AppMode, f: impl FnOnce(&mut Self)) {
-        if mode == self.mode {
+        if mode == self.work_mode() {
             f(self);
             return;
         }
@@ -1365,6 +1629,12 @@ impl super::GroupGeneratorApp {
         let Some(slot) = self.airbases.iter_mut().find(|s| s.path == path) else {
             return;
         };
+        // A coalition the user switched names the side this field is listed under.
+        if slot.nato != self.field_spawn_nato {
+            slot.side_override = Some(self.field_spawn_nato);
+        } else if slot.western != self.airfield_western {
+            slot.side_override = Some(self.airfield_western);
+        }
         slot.western = self.airfield_western;
         slot.nato = self.field_spawn_nato;
         slot.planes = self.field_planes.clone();
@@ -1375,7 +1645,25 @@ impl super::GroupGeneratorApp {
         self.catalog_hidden.clear();
         self.airbase_scan_dir.clear();
         self.provisions_loaded_for.clear();
-        self.status = Status::Info("Restored the preloaded airbases.".into());
+        let db = PathBuf::from(self.harvest_db_dir.trim());
+        self.status = if crate::bundled_airfields::shipped_groups() == 0 {
+            Status::Info("Restored the preloaded airbases.".into())
+        } else {
+            match crate::bundled_airfields::install(&db) {
+                Ok(0) => Status::Info("Restored the preloaded airbases.".into()),
+                Ok(n) => Status::Info(format!(
+                    "Restored the preloaded airbases and copied {n} shipped file(s) into {}.",
+                    db.display()
+                )),
+                Err(err) => Status::Warn {
+                    lead: "Restored the list, but the shipped airfields could not be copied.".into(),
+                    items: vec![
+                        err,
+                        "A folder under Program Files may need the utility run as administrator, or pick another Database folder.".into(),
+                    ],
+                },
+            }
+        };
     }
 
     fn add_airbase_file(&mut self) {
@@ -1449,7 +1737,7 @@ impl super::GroupGeneratorApp {
         ));
     }
 
-    fn show_airbase(&mut self, index: usize) {
+    pub(super) fn show_airbase(&mut self, index: usize) {
         self.air_start_focus = false;
         self.airfield_recenter = true;
         self.air_start_placed = None;
@@ -1503,6 +1791,8 @@ impl super::GroupGeneratorApp {
                 nato: self.field_spawn_nato,
                 planes: self.field_planes.clone(),
                 from_folder,
+                side_override: None,
+                scramble: read_scramble(&root).unwrap_or_else(|| field_scramble_default(&root)),
             });
         }
         self.airfield_info = Some(info);
@@ -1526,11 +1816,17 @@ impl super::GroupGeneratorApp {
         let first = self.airbase_scan_dir.is_empty();
         self.ensure_airbase_list();
         self.reconcile_airbase_sides();
+        // The map area changed (or the list was first read): the selected
+        // field must be one in play, so its aircraft and Generate follow the AO.
+        if self.airbase_area_seen != Some(self.front_aabb) {
+            self.airbase_area_seen = Some(self.front_aabb);
+            self.select_airbase_in_play();
+        }
         if !first {
             return;
         }
         if self.airfield_path.is_none() && !self.airbases.is_empty() {
-            self.show_airbase(0);
+            self.select_airbase_in_play();
         } else if let Some(path) = self.airfield_path.clone() {
             if let Some(slot) = self.airbases.iter().find(|s| s.path == path) {
                 self.airfield_root = Some(slot.root.clone());
@@ -1540,6 +1836,32 @@ impl super::GroupGeneratorApp {
                 self.airfield_root = None;
                 self.airfield_info = None;
             }
+        }
+    }
+
+    /// Keep the selection on a field in the map area and on its side. A file
+    /// loaded by hand (not in the database folder) stays selected. With no
+    /// field in play, nothing from the folder stays selected.
+    fn select_airbase_in_play(&mut self) {
+        if self.air_start_focus {
+            return;
+        }
+        let current = self
+            .airfield_path
+            .as_ref()
+            .and_then(|path| self.airbases.iter().find(|slot| &slot.path == path));
+        if current.is_some_and(|slot| !slot.from_folder || self.airbase_in_play(slot)) {
+            return;
+        }
+        match self.airbases.iter().position(|slot| self.airbase_in_play(slot)) {
+            Some(i) => self.show_airbase(i),
+            None if current.is_some() => {
+                self.remember_airbase_edits();
+                self.airfield_path = None;
+                self.airfield_root = None;
+                self.airfield_info = None;
+            }
+            None => {}
         }
     }
 
@@ -1580,7 +1902,14 @@ impl super::GroupGeneratorApp {
                     .position(|slot| same_imported_field(slot, &imported_id))
             });
             if let Some(i) = idx {
-                if overwrite || self.airbases[i].planes.is_empty() {
+                if let Some(cfg) = read_scramble(&imported.group)
+                    && (overwrite || !self.airbases[i].scramble.enabled)
+                {
+                    self.airbases[i].scramble = cfg;
+                }
+                // A field read only for its scramble has no aircraft list.
+                if !imported.planes.is_empty() && (overwrite || self.airbases[i].planes.is_empty())
+                {
                     self.airbases[i].planes = imported.planes.clone();
                     if self.airfield_path.as_ref() == Some(&self.airbases[i].path) {
                         self.field_planes = imported.planes.clone();
@@ -1642,6 +1971,7 @@ impl super::GroupGeneratorApp {
                 planes: Vec::new(),
                 nato: None,
                 western: None,
+                scramble: None,
             });
         }
         for slot in &self.airbases {
@@ -1657,6 +1987,7 @@ impl super::GroupGeneratorApp {
                 planes: slot.planes.clone(),
                 nato: Some(slot.nato),
                 western: Some(slot.western),
+                scramble: Some(slot.scramble.clone()),
             });
         }
         for extra in &self.airbase_pool {
@@ -1695,6 +2026,7 @@ impl super::GroupGeneratorApp {
                 pooled.planes = slot.planes.clone();
                 pooled.nato = Some(slot.nato);
                 pooled.western = Some(slot.western);
+                pooled.scramble = Some(slot.scramble.clone());
             }
         }
         let groups = self
@@ -1728,6 +2060,9 @@ impl super::GroupGeneratorApp {
                 .find(|pooled| pooled.group.path == slot.path)
             {
                 slot.planes = pooled.planes.clone();
+                if let Some(cfg) = &pooled.scramble {
+                    slot.scramble = cfg.clone();
+                }
                 if let Some(nato) = pooled.nato {
                     slot.nato = nato;
                 }
@@ -1738,7 +2073,10 @@ impl super::GroupGeneratorApp {
             next.push(slot);
         }
         for slot in old {
-            if !slot.from_folder && next.iter().all(|kept| kept.path != slot.path) {
+            // A field the user put on a side stays listed when the front moves.
+            if (!slot.from_folder || slot.side_override.is_some())
+                && next.iter().all(|kept| kept.path != slot.path)
+            {
                 next.push(slot);
             }
         }
@@ -1761,8 +2099,10 @@ impl super::GroupGeneratorApp {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
         let mut hasher = DefaultHasher::new();
-        self.custom_front_xz.len().hash(&mut hasher);
-        for &(x, z) in &self.custom_front_xz {
+        // The line the Map shows: a date change or a drawn front re-sorts the fields.
+        let front = self.front_line_xz();
+        front.len().hash(&mut hasher);
+        for &(x, z) in &front {
             x.to_bits().hash(&mut hasher);
             z.to_bits().hash(&mut hasher);
         }
@@ -1798,16 +2138,46 @@ impl super::GroupGeneratorApp {
         )
     }
 
+    /// Says how many objects belong to the other side and become this
+    /// field's side at export. Nothing when the field already matches.
+    pub(super) fn field_conversion_hint(&self, ui: &mut egui::Ui, i: usize) {
+        let slot = &self.airbases[i];
+        let nato = self.airbase_listed_nato(slot);
+        let n = crate::field_convert::wrong_side_objects(&slot.root, nato);
+        if n == 0 {
+            return;
+        }
+        let (side, models, other) = if nato {
+            ("NATO", "US", "DPRK")
+        } else {
+            ("DPRK", "Soviet", "US")
+        };
+        shell::hint(
+            ui,
+            &format!(
+                "Listed for {side}, but {n} object(s) here are {other} objects. They become {side} objects with {models} models when the field is exported."
+            ),
+            false,
+        );
+    }
+
+    /// The side this field is listed under (true = NATO). Its objects are
+    /// converted to that side when it is exported (`crate::field_convert`).
+    pub(super) fn airbase_listed_nato(&self, slot: &AirbaseSlot) -> bool {
+        !slot_listed_dprk(slot, &self.front_for_sides(), self.salients_for_sides())
+    }
+
     /// Inside the map area, and the file's country holds that side of the front.
     pub(super) fn airbase_in_play(&self, slot: &AirbaseSlot) -> bool {
         let area = self.front_aabb;
         airbase_in_area(&slot.root, area)
-            && airbase_matches_side(
+            && (slot.side_override.is_some()
+                || airbase_matches_side(
                 &slot.root,
                 &slot.path,
                 &self.front_for_sides(),
                 self.salients_for_sides(),
-            )
+            ))
     }
 
     pub(super) fn korea_fields_panel(&self, ui: &mut egui::Ui) {
@@ -1902,6 +2272,14 @@ impl super::GroupGeneratorApp {
                 return;
             }
         };
+        if let Some(plane) = airstart::single_player_plane(&planes) {
+            airstart::add_player_on_field(
+                &mut root,
+                plane,
+                (spot.x, spot.z, spot.heading_deg),
+                Some(country),
+            );
+        }
         let suggested = self
             .airfield_path
             .as_ref()
@@ -1909,7 +2287,7 @@ impl super::GroupGeneratorApp {
             .and_then(|s| s.to_str())
             .map(|stem| format!("{stem}_field.Group"))
             .unwrap_or_else(|| "Airfield_field.Group".into());
-        let Some(save_path) = dialog::FileDialog::new()
+        let Some(save_path) = super::settings::in_folder(dialog::FileDialog::new(), &self.harvest_db_dir)
             .add_filter("IL-2 Group", &["Group"])
             .set_file_name(&suggested)
             .save_file()
@@ -1959,6 +2337,36 @@ impl super::GroupGeneratorApp {
                 }
             }
         }
+        let slot = self
+            .airfield_path
+            .as_ref()
+            .and_then(|path| self.airbases.iter().find(|s| &s.path == path));
+        let listed_nato =
+            slot.map_or(self.airfield_western, |slot| self.airbase_listed_nato(slot));
+        let converted = crate::field_convert::convert_field(&mut cleaned, listed_nato);
+        let scramble = slot
+            .map(|slot| slot.scramble.clone())
+            .filter(|cfg| cfg.enabled);
+        let mut scramble_note = String::new();
+        if converted.changed() {
+            scramble_note = format!(
+                ", converted {} object(s) to {}",
+                converted.recountried.max(converted.remodeled),
+                if listed_nato { "NATO" } else { "DPRK" }
+            );
+        }
+        if let Some(cfg) = scramble {
+            let takeoff = self.mission_takeoff_heading();
+            match crate::scramble::add_scramble(&mut cleaned, &cfg, takeoff, 0.0) {
+                Ok(r) => {
+                    scramble_note.push_str(&format!(", scramble {} aircraft", r.aircraft));
+                }
+                Err(err) => {
+                    self.status = Status::Error(format!("Scramble was not written: {err}"));
+                    return;
+                }
+            }
+        }
         let text = serialize_group(&cleaned);
         let suggested = self
             .airfield_path
@@ -1967,7 +2375,7 @@ impl super::GroupGeneratorApp {
             .and_then(|s| s.to_str())
             .map(|stem| format!("{stem}_mp.Group"))
             .unwrap_or_else(|| "Airfield_mp.Group".into());
-        let Some(save_path) = dialog::FileDialog::new()
+        let Some(save_path) = super::settings::in_folder(dialog::FileDialog::new(), &self.harvest_db_dir)
             .add_filter("IL-2 Group", &["Group"])
             .set_file_name(&suggested)
             .save_file()
@@ -1980,7 +2388,7 @@ impl super::GroupGeneratorApp {
             .map(|p| vec![p.clone()])
             .unwrap_or_default();
         let summary = format!(
-            "Exported airfield (stripped {} objects, unlinked {} checkzones to {})",
+            "Exported airfield (stripped {} objects, unlinked {} checkzones to {}{scramble_note})",
             report.stripped, report.unlinked_checkzones, report.plane_coalitions
         );
         self.status = save_with_sidecars(&save_path, &text, &locale, &summary);
@@ -1994,6 +2402,16 @@ struct AirStartForm {
     copy_plane: Option<usize>,
     copy_all: bool,
     paste: bool,
+    /// The single player start was ticked on this aircraft.
+    player_on: Option<usize>,
+}
+
+/// Where a single player start was just ticked: an aircraft index in the
+/// selected airbase's list, or in the air start open in the editor.
+#[derive(Clone, Copy)]
+enum PlayerStart {
+    Airbase(usize),
+    AirStart(usize),
 }
 
 fn air_start_form(
@@ -2008,6 +2426,7 @@ fn air_start_form(
     let mut copy_plane = None;
     let mut copy_all = false;
     let mut paste = false;
+    let mut player_on = None;
     ui.horizontal(|ui| {
         ui.add(
             egui::TextEdit::singleline(&mut field.name)
@@ -2025,12 +2444,14 @@ fn air_start_form(
             .id_salt(("air_start_plane", salt, pi))
             .default_open(false)
             .show(ui, |ui| {
-                plane_card(
+                if plane_card(
                     ui,
                     &mut field.planes[pi],
                     &format!("air_{salt}_{pi}"),
                     false,
-                );
+                ) {
+                    player_on = Some(pi);
+                }
                 if ui
                     .add_sized(
                         [ui.available_width(), 28.0],
@@ -2100,6 +2521,7 @@ fn air_start_form(
         copy_plane,
         copy_all,
         paste,
+        player_on,
     }
 }
 
@@ -2213,6 +2635,9 @@ fn slot_listed_dprk(
     front: &[(f64, f64)],
     salients: &[Vec<(f64, f64)>],
 ) -> bool {
+    if let Some(nato) = slot.side_override {
+        return !nato;
+    }
     let nato = provisions::guess_nato(&slot.root, &slot.path);
     match airbase_point(&slot.root) {
         Some((x, z)) if in_salient_zone(front, salients, x, z) => !nato,
@@ -2366,8 +2791,13 @@ fn plane_summary(plane: &AirStartPlane, field_spawn: bool) -> String {
     } else {
         format!("{} m", plane.altitude_m)
     };
+    let player = if plane.single_player {
+        " · Single player start"
+    } else {
+        ""
+    };
     format!(
-        "{} · {} · {} · {}",
+        "{} · {} · {} · {}{player}",
         airstart::aircraft_label(&plane.type_id),
         builder::skill_name(plane.ai_level),
         kind,
@@ -2389,8 +2819,15 @@ fn plane_name_from_edit(shown: &str, auto: &str, commit: bool) -> String {
 }
 
 /// Shared aircraft form. `field_spawn` draws the ground-start choice and
-/// skips altitude, which a field spawn always writes as 0.
-fn plane_card(ui: &mut egui::Ui, plane: &mut AirStartPlane, salt: &str, field_spawn: bool) {
+/// skips altitude, which a field spawn always writes as 0. Returns true on
+/// the frame the Single player start box is ticked, so the caller can clear
+/// it everywhere else.
+fn plane_card(
+    ui: &mut egui::Ui,
+    plane: &mut AirStartPlane,
+    salt: &str,
+    field_spawn: bool,
+) -> bool {
     use crate::payloads;
     let ids = airstart::aircraft_ids();
     let current = airstart::aircraft_label(&plane.type_id);
@@ -2405,6 +2842,17 @@ fn plane_card(ui: &mut egui::Ui, plane: &mut AirStartPlane, salt: &str, field_sp
                 }
             }
         });
+    ui.add_space(4.0);
+    let start_hint = if field_spawn {
+        "Also write one aircraft of this type on this airfield's spawn, active at mission start and flown by the player (AI level Player). Engine running or off follows Start. The aircraft list stays as it is for multiplayer. There is one single player start in the mission; ticking this one clears the others."
+    } else {
+        "Also write one aircraft of this type at this air start, active at mission start and flown by the player (AI level Player), at the altitude below. The aircraft list stays as it is for multiplayer. There is one single player start in the mission; ticking this one clears the others."
+    };
+    let player_on = ui
+        .checkbox(&mut plane.single_player, "Single player start")
+        .on_hover_text(start_hint)
+        .changed()
+        && plane.single_player;
     ui.add_space(4.0);
     let (start_type, snap_to) = if !field_spawn {
         (0, 0)
@@ -2586,6 +3034,7 @@ fn plane_card(ui: &mut egui::Ui, plane: &mut AirStartPlane, salt: &str, field_sp
         labeled_slider_suffix(ui, "Renew time", &mut renew, 0..=7_200, " s");
         plane.renew_time_s = renew as i32;
     }
+    player_on
 }
 
 /// Country name without its code: 601 → "USA".

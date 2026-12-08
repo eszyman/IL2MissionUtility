@@ -1,0 +1,255 @@
+//! # settings.rs — Settings page
+//!
+//! The four folders the utility reads and exports to, and the harvester's
+//! options. Each folder's page lists the `.Group` files at the top of it
+//! (Template, Army Generator, Air Support Library) or loads them
+//! (Airfields), and Export / Generate opens its save dialog there.
+//! Settings are kept in `%APPDATA%\IL2MissionUtility\settings.ini`.
+//!
+//! Hooks `ui.rs` calls: `settings_page`, `settings_text`,
+//! `save_settings_now`, `load_settings`, `folder_groups`, `in_folder`.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, RichText};
+
+use crate::shell;
+use crate::theme::c;
+
+use super::{Status, dialog, group_files_in_dir};
+
+/// Where the settings file lives (next to the exe when `APPDATA` is unset).
+fn settings_path() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()?
+                .parent()
+                .map(Path::to_path_buf)
+        })
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("IL2MissionUtility")
+        .join("settings.ini")
+}
+
+/// Folder listings are read again after this long, so a file saved there
+/// shows up without a restart.
+const FOLDER_REFRESH: Duration = Duration::from_secs(3);
+
+/// A file dialog that opens in `folder` when that folder exists.
+pub(super) fn in_folder(dialog: dialog::FileDialog, folder: &str) -> dialog::FileDialog {
+    let dir = Path::new(folder.trim());
+    if !folder.trim().is_empty() && dir.is_dir() {
+        dialog.set_directory(dir)
+    } else {
+        dialog
+    }
+}
+
+impl super::GroupGeneratorApp {
+    /// `.Group` files at the top of `folder`, read at most every few seconds.
+    pub(super) fn folder_groups(&self, folder: &str) -> Vec<PathBuf> {
+        let dir = PathBuf::from(folder.trim());
+        let mut cache = self.folder_cache.borrow_mut();
+        if let Some((at, files)) = cache.get(&dir)
+            && at.elapsed() < FOLDER_REFRESH
+        {
+            return files.clone();
+        }
+        let files = group_files_in_dir(&dir);
+        cache.insert(dir, (Instant::now(), files.clone()));
+        files
+    }
+
+    /// Everything Settings keeps, one `key=value` line each.
+    pub(super) fn settings_text(&self) -> String {
+        format!(
+            "templates={}\narmy={}\nlibrary={}\nairfields={}\nmissions={}\nradius={}\nkeep_ai={}\n",
+            self.tpl_folder.trim(),
+            self.army_folder.trim(),
+            self.library_folder.trim(),
+            self.harvest_db_dir.trim(),
+            self.harvest_missions_dir.trim(),
+            self.harvest_cfg.radius_m,
+            self.harvest_cfg.keep_ai_planes,
+        )
+    }
+
+    /// Read the settings file, if there is one. Unknown keys are ignored.
+    pub(super) fn load_settings(&mut self) {
+        let Ok(text) = std::fs::read_to_string(settings_path()) else {
+            return;
+        };
+        self.apply_settings_text(&text);
+        self.settings_saved = self.settings_text();
+    }
+
+    pub(super) fn apply_settings_text(&mut self, text: &str) {
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim().to_string();
+            match key.trim() {
+                "templates" if !value.is_empty() => self.tpl_folder = value,
+                "army" if !value.is_empty() => self.army_folder = value,
+                "library" if !value.is_empty() => self.library_folder = value,
+                "airfields" if !value.is_empty() => self.harvest_db_dir = value,
+                "missions" if !value.is_empty() => self.harvest_missions_dir = value,
+                "radius" => {
+                    if let Ok(r) = value.parse::<f64>() {
+                        self.harvest_cfg.radius_m = r.clamp(1000.0, 10_000.0);
+                    }
+                }
+                "keep_ai" => self.harvest_cfg.keep_ai_planes = value == "true",
+                _ => {}
+            }
+        }
+    }
+
+    /// Write the settings file now. Tests never write it.
+    pub(super) fn save_settings_now(&mut self) {
+        let text = self.settings_text();
+        self.settings_saved = text.clone();
+        if cfg!(test) {
+            self.status = Status::Info("Settings saved.".into());
+            return;
+        }
+        let path = settings_path();
+        let result = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, text));
+        self.status = match result {
+            Ok(()) => Status::Info(format!("Settings saved to {}.", path.display())),
+            Err(err) => Status::Error(format!("Could not save {}: {err}", path.display())),
+        };
+    }
+
+    pub(super) fn settings_page(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("settings_page")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add_space(8.0);
+                    ui.set_max_width(760.0);
+                    self.settings_body(ui);
+                });
+        });
+        // Saved as soon as something changes, so nothing is lost on exit.
+        let now = self.settings_text();
+        if now != self.settings_saved {
+            let before = std::mem::take(&mut self.status);
+            self.save_settings_now();
+            if matches!(self.status, Status::Info(_)) {
+                self.status = before;
+            }
+        }
+    }
+
+    fn settings_body(&mut self, ui: &mut egui::Ui) {
+        shell::section_title(ui, "Folders", None);
+        shell::hint(
+            ui,
+            "Each page lists the .Group files at the top of its folder, and Export / Generate opens there. Airfields loads every airfield group in its folder.",
+            false,
+        );
+        ui.add_space(4.0);
+        let mut airfields_changed = false;
+        egui::Grid::new("settings_folders")
+            .num_columns(3)
+            .spacing([10.0, 8.0])
+            .show(ui, |ui| {
+                folder_row(ui, "Templates", "Template", &mut self.tpl_folder);
+                folder_row(ui, "Army Generator", "Army Generator", &mut self.army_folder);
+                folder_row(
+                    ui,
+                    "Air Support Library",
+                    "Air Support Library",
+                    &mut self.library_folder,
+                );
+                airfields_changed =
+                    folder_row(ui, "Airfields", "Airfields", &mut self.harvest_db_dir);
+            });
+        if airfields_changed {
+            // Read the airfield database again from the new folder.
+            self.airbase_scan_dir.clear();
+            self.provisions_loaded_for.clear();
+        }
+        ui.add_space(12.0);
+        ui.separator();
+        shell::section_title(ui, "Harvester", None);
+        egui::Grid::new("settings_harvest")
+            .num_columns(3)
+            .spacing([10.0, 8.0])
+            .show(ui, |ui| {
+                folder_row(
+                    ui,
+                    "Game Missions folder",
+                    "Harvester",
+                    &mut self.harvest_missions_dir,
+                );
+            });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Radius");
+            ui.add(
+                egui::DragValue::new(&mut self.harvest_cfg.radius_m)
+                    .range(1000.0..=10000.0)
+                    .speed(50.0)
+                    .suffix(" m"),
+            )
+            .on_hover_text("Objects this close to the field are cut out with it; logic further out is kept through links.");
+            ui.checkbox(&mut self.harvest_cfg.keep_ai_planes, "Keep AI planes");
+        });
+        shell::hint(
+            ui,
+            "The harvester watches the Missions folder for a new _gen.mission and files each airfield in the Airfields folder.",
+            false,
+        );
+        ui.add_space(12.0);
+        ui.label(
+            RichText::new(format!("Kept in {}", settings_path().display()))
+                .small()
+                .color(c::NEUTRAL_700),
+        );
+    }
+}
+
+/// One folder row: label, path, Browse…. Returns true when Browse picked a
+/// folder or the typed path was committed (focus left the field).
+fn folder_row(ui: &mut egui::Ui, label: &str, page: &str, value: &mut String) -> bool {
+    let mut changed = false;
+    ui.label(label).on_hover_text(format!("Used by {page}"));
+    let edit = ui.add(
+        egui::TextEdit::singleline(value)
+            .desired_width(480.0)
+            .min_size(egui::vec2(120.0, 28.0)),
+    );
+    if edit.lost_focus() {
+        changed = true;
+    }
+    if ui.button("Browse…").clicked() {
+        let start = super::settings::in_folder(dialog::FileDialog::new(), value);
+        if let Some(dir) = start.pick_folder() {
+            *value = dir.display().to_string();
+            changed = true;
+        }
+    }
+    let exists = Path::new(value.trim()).is_dir();
+    ui.end_row();
+    if !exists && !value.trim().is_empty() {
+        ui.label("");
+        ui.label(
+            RichText::new("Folder not found")
+                .small()
+                .color(c::WARN_TEXT),
+        );
+        ui.label("");
+        ui.end_row();
+    }
+    changed
+}

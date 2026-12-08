@@ -1,0 +1,2073 @@
+Group
+{
+  Name = "DPRK Forces - Static Truck Line";
+  Index = 10204;
+  Desc = "";
+  Group
+  {
+    Name = "Recc";
+    Index = 10205;
+    Desc = "";
+    Group
+    {
+      Name = "Destroyed";
+      Index = 10206;
+      Desc = "";
+      MCU_Deactivate
+      {
+        Index = 10207;
+        Name = "Trigger Deactivate";
+        Desc = "";
+        Targets = [10208];
+        Objects = [];
+        XPos = 138105.424;
+        YPos = 809.086;
+        ZPos = 323766.468;
+        XOri = 0;
+        YOri = 359.8387;
+        ZOri = 0;
+      }
+      
+
+      MCU_Counter
+      {
+        Index = 10209;
+        Name = "Trigger Counter";
+        Desc = "";
+        Targets = [10210,10211];
+        Objects = [];
+        XPos = 138459.625;
+        YPos = 713.638;
+        ZPos = 324535.130;
+        XOri = 0;
+        YOri = 359.8387;
+        ZOri = 0;
+        Counter = 8;
+        Dropcount = 0;
+      }
+      
+
+      MCU_Icon
+      {
+        Index = 10212;
+        Targets = [10213];
+        Objects = [];
+        XPos = 136290.843;
+        YPos = 346.750;
+        ZPos = 322108.455;
+        XOri = 0;
+        YOri = 359.8387;
+        ZOri = 0;
+        Enabled = 0;
+        LCName = 12976;
+        LCDesc = 12977;
+        IconId = 0;
+        RColor = 0;
+        GColor = 0;
+        BColor = 0;
+        LineType = 1;
+        Coalitions = [1, 2];
+      }
+      
+
+      MCU_Icon
+      {
+        Index = 10213;
+        Targets = [];
+        Objects = [];
+        XPos = 139616.301;
+        YPos = 515.249;
+        ZPos = 325436.799;
+        XOri = 0;
+        YOri = 359.8387;
+        ZOri = 0;
+        Enabled = 0;
+        LCName = 12978;
+        LCDesc = 12979;
+        IconId = 0;
+        RColor = 0;
+        GColor = 0;
+        BColor = 0;
+        LineType = 1;
+        Coalitions = [1, 2];
+      }
+      
+
+      MCU_Icon
+      {
+        Index = 10215;
+        Targets = [10216];
+        Objects = [];
+        XPos = 139616.171;
+        YPos = 347.530;
+        ZPos = 322099.096;
+        XOri = 0;
+        YOri = 359.8387;
+        ZOri = 0;
+        Enabled = 0;
+        LCName = 12980;
+        LCDesc = 12981;
+        IconId = 0;
+        RColor = 0;
+        GColor = 0;
+        BColor = 0;
+        LineType = 1;
+        Coalitions = [1, 2];
+      }
+      
+
+      MCU_Icon
+      {
+        Index = 10216;
+        Targets = [];
+        Objects = [];
+        XPos = 136300.255;
+        YPos = 357.602;
+        ZPos = 325452.306;
+        XOri = 0;
+        YOri = 359.8387;
+        ZOri = 0;
+        Enabled = 0;
+        LCName = 12982;
+        LCDesc = 12983;
+        IconId = 0;
+        RColor = 0;
+        GColor = 0;
+        BColor = 0;
+        LineType = 1;
+        Coalitions = [1, 2];
+      }
+      
+
+      MCU_Deactivate
+      {
+        Index = 10218;
+        Name = "Trigger Deactivate";
+        Desc = "";
+        Targets = [10219,10220,10221,10222];
+        Objects = [];
+        XPos = 138587.288;
+        YPos = 783.262;
+        ZPos = 324041.009;
+        XOri = 0;
+        YOri = 359.8387;
+        ZOri = 0;
+      }
+      
+
+      MCU_Timer
+      {
+        Index = 10211;
+        Name = "Trigger Timer";
+        Desc = "";
+        Targets = [10218];
+        Objects = [];
+        XPos = 138411.312;
+        YPos = 789.427;
+        ZPos = 324047.679;
+        XOri = 0;
+        YOri = 359.8387;
+        ZOri = 0;
+        Time = 60;
+        Random = 100;
+      }
+      
+
+      MCU_Timer
+      {
+        Index = 10210;
+        Name = "Trigger Timer";
+        Desc = "";
+        Targets = [10225];
+        Objects = [];
+        XPos = 138198.956;
+        YPos = 778.827;
+        ZPos = 324292.199;
+        XOri = 0;
+        YOri = 359.8387;
+        ZOri = 0;
+        Time = 120;
+        Random = 100;
+      }
+      
+
+      MCU_Activate
+      {
+        Index = 10225;
+        Name = "Trigger Activate";
+        Desc = "";
+        Targets = [10213,10212,10215,10216];
+        Objects = [];
+        XPos = 138202.713;
+        YPos = 708.561;
+        ZPos = 324529.933;
+        XOri = 0;
+        YOri = 359.8387;
+        ZOri = 0;
+      }
+      
+
+    }
+    
+
+    MCU_CheckZone
+    {
+      Index = 10208;
+      Name = "Trigger Recce Check Zone";
+      Desc = "";
+      Targets = [10228,10207,10229];
+      Objects = [];
+      XPos = 137920.805;
+      YPos = 838.285;
+      ZPos = 323779.892;
+      XOri = 0;
+      YOri = 358.4283;
+      ZOri = 0;
+      Zone = 1000;
+      Cylinder = 1;
+      Closer = 1;
+      PlaneCoalitions = [2];
+    }
+    
+
+    MCU_TR_MissionBegin
+    {
+      Index = 10230;
+      Name = "Translator Mission Begin";
+      Desc = "";
+      Targets = [10231];
+      Objects = [];
+      XPos = 138020.594;
+      YPos = 741.736;
+      ZPos = 323517.038;
+      XOri = 0;
+      YOri = 358.4283;
+      ZOri = 0;
+      Enabled = 1;
+    }
+    
+
+    MCU_Timer
+    {
+      Index = 10231;
+      Name = "Trigger Timer";
+      Desc = "";
+      Targets = [10208];
+      Objects = [];
+      XPos = 138020.769;
+      YPos = 772.370;
+      ZPos = 323653.073;
+      XOri = 0;
+      YOri = 358.4283;
+      ZOri = 0;
+      Time = 0;
+      Random = 100;
+    }
+    
+
+    MCU_Timer
+    {
+      Index = 10228;
+      Name = "Trigger Timer";
+      Desc = "";
+      Targets = [10234];
+      Objects = [];
+      XPos = 137797.799;
+      YPos = 763.034;
+      ZPos = 323872.602;
+      XOri = 0;
+      YOri = 359.8387;
+      ZOri = 0;
+      Time = 2;
+      Random = 100;
+    }
+    
+
+    MCU_Activate
+    {
+      Index = 10234;
+      Name = "Trigger Activate";
+      Desc = "";
+      Targets = [10222,10221,10220,10219];
+      Objects = [];
+      XPos = 137798.569;
+      YPos = 762.307;
+      ZPos = 324112.349;
+      XOri = 0;
+      YOri = 359.8387;
+      ZOri = 0;
+    }
+    
+
+    MCU_Icon
+    {
+      Index = 10220;
+      Targets = [10219];
+      Objects = [];
+      XPos = 138337.782;
+      YPos = 490.603;
+      ZPos = 322382.202;
+      XOri = 0;
+      YOri = 359.8387;
+      ZOri = 0;
+      Enabled = 0;
+      LCName = 12984;
+      LCDesc = 12985;
+      IconId = 0;
+      RColor = 150;
+      GColor = 0;
+      BColor = 0;
+      LineType = 3;
+      Coalitions = [1, 2];
+    }
+    
+
+    MCU_Icon
+    {
+      Index = 10219;
+      Targets = [10222];
+      Objects = [];
+      XPos = 139250.338;
+      YPos = 675.877;
+      ZPos = 324124.543;
+      XOri = 0;
+      YOri = 359.8387;
+      ZOri = 0;
+      Enabled = 0;
+      LCName = 12986;
+      LCDesc = 12987;
+      IconId = 0;
+      RColor = 150;
+      GColor = 0;
+      BColor = 0;
+      LineType = 3;
+      Coalitions = [1, 2];
+    }
+    
+
+    MCU_Icon
+    {
+      Index = 10222;
+      Targets = [10221];
+      Objects = [];
+      XPos = 137555.528;
+      YPos = 502.087;
+      ZPos = 325182.470;
+      XOri = 0;
+      YOri = 359.8387;
+      ZOri = 0;
+      Enabled = 0;
+      LCName = 12988;
+      LCDesc = 12989;
+      IconId = 0;
+      RColor = 150;
+      GColor = 0;
+      BColor = 0;
+      LineType = 3;
+      Coalitions = [1, 2];
+    }
+    
+
+    MCU_Icon
+    {
+      Index = 10221;
+      Targets = [10220];
+      Objects = [];
+      XPos = 136418.611;
+      YPos = 705.719;
+      ZPos = 323996.898;
+      XOri = 0;
+      YOri = 359.8387;
+      ZOri = 0;
+      Enabled = 0;
+      LCName = 12990;
+      LCDesc = 12991;
+      IconId = 0;
+      RColor = 150;
+      GColor = 0;
+      BColor = 0;
+      LineType = 3;
+      Coalitions = [1, 2];
+    }
+    
+
+    MCU_TR_Subtitle
+    {
+      Index = 10229;
+      Name = "Translator Subtitle";
+      Desc = "";
+      Targets = [];
+      Objects = [];
+      XPos = 137743.682;
+      YPos = 796.755;
+      ZPos = 323677.352;
+      XOri = 0;
+      YOri = 326.556;
+      ZOri = 0;
+      Enabled = 1;
+      SubtitleInfo
+      {
+        Duration = 20;
+        FontSize = 20;
+        HAlign = 1;
+        VAlign = 2;
+        RColor = 150;
+        GColor = 20;
+        BColor = 20;
+        LCText = 12992;
+      }
+      
+      Coalitions = [0, 1, 2];
+    }
+    
+
+  }
+  
+
+  Group
+  {
+    Name = "Logics";
+    Index = 10241;
+    Desc = "";
+    MCU_Timer
+    {
+      Index = 10242;
+      Name = "ORDERS";
+      Desc = "";
+      Targets = [10243];
+      Objects = [];
+      XPos = 137948.598;
+      YPos = 802.792;
+      ZPos = 323674.237;
+      XOri = 0;
+      YOri = 326.556;
+      ZOri = 0;
+      Time = 0;
+      Random = 100;
+    }
+    
+
+    MCU_CMD_AttackArea
+    {
+      Index = 10243;
+      Name = "command AttackArea";
+      Desc = "";
+      Targets = [];
+      Objects = [10245,10246,10247,10248,10249];
+      XPos = 137920.719;
+      YPos = 838.211;
+      ZPos = 323779.737;
+      XOri = 0;
+      YOri = 326.556;
+      ZOri = 0;
+      AttackGround = 0;
+      AttackAir = 1;
+      AttackGTargets = 0;
+      AttackArea = 3000;
+      Time = 600;
+      Priority = 1;
+    }
+    
+
+    MCU_CheckZone
+    {
+      Index = 10250;
+      Name = "Zone IN";
+      Desc = "";
+      Targets = [10251,10252,10253,10254,10242,10255];
+      Objects = [];
+      XPos = 137920.721;
+      YPos = 838.212;
+      ZPos = 323779.735;
+      XOri = 0;
+      YOri = 179.9517;
+      ZOri = 0;
+      Zone = 12000;
+      Cylinder = 1;
+      Closer = 1;
+      PlaneCoalitions = [2];
+    }
+    
+
+    MCU_Deactivate
+    {
+      Index = 10251;
+      Name = "Self-Deactivate";
+      Desc = "";
+      Targets = [10250];
+      Objects = [];
+      XPos = 137829.754;
+      YPos = 811.416;
+      ZPos = 323710.011;
+      XOri = 0;
+      YOri = 180.1131;
+      ZOri = 0;
+    }
+    
+
+    MCU_Deactivate
+    {
+      Index = 10257;
+      Name = "Self-Deactivate";
+      Desc = "";
+      Targets = [10258];
+      Objects = [];
+      XPos = 137839.280;
+      YPos = 791.533;
+      ZPos = 323878.296;
+      XOri = 0;
+      YOri = 180.1131;
+      ZOri = 0;
+    }
+    
+
+    MCU_Activate
+    {
+      Index = 10259;
+      Name = "Activate Zone IN";
+      Desc = "";
+      Targets = [10250];
+      Objects = [];
+      XPos = 137804.268;
+      YPos = 777.289;
+      ZPos = 323781.807;
+      XOri = 0;
+      YOri = 0.141095;
+      ZOri = 0;
+    }
+    
+
+    MCU_CheckZone
+    {
+      Index = 10258;
+      Name = "Zone OUT";
+      Desc = "";
+      Targets = [10257,10259,10261];
+      Objects = [];
+      XPos = 137920.717;
+      YPos = 838.211;
+      ZPos = 323779.739;
+      XOri = 0;
+      YOri = 180.113;
+      ZOri = 0;
+      Zone = 18000;
+      Cylinder = 1;
+      Closer = 0;
+      PlaneCoalitions = [2];
+    }
+    
+
+    MCU_Timer
+    {
+      Index = 10253;
+      Name = "PULSE OUT";
+      Desc = "";
+      Targets = [10258];
+      Objects = [];
+      XPos = 137918.806;
+      YPos = 827.611;
+      ZPos = 323904.999;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0;
+      Random = 100;
+    }
+    
+
+    MCU_Activate
+    {
+      Index = 10252;
+      Name = "Activate Zone OUT";
+      Desc = "";
+      Targets = [10258];
+      Objects = [];
+      XPos = 138006.301;
+      YPos = 868.291;
+      ZPos = 323876.619;
+      XOri = 0;
+      YOri = 0.141095;
+      ZOri = 0;
+    }
+    
+
+    MCU_Timer
+    {
+      Index = 10264;
+      Name = "ENABLE / PULSE IN";
+      Desc = "";
+      Targets = [10250];
+      Objects = [];
+      XPos = 138022.110;
+      YPos = 789.246;
+      ZPos = 323701.574;
+      XOri = 0;
+      YOri = 135.3309;
+      ZOri = 0;
+      Time = 5;
+      Random = 100;
+    }
+    
+
+    MCU_TR_MissionBegin
+    {
+      Index = 10265;
+      Name = "Translator Mission Begin";
+      Desc = "";
+      Targets = [10264];
+      Objects = [];
+      XPos = 138065.077;
+      YPos = 751.138;
+      ZPos = 323608.514;
+      XOri = 0;
+      YOri = 1.193487;
+      ZOri = 0;
+      Enabled = 1;
+    }
+    
+
+    MCU_Deactivate
+    {
+      Index = 10261;
+      Name = "Deactivate Units";
+      Desc = "";
+      Targets = [];
+      Objects = [10245,10247,10267,10248,10268,10269,10270,10271,10272,10273,10274,10275,10249,10246];
+      XPos = 138236.719;
+      YPos = 869.235;
+      ZPos = 323931.573;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+    
+
+    MCU_Activate
+    {
+      Index = 10254;
+      Name = "Activate Units";
+      Desc = "";
+      Targets = [];
+      Objects = [10248,10245,10247,10267,10268,10269,10270,10271,10272,10273,10274,10275,10249,10246];
+      XPos = 138288.012;
+      YPos = 849.064;
+      ZPos = 323773.809;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+    
+
+    MCU_TR_Subtitle
+    {
+      Index = 10255;
+      Name = "DEBUG";
+      Desc = "";
+      Targets = [];
+      Objects = [];
+      XPos = 137873.406;
+      YPos = 824.137;
+      ZPos = 323681.530;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Enabled = 1;
+      SubtitleInfo
+      {
+        Duration = 30;
+        FontSize = 20;
+        HAlign = 1;
+        VAlign = 2;
+        RColor = 255;
+        GColor = 255;
+        BColor = 255;
+        LCText = 12993;
+      }
+      
+      Coalitions = [0, 1, 2];
+    }
+    
+
+  }
+  
+
+  Vehicle
+  {
+    Name = "gaz67b";
+    Index = 10278;
+    LinkTrId = 10275;
+    XPos = 138028.163;
+    YPos = 870.363;
+    ZPos = 323883.841;
+    XOri = 352.9722;
+    YOri = 48.42776;
+    ZOri = 358.0005;
+    Script = "LuaScripts\WorldObjects\vehicles\gaz67b.txt";
+    Model = "graphics\vehicles\gaz67b\gaz67b.mgm";
+    Desc = "";
+    Country = 503;
+    NumberInFormation = 0;
+    Vulnerable = 1;
+    Engageable = 1;
+    LimitAmmo = 1;
+    AILevel = 2;
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    CoopStart = 0;
+    Spotter = -1;
+    BeaconChannel = 0;
+    Callsign = 0;
+    PayloadId = 0;
+    ModMask = 1;
+    Fuel = 1;
+    Callnum = 0;
+    Skin = "";
+    BotSkin = "";
+    RepairTimeMultiplier = 0;
+    RehealTimeMultiplier = 0;
+    RearmTimeMultiplier = 0;
+    RefuelTimeMultiplier = 0;
+    MaintenanceRadius = 10;
+    TCode = "";
+    TCodeColor = "";
+    TrailerAtStart = 1;
+    PinToTerrain = 1;
+  }
+  
+
+  MCU_TR_Entity
+  {
+    Index = 10275;
+    Name = "Vehicle entity";
+    Desc = "";
+    Targets = [];
+    Objects = [];
+    XPos = 138028.163;
+    YPos = 870.563;
+    ZPos = 323883.841;
+    XOri = 0;
+    YOri = 9.519794;
+    ZOri = 0;
+    Enabled = 0;
+    MisObjID = 10278;
+    OnEvents
+    {
+      OnEvent
+      {
+        Type = 12;
+        TarId = 10209;
+      }
+    }
+  }
+  
+
+  Vehicle
+  {
+    Name = "studebakerus6-fuel";
+    Index = 10280;
+    LinkTrId = 10274;
+    XPos = 137990.412;
+    YPos = 864.258;
+    ZPos = 323846.507;
+    XOri = 352.0651;
+    YOri = 37.25907;
+    ZOri = 13.4456;
+    Script = "LuaScripts\WorldObjects\vehicles\studebakerus6-refueler.txt";
+    Model = "graphics\vehicles\studebakerus6-refueler\studebakerus6-refueler.mgm";
+    Desc = "";
+    Country = 503;
+    NumberInFormation = 0;
+    Vulnerable = 1;
+    Engageable = 1;
+    LimitAmmo = 1;
+    AILevel = 2;
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    CoopStart = 0;
+    Spotter = -1;
+    BeaconChannel = 0;
+    Callsign = 0;
+    PayloadId = 0;
+    ModMask = 1;
+    Fuel = 1;
+    Callnum = 0;
+    Skin = "";
+    BotSkin = "";
+    RepairTimeMultiplier = 0;
+    RehealTimeMultiplier = 0;
+    RearmTimeMultiplier = 0;
+    RefuelTimeMultiplier = 0;
+    MaintenanceRadius = 10;
+    TCode = "";
+    TCodeColor = "";
+    TrailerAtStart = 1;
+    PinToTerrain = 1;
+  }
+  
+
+  MCU_TR_Entity
+  {
+    Index = 10274;
+    Name = "Vehicle entity";
+    Desc = "";
+    Targets = [];
+    Objects = [];
+    XPos = 137990.412;
+    YPos = 864.458;
+    ZPos = 323846.507;
+    XOri = 0;
+    YOri = 9.519794;
+    ZOri = 0;
+    Enabled = 0;
+    MisObjID = 10280;
+    OnEvents
+    {
+      OnEvent
+      {
+        Type = 12;
+        TarId = 10209;
+      }
+    }
+  }
+  
+
+  Vehicle
+  {
+    Name = "studebakerus6-bm13";
+    Index = 10282;
+    LinkTrId = 10272;
+    XPos = 137937.099;
+    YPos = 845.898;
+    ZPos = 323795.491;
+    XOri = 356.4003;
+    YOri = 43.31616;
+    ZOri = 19.43821;
+    Script = "LuaScripts\WorldObjects\vehicles\studebakerus6-bm13.txt";
+    Model = "graphics\vehicles\studebakerus6-bm13\studebakerus6-bm13.mgm";
+    Desc = "";
+    Country = 503;
+    NumberInFormation = 0;
+    Vulnerable = 1;
+    Engageable = 1;
+    LimitAmmo = 1;
+    AILevel = 2;
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    CoopStart = 0;
+    Spotter = -1;
+    BeaconChannel = 0;
+    Callsign = 0;
+    PayloadId = 0;
+    ModMask = 1;
+    Fuel = 1;
+    Callnum = 0;
+    Skin = "";
+    BotSkin = "";
+    RepairTimeMultiplier = 0;
+    RehealTimeMultiplier = 0;
+    RearmTimeMultiplier = 0;
+    RefuelTimeMultiplier = 0;
+    MaintenanceRadius = 10;
+    TCode = "";
+    TCodeColor = "";
+    TrailerAtStart = 1;
+    PinToTerrain = 1;
+  }
+  
+
+  MCU_TR_Entity
+  {
+    Index = 10272;
+    Name = "Vehicle entity";
+    Desc = "";
+    Targets = [];
+    Objects = [];
+    XPos = 137937.099;
+    YPos = 846.098;
+    ZPos = 323795.491;
+    XOri = 0;
+    YOri = 9.519794;
+    ZOri = 0;
+    Enabled = 0;
+    MisObjID = 10282;
+    OnEvents
+    {
+      OnEvent
+      {
+        Type = 12;
+        TarId = 10209;
+      }
+    }
+  }
+  
+
+  Vehicle
+  {
+    Name = "studebakerus6-bm13";
+    Index = 10284;
+    LinkTrId = 10269;
+    XPos = 137869.125;
+    YPos = 842.740;
+    ZPos = 323688.754;
+    XOri = 7.579056;
+    YOri = 51.81317;
+    ZOri = 359.9021;
+    Script = "LuaScripts\WorldObjects\vehicles\studebakerus6-bm13.txt";
+    Model = "graphics\vehicles\studebakerus6-bm13\studebakerus6-bm13.mgm";
+    Desc = "";
+    Country = 503;
+    NumberInFormation = 0;
+    Vulnerable = 1;
+    Engageable = 1;
+    LimitAmmo = 1;
+    AILevel = 2;
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    CoopStart = 0;
+    Spotter = -1;
+    BeaconChannel = 0;
+    Callsign = 0;
+    PayloadId = 0;
+    ModMask = 1;
+    Fuel = 1;
+    Callnum = 0;
+    Skin = "";
+    BotSkin = "";
+    RepairTimeMultiplier = 0;
+    RehealTimeMultiplier = 0;
+    RearmTimeMultiplier = 0;
+    RefuelTimeMultiplier = 0;
+    MaintenanceRadius = 10;
+    TCode = "";
+    TCodeColor = "";
+    TrailerAtStart = 1;
+    PinToTerrain = 1;
+  }
+  
+
+  MCU_TR_Entity
+  {
+    Index = 10269;
+    Name = "Vehicle entity";
+    Desc = "";
+    Targets = [];
+    Objects = [];
+    XPos = 137869.125;
+    YPos = 842.940;
+    ZPos = 323688.754;
+    XOri = 0;
+    YOri = 9.519794;
+    ZOri = 0;
+    Enabled = 0;
+    MisObjID = 10284;
+    OnEvents
+    {
+      OnEvent
+      {
+        Type = 12;
+        TarId = 10209;
+      }
+    }
+  }
+  
+
+  Vehicle
+  {
+    Name = "studebakerus6";
+    Index = 10286;
+    LinkTrId = 10270;
+    XPos = 137898.074;
+    YPos = 842.740;
+    ZPos = 323731.062;
+    XOri = 8.542119;
+    YOri = 52.93267;
+    ZOri = 17.40499;
+    Script = "LuaScripts\WorldObjects\vehicles\studebakerus6.txt";
+    Model = "graphics\vehicles\studebakerus6\studebakerus6.mgm";
+    Desc = "";
+    Country = 503;
+    NumberInFormation = 0;
+    Vulnerable = 1;
+    Engageable = 1;
+    LimitAmmo = 1;
+    AILevel = 2;
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    CoopStart = 0;
+    Spotter = -1;
+    BeaconChannel = 0;
+    Callsign = 0;
+    PayloadId = 0;
+    ModMask = 1;
+    Fuel = 1;
+    Callnum = 0;
+    Skin = "";
+    BotSkin = "";
+    RepairTimeMultiplier = 0;
+    RehealTimeMultiplier = 0;
+    RearmTimeMultiplier = 0;
+    RefuelTimeMultiplier = 0;
+    MaintenanceRadius = 10;
+    TCode = "";
+    TCodeColor = "";
+    TrailerAtStart = 1;
+    PinToTerrain = 1;
+  }
+  
+
+  MCU_TR_Entity
+  {
+    Index = 10270;
+    Name = "Vehicle entity";
+    Desc = "";
+    Targets = [];
+    Objects = [];
+    XPos = 137898.074;
+    YPos = 842.940;
+    ZPos = 323731.062;
+    XOri = 0;
+    YOri = 9.519794;
+    ZOri = 0;
+    Enabled = 0;
+    MisObjID = 10286;
+    OnEvents
+    {
+      OnEvent
+      {
+        Type = 12;
+        TarId = 10209;
+      }
+    }
+  }
+  
+
+  Vehicle
+  {
+    Name = "gaz63";
+    Index = 10288;
+    LinkTrId = 10271;
+    XPos = 137912.428;
+    YPos = 842.740;
+    ZPos = 323761.610;
+    XOri = 4.751318;
+    YOri = 57.25846;
+    ZOri = 16.32572;
+    Script = "LuaScripts\WorldObjects\vehicles\gaz63.txt";
+    Model = "graphics\vehicles\gaz63\gaz63.mgm";
+    Desc = "";
+    Country = 503;
+    NumberInFormation = 0;
+    Vulnerable = 1;
+    Engageable = 1;
+    LimitAmmo = 1;
+    AILevel = 2;
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    CoopStart = 0;
+    Spotter = -1;
+    BeaconChannel = 0;
+    Callsign = 0;
+    PayloadId = 0;
+    ModMask = 1;
+    Fuel = 1;
+    Callnum = 0;
+    Skin = "";
+    BotSkin = "";
+    RepairTimeMultiplier = 0;
+    RehealTimeMultiplier = 0;
+    RearmTimeMultiplier = 0;
+    RefuelTimeMultiplier = 0;
+    MaintenanceRadius = 10;
+    TCode = "";
+    TCodeColor = "";
+    Trailers
+    {
+      "luascripts\worldobjects\vehicles\trailers\iapz735-trailer.txt";
+    }
+    TrailerAtStart = 1;
+    PinToTerrain = 1;
+  }
+  
+
+  MCU_TR_Entity
+  {
+    Index = 10271;
+    Name = "Vehicle entity";
+    Desc = "";
+    Targets = [];
+    Objects = [];
+    XPos = 137912.428;
+    YPos = 842.940;
+    ZPos = 323761.610;
+    XOri = 0;
+    YOri = 9.519794;
+    ZOri = 0;
+    Enabled = 0;
+    MisObjID = 10288;
+    OnEvents
+    {
+      OnEvent
+      {
+        Type = 12;
+        TarId = 10209;
+      }
+    }
+  }
+  
+
+  Vehicle
+  {
+    Name = "gaz63";
+    Index = 10290;
+    LinkTrId = 10273;
+    XPos = 137945.582;
+    YPos = 852.446;
+    ZPos = 323814.728;
+    XOri = 4.060019;
+    YOri = 51.49644;
+    ZOri = 21.62755;
+    Script = "LuaScripts\WorldObjects\vehicles\gaz63.txt";
+    Model = "graphics\vehicles\gaz63\gaz63.mgm";
+    Desc = "";
+    Country = 503;
+    NumberInFormation = 0;
+    Vulnerable = 1;
+    Engageable = 1;
+    LimitAmmo = 1;
+    AILevel = 2;
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    CoopStart = 0;
+    Spotter = -1;
+    BeaconChannel = 0;
+    Callsign = 0;
+    PayloadId = 0;
+    ModMask = 1;
+    Fuel = 1;
+    Callnum = 0;
+    Skin = "";
+    BotSkin = "";
+    RepairTimeMultiplier = 0;
+    RehealTimeMultiplier = 0;
+    RearmTimeMultiplier = 0;
+    RefuelTimeMultiplier = 0;
+    MaintenanceRadius = 10;
+    TCode = "%20%20%20%20";
+    TCodeColor = "1111";
+    Trailers
+    {
+      "luascripts\worldobjects\vehicles\trailers\61k-trailer.txt";
+    }
+    TrailerAtStart = 1;
+    PinToTerrain = 1;
+  }
+  
+
+  MCU_TR_Entity
+  {
+    Index = 10273;
+    Name = "Vehicle entity";
+    Desc = "";
+    Targets = [];
+    Objects = [];
+    XPos = 137945.582;
+    YPos = 852.646;
+    ZPos = 323814.728;
+    XOri = 0;
+    YOri = 9.519794;
+    ZOri = 0;
+    Enabled = 0;
+    MisObjID = 10290;
+    OnEvents
+    {
+      OnEvent
+      {
+        Type = 12;
+        TarId = 10209;
+      }
+    }
+  }
+  
+
+  Vehicle
+  {
+    Name = "gaz63";
+    Index = 10292;
+    LinkTrId = 10268;
+    XPos = 137856.775;
+    YPos = 842.740;
+    ZPos = 323672.670;
+    XOri = 5.285775;
+    YOri = 45.18426;
+    ZOri = 356.2774;
+    Script = "LuaScripts\WorldObjects\vehicles\gaz63.txt";
+    Model = "graphics\vehicles\gaz63\gaz63.mgm";
+    Desc = "";
+    Country = 503;
+    NumberInFormation = 0;
+    Vulnerable = 1;
+    Engageable = 1;
+    LimitAmmo = 1;
+    AILevel = 2;
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    CoopStart = 0;
+    Spotter = -1;
+    BeaconChannel = 0;
+    Callsign = 0;
+    PayloadId = 0;
+    ModMask = 1;
+    Fuel = 1;
+    Callnum = 0;
+    Skin = "";
+    BotSkin = "";
+    RepairTimeMultiplier = 0;
+    RehealTimeMultiplier = 0;
+    RearmTimeMultiplier = 0;
+    RefuelTimeMultiplier = 0;
+    MaintenanceRadius = 10;
+    TCode = "%20%20%20%20";
+    TCodeColor = "1111";
+    Trailers
+    {
+      "luascripts\worldobjects\vehicles\trailers\zpuvz53-trailer.txt";
+    }
+    TrailerAtStart = 1;
+    PinToTerrain = 1;
+  }
+  
+
+  MCU_TR_Entity
+  {
+    Index = 10268;
+    Name = "Vehicle entity";
+    Desc = "";
+    Targets = [];
+    Objects = [];
+    XPos = 137856.775;
+    YPos = 842.940;
+    ZPos = 323672.670;
+    XOri = 0;
+    YOri = 9.519794;
+    ZOri = 0;
+    Enabled = 0;
+    MisObjID = 10292;
+    OnEvents
+    {
+      OnEvent
+      {
+        Type = 12;
+        TarId = 10209;
+      }
+    }
+  }
+  
+
+  Vehicle
+  {
+    Name = "gaz55";
+    Index = 10294;
+    LinkTrId = 10267;
+    XPos = 137844.110;
+    YPos = 842.740;
+    ZPos = 323655.449;
+    XOri = 15.53752;
+    YOri = 51.53836;
+    ZOri = 355.8876;
+    Script = "LuaScripts\WorldObjects\vehicles\gaz55.txt";
+    Model = "graphics\vehicles\gaz55\gaz55.mgm";
+    Desc = "";
+    Country = 503;
+    NumberInFormation = 0;
+    Vulnerable = 1;
+    Engageable = 1;
+    LimitAmmo = 1;
+    AILevel = 2;
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    CoopStart = 0;
+    Spotter = -1;
+    BeaconChannel = 0;
+    Callsign = 0;
+    PayloadId = 0;
+    ModMask = 1;
+    Fuel = 1;
+    Callnum = 0;
+    Skin = "";
+    BotSkin = "";
+    RepairTimeMultiplier = 0;
+    RehealTimeMultiplier = 0;
+    RearmTimeMultiplier = 0;
+    RefuelTimeMultiplier = 0;
+    MaintenanceRadius = 10;
+    TCode = "%20%20%20%20";
+    TCodeColor = "1111";
+    Trailers
+    {
+      "luascripts\worldobjects\vehicles\trailers\gaz704-trailer.txt";
+    }
+    TrailerAtStart = 1;
+    PinToTerrain = 1;
+  }
+  
+
+  MCU_TR_Entity
+  {
+    Index = 10267;
+    Name = "Vehicle entity";
+    Desc = "";
+    Targets = [];
+    Objects = [];
+    XPos = 137844.110;
+    YPos = 842.940;
+    ZPos = 323655.449;
+    XOri = 0;
+    YOri = 9.519794;
+    ZOri = 0;
+    Enabled = 0;
+    MisObjID = 10294;
+    OnEvents
+    {
+      OnEvent
+      {
+        Type = 12;
+        TarId = 10209;
+      }
+    }
+  }
+  
+
+  Vehicle
+  {
+    Name = "Troops";
+    Index = 10296;
+    LinkTrId = 10246;
+    XPos = 138007.803;
+    YPos = 866.367;
+    ZPos = 323864.059;
+    XOri = 5.498178;
+    YOri = 261.1418;
+    ZOri = 357.1697;
+    Script = "LuaScripts\WorldObjects\vehicles\squad-rifle-1950-dprk.txt";
+    Model = "graphics\vehicles\infantry\squad-rifle-1950-dprk.mgm";
+    Desc = "";
+    Country = 503;
+    NumberInFormation = 0;
+    Vulnerable = 1;
+    Engageable = 1;
+    LimitAmmo = 1;
+    AILevel = 2;
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    CoopStart = 0;
+    Spotter = -1;
+    BeaconChannel = 0;
+    Callsign = 0;
+    PayloadId = 0;
+    ModMask = 1;
+    Fuel = 1;
+    Callnum = 0;
+    Skin = "";
+    BotSkin = "";
+    RepairTimeMultiplier = 0;
+    RehealTimeMultiplier = 0;
+    RearmTimeMultiplier = 0;
+    RefuelTimeMultiplier = 0;
+    MaintenanceRadius = 10;
+    TCode = "";
+    TCodeColor = "";
+    TrailerAtStart = 1;
+    PinToTerrain = 1;
+  }
+  
+
+  MCU_TR_Entity
+  {
+    Index = 10246;
+    Name = "Vehicle entity";
+    Desc = "";
+    Targets = [];
+    Objects = [];
+    XPos = 138007.803;
+    YPos = 866.567;
+    ZPos = 323864.059;
+    XOri = 0;
+    YOri = 9.519794;
+    ZOri = 0;
+    Enabled = 0;
+    MisObjID = 10296;
+    OnEvents
+    {
+      OnEvent
+      {
+        Type = 12;
+        TarId = 10209;
+      }
+    }
+  }
+  
+
+  Vehicle
+  {
+    Name = "Troops";
+    Index = 10298;
+    LinkTrId = 10247;
+    XPos = 137881.905;
+    YPos = 842.740;
+    ZPos = 323706.856;
+    XOri = 5.913598;
+    YOri = 257.6881;
+    ZOri = 4.790266;
+    Script = "LuaScripts\WorldObjects\vehicles\squad-rifle-1950-dprk.txt";
+    Model = "graphics\vehicles\infantry\squad-rifle-1950-dprk.mgm";
+    Desc = "";
+    Country = 503;
+    NumberInFormation = 0;
+    Vulnerable = 1;
+    Engageable = 1;
+    LimitAmmo = 1;
+    AILevel = 2;
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    CoopStart = 0;
+    Spotter = -1;
+    BeaconChannel = 0;
+    Callsign = 0;
+    PayloadId = 0;
+    ModMask = 1;
+    Fuel = 1;
+    Callnum = 0;
+    Skin = "";
+    BotSkin = "";
+    RepairTimeMultiplier = 0;
+    RehealTimeMultiplier = 0;
+    RearmTimeMultiplier = 0;
+    RefuelTimeMultiplier = 0;
+    MaintenanceRadius = 10;
+    TCode = "";
+    TCodeColor = "";
+    TrailerAtStart = 1;
+    PinToTerrain = 1;
+  }
+  
+
+  MCU_TR_Entity
+  {
+    Index = 10247;
+    Name = "Vehicle entity";
+    Desc = "";
+    Targets = [];
+    Objects = [];
+    XPos = 137881.905;
+    YPos = 842.940;
+    ZPos = 323706.856;
+    XOri = 0;
+    YOri = 9.519794;
+    ZOri = 0;
+    Enabled = 0;
+    MisObjID = 10298;
+    OnEvents
+    {
+      OnEvent
+      {
+        Type = 12;
+        TarId = 10209;
+      }
+    }
+  }
+  
+
+  Vehicle
+  {
+    Name = "AAA";
+    Index = 10300;
+    LinkTrId = 10245;
+    XPos = 137759.625;
+    YPos = 842.740;
+    ZPos = 323609.380;
+    XOri = 355.0043;
+    YOri = 257.6881;
+    ZOri = 359.7942;
+    Script = "LuaScripts\WorldObjects\fixedobjects\zpuvz53.txt";
+    Model = "graphics\fixedobjects\zpuvz53\zpuvz53.mgm";
+    Desc = "";
+    Country = 503;
+    NumberInFormation = 0;
+    Vulnerable = 1;
+    Engageable = 1;
+    LimitAmmo = 1;
+    AILevel = 2;
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    CoopStart = 0;
+    Spotter = -1;
+    BeaconChannel = 0;
+    Callsign = 0;
+    PayloadId = 0;
+    ModMask = 1;
+    Fuel = 1;
+    Callnum = 0;
+    Skin = "";
+    BotSkin = "";
+    RepairTimeMultiplier = 0;
+    RehealTimeMultiplier = 0;
+    RearmTimeMultiplier = 0;
+    RefuelTimeMultiplier = 0;
+    MaintenanceRadius = 10;
+    TCode = "";
+    TCodeColor = "";
+    TrailerAtStart = 1;
+    PinToTerrain = 1;
+  }
+  
+
+  MCU_TR_Entity
+  {
+    Index = 10245;
+    Name = "Vehicle entity";
+    Desc = "";
+    Targets = [];
+    Objects = [];
+    XPos = 137759.625;
+    YPos = 842.940;
+    ZPos = 323609.380;
+    XOri = 0;
+    YOri = 9.519794;
+    ZOri = 0;
+    Enabled = 0;
+    MisObjID = 10300;
+    OnEvents
+    {
+      OnEvent
+      {
+        Type = 12;
+        TarId = 10209;
+      }
+    }
+  }
+  
+
+  Vehicle
+  {
+    Name = "AAA";
+    Index = 10302;
+    LinkTrId = 10249;
+    XPos = 138100.652;
+    YPos = 894.107;
+    ZPos = 323978.859;
+    XOri = 356.2535;
+    YOri = 57.62315;
+    ZOri = 2.631432;
+    Script = "LuaScripts\WorldObjects\fixedobjects\dshk-aa.txt";
+    Model = "graphics\fixedobjects\dshk\dshk-aa.mgm";
+    Desc = "";
+    Country = 503;
+    NumberInFormation = 0;
+    Vulnerable = 1;
+    Engageable = 1;
+    LimitAmmo = 1;
+    AILevel = 2;
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    CoopStart = 0;
+    Spotter = -1;
+    BeaconChannel = 0;
+    Callsign = 0;
+    PayloadId = 0;
+    ModMask = 1;
+    Fuel = 1;
+    Callnum = 0;
+    Skin = "";
+    BotSkin = "";
+    RepairTimeMultiplier = 0;
+    RehealTimeMultiplier = 0;
+    RearmTimeMultiplier = 0;
+    RefuelTimeMultiplier = 0;
+    MaintenanceRadius = 10;
+    TCode = "";
+    TCodeColor = "";
+    TrailerAtStart = 1;
+    PinToTerrain = 1;
+  }
+  
+
+  MCU_TR_Entity
+  {
+    Index = 10249;
+    Name = "AAA entity";
+    Desc = "";
+    Targets = [];
+    Objects = [];
+    XPos = 138100.652;
+    YPos = 894.307;
+    ZPos = 323978.859;
+    XOri = 0;
+    YOri = 9.519794;
+    ZOri = 0;
+    Enabled = 0;
+    MisObjID = 10302;
+    OnEvents
+    {
+      OnEvent
+      {
+        Type = 12;
+        TarId = 10209;
+      }
+    }
+  }
+  
+
+  Vehicle
+  {
+    Name = "AAA";
+    Index = 10304;
+    LinkTrId = 10248;
+    XPos = 137852.273;
+    YPos = 842.740;
+    ZPos = 323816.602;
+    XOri = 355.0711;
+    YOri = 275.9825;
+    ZOri = 0.841254;
+    Script = "LuaScripts\WorldObjects\fixedobjects\boforsl60.txt";
+    Model = "graphics\fixedobjects\boforsl60\boforsl60.mgm";
+    Desc = "";
+    Country = 503;
+    NumberInFormation = 0;
+    Vulnerable = 1;
+    Engageable = 1;
+    LimitAmmo = 1;
+    AILevel = 2;
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    CoopStart = 0;
+    Spotter = -1;
+    BeaconChannel = 0;
+    Callsign = 0;
+    PayloadId = 0;
+    ModMask = 1;
+    Fuel = 1;
+    Callnum = 0;
+    Skin = "";
+    BotSkin = "";
+    RepairTimeMultiplier = 0;
+    RehealTimeMultiplier = 0;
+    RearmTimeMultiplier = 0;
+    RefuelTimeMultiplier = 0;
+    MaintenanceRadius = 10;
+    TCode = "";
+    TCodeColor = "";
+    TrailerAtStart = 1;
+    PinToTerrain = 1;
+  }
+  
+
+  MCU_TR_Entity
+  {
+    Index = 10248;
+    Name = "AAA entity";
+    Desc = "";
+    Targets = [];
+    Objects = [];
+    XPos = 137852.273;
+    YPos = 842.940;
+    ZPos = 323816.602;
+    XOri = 0;
+    YOri = 9.519794;
+    ZOri = 0;
+    Enabled = 0;
+    MisObjID = 10304;
+    OnEvents
+    {
+      OnEvent
+      {
+        Type = 12;
+        TarId = 10209;
+      }
+    }
+  }
+  
+
+  Block
+  {
+    Name = "Block";
+    Index = 10306;
+    LinkTrId = 0;
+    XPos = 137877.575;
+    YPos = 3.937;
+    ZPos = 323709.103;
+    XOri = 0;
+    YOri = 150.198;
+    ZOri = 0;
+    Model = "graphics\blocks\mil_ammoboxes_01.mgm";
+    Script = "LuaScripts\WorldObjects\Blocks\mil_ammoboxes_01.txt";
+    Country = 503;
+    Desc = "";
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    PinToTerrain = 1;
+    Flags = 0;
+  }
+  
+
+  Block
+  {
+    Name = "Block";
+    Index = 10307;
+    LinkTrId = 0;
+    XPos = 137757.330;
+    YPos = 3.937;
+    ZPos = 323607.422;
+    XOri = 0;
+    YOri = 145.8922;
+    ZOri = 0;
+    Model = "graphics\blocks\mil_ammoboxes_02.mgm";
+    Script = "LuaScripts\WorldObjects\Blocks\mil_ammoboxes_02.txt";
+    Country = 503;
+    Desc = "";
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    PinToTerrain = 1;
+    Flags = 0;
+  }
+  
+
+  Block
+  {
+    Name = "Block";
+    Index = 10308;
+    LinkTrId = 0;
+    XPos = 137953.625;
+    YPos = 3.937;
+    ZPos = 323821.479;
+    XOri = 0;
+    YOri = 93.67345;
+    ZOri = 0;
+    Model = "graphics\blocks\mil_boxes_01.mgm";
+    Script = "LuaScripts\WorldObjects\Blocks\mil_boxes_01.txt";
+    Country = 503;
+    Desc = "";
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    PinToTerrain = 1;
+    Flags = 0;
+  }
+  
+
+  Block
+  {
+    Name = "Block";
+    Index = 10309;
+    LinkTrId = 0;
+    XPos = 137847.125;
+    YPos = 3.937;
+    ZPos = 323670.471;
+    XOri = 0;
+    YOri = 144.7629;
+    ZOri = 0;
+    Model = "graphics\blocks\mil_boxes_02.mgm";
+    Script = "LuaScripts\WorldObjects\Blocks\mil_boxes_02.txt";
+    Country = 503;
+    Desc = "";
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    PinToTerrain = 1;
+    Flags = 0;
+  }
+  
+
+  Block
+  {
+    Name = "Block";
+    Index = 10310;
+    LinkTrId = 0;
+    XPos = 137829.740;
+    YPos = 3.937;
+    ZPos = 323641.783;
+    XOri = 0;
+    YOri = 145.8562;
+    ZOri = 0;
+    Model = "graphics\blocks\mil_boxes_04.mgm";
+    Script = "LuaScripts\WorldObjects\Blocks\mil_boxes_04.txt";
+    Country = 503;
+    Desc = "";
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    PinToTerrain = 1;
+    Flags = 0;
+  }
+  
+
+  Block
+  {
+    Name = "Block";
+    Index = 10311;
+    LinkTrId = 0;
+    XPos = 137910.149;
+    YPos = 3.937;
+    ZPos = 323749.387;
+    XOri = 0;
+    YOri = 148.6801;
+    ZOri = 0;
+    Model = "graphics\blocks\mil_ammoboxes_01.mgm";
+    Script = "LuaScripts\WorldObjects\Blocks\mil_ammoboxes_01.txt";
+    Country = 503;
+    Desc = "";
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    PinToTerrain = 1;
+    Flags = 0;
+  }
+  
+
+  Block
+  {
+    Name = "Block";
+    Index = 10312;
+    LinkTrId = 0;
+    XPos = 138003.749;
+    YPos = 3.937;
+    ZPos = 323866.423;
+    XOri = 0;
+    YOri = 139.9501;
+    ZOri = 0;
+    Model = "graphics\blocks\mil_ammoboxes_02.mgm";
+    Script = "LuaScripts\WorldObjects\Blocks\mil_ammoboxes_02.txt";
+    Country = 503;
+    Desc = "";
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    PinToTerrain = 1;
+    Flags = 0;
+  }
+  
+
+  Block
+  {
+    Name = "Block";
+    Index = 10313;
+    LinkTrId = 0;
+    XPos = 138021.188;
+    YPos = 3.937;
+    ZPos = 323882.075;
+    XOri = 0;
+    YOri = 131.5066;
+    ZOri = 0;
+    Model = "graphics\blocks\mil_boxes_01.mgm";
+    Script = "LuaScripts\WorldObjects\Blocks\mil_boxes_01.txt";
+    Country = 503;
+    Desc = "";
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    PinToTerrain = 1;
+    Flags = 0;
+  }
+  
+
+  Block
+  {
+    Name = "Block";
+    Index = 10314;
+    LinkTrId = 0;
+    XPos = 137922.722;
+    YPos = 3.937;
+    ZPos = 323793.097;
+    XOri = 0;
+    YOri = 133.8067;
+    ZOri = 0;
+    Model = "graphics\blocks\mil_boxes_02.mgm";
+    Script = "LuaScripts\WorldObjects\Blocks\mil_boxes_02.txt";
+    Country = 503;
+    Desc = "";
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    PinToTerrain = 1;
+    Flags = 0;
+  }
+  
+
+  Block
+  {
+    Name = "Block";
+    Index = 10315;
+    LinkTrId = 0;
+    XPos = 137969.616;
+    YPos = 3.937;
+    ZPos = 323832.402;
+    XOri = 0;
+    YOri = 138.3427;
+    ZOri = 0;
+    Model = "graphics\blocks\mil_boxes_04.mgm";
+    Script = "LuaScripts\WorldObjects\Blocks\mil_boxes_04.txt";
+    Country = 503;
+    Desc = "";
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    PinToTerrain = 1;
+    Flags = 0;
+  }
+  
+
+  Block
+  {
+    Name = "Block";
+    Index = 10316;
+    LinkTrId = 0;
+    XPos = 137898.318;
+    YPos = 3.937;
+    ZPos = 323744.953;
+    XOri = 0;
+    YOri = 325.6034;
+    ZOri = 0;
+    Model = "graphics\blocks\mil_ammoboxes_01.mgm";
+    Script = "LuaScripts\WorldObjects\Blocks\mil_ammoboxes_01.txt";
+    Country = 503;
+    Desc = "";
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    PinToTerrain = 1;
+    Flags = 0;
+  }
+  
+
+  Block
+  {
+    Name = "Block";
+    Index = 10317;
+    LinkTrId = 0;
+    XPos = 137856.800;
+    YPos = 3.937;
+    ZPos = 323814.046;
+    XOri = 0;
+    YOri = 326.3117;
+    ZOri = 0;
+    Model = "graphics\blocks\mil_ammoboxes_02.mgm";
+    Script = "LuaScripts\WorldObjects\Blocks\mil_ammoboxes_02.txt";
+    Country = 503;
+    Desc = "";
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    PinToTerrain = 1;
+    Flags = 0;
+  }
+  
+
+  Block
+  {
+    Name = "Block";
+    Index = 10318;
+    LinkTrId = 0;
+    XPos = 137911.298;
+    YPos = 3.937;
+    ZPos = 323772.951;
+    XOri = 0;
+    YOri = 325.1152;
+    ZOri = 0;
+    Model = "graphics\blocks\mil_boxes_01.mgm";
+    Script = "LuaScripts\WorldObjects\Blocks\mil_boxes_01.txt";
+    Country = 503;
+    Desc = "";
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    PinToTerrain = 1;
+    Flags = 0;
+  }
+  
+
+  Block
+  {
+    Name = "Block";
+    Index = 10319;
+    LinkTrId = 0;
+    XPos = 137887.952;
+    YPos = 3.937;
+    ZPos = 323734.145;
+    XOri = 0;
+    YOri = 320.1683;
+    ZOri = 0;
+    Model = "graphics\blocks\mil_boxes_02.mgm";
+    Script = "LuaScripts\WorldObjects\Blocks\mil_boxes_02.txt";
+    Country = 503;
+    Desc = "";
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    PinToTerrain = 1;
+    Flags = 0;
+  }
+  
+
+  Block
+  {
+    Name = "Block";
+    Index = 10320;
+    LinkTrId = 0;
+    XPos = 137880.340;
+    YPos = 3.937;
+    ZPos = 323687.045;
+    XOri = 0;
+    YOri = 323.2889;
+    ZOri = 0;
+    Model = "graphics\blocks\mil_boxes_04.mgm";
+    Script = "LuaScripts\WorldObjects\Blocks\mil_boxes_04.txt";
+    Country = 503;
+    Desc = "";
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    PinToTerrain = 1;
+    Flags = 0;
+  }
+  
+
+  Block
+  {
+    Name = "Block";
+    Index = 10321;
+    LinkTrId = 0;
+    XPos = 138099.204;
+    YPos = 3.937;
+    ZPos = 323978.431;
+    XOri = 0;
+    YOri = 145.8922;
+    ZOri = 0;
+    Model = "graphics\blocks\mil_ammoboxes_02.mgm";
+    Script = "LuaScripts\WorldObjects\Blocks\mil_ammoboxes_02.txt";
+    Country = 503;
+    Desc = "";
+    DamageReport = 50;
+    DamageThreshold = 1;
+    DeleteAfterDeath = 1;
+    PinToTerrain = 1;
+    Flags = 0;
+  }
+  
+
+}
+

@@ -45,7 +45,7 @@
 /// Unrecognized keys are stored as string properties and never cause a parse
 /// failure. MCU link arrays (`Targets`, `Objects`) and `Index` are lifted into
 /// dedicated fields so the duplication engine can reallocate and reconnect them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Il2Entity {
     pub block_type: String,
     pub index: Option<i32>,

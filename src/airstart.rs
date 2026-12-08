@@ -13,6 +13,8 @@
 //! * `fn field_group` — one field as a `Group`
 //! * `fn combined_group` — several fields in one `Group`
 //! * `fn read_mission` / `fn is_air_start_group` / `fn merge_bank`
+//! * `fn player_blocks` / `fn add_player_on_field` / `fn strip_player` — the
+//!   single player start: one extra `Plane`, active, `AILevel` 0 (Player)
 //! * `COUNTRY_NATO` (601) / `COUNTRY_DPRK` (502)
 //!
 //! ## Used by
@@ -55,6 +57,10 @@ pub struct AirStartPlane {
     /// Editor `Name`. Empty means the automatic start-and-load name
     /// (`In air - Strike 2`, `At ramp - Long range`). A typed value is kept.
     pub name: String,
+    /// Single player start. The list entry is written as before, and one more
+    /// `Plane` of this type goes next to the field: active at mission start,
+    /// `AILevel` 0, flown by the player. The UI keeps one in the whole mission.
+    pub single_player: bool,
 }
 
 /// One fake field in the bank. `nato` is the coalition; `heading_deg` is `YOri`.
@@ -120,6 +126,7 @@ pub fn default_plane(type_id: &str) -> AirStartPlane {
         number: -1,
         parking_snap: false,
         name: String::new(),
+        single_player: false,
     }
 }
 
@@ -159,7 +166,7 @@ pub fn apply_type(plane: &mut AirStartPlane, type_id: &str) {
 pub fn field_group(field: &AirStartField, x: f64, z: f64, y: f64) -> Il2Entity {
     let mut next = 1i32;
     let mut root = named_group(&field.name, &mut next);
-    append_field(&mut root, field, x, y, z, &mut next);
+    append_field(&mut root, field, x, y, z, true, &mut next);
     root
 }
 
@@ -167,10 +174,14 @@ pub fn field_group(field: &AirStartField, x: f64, z: f64, y: f64) -> Il2Entity {
 pub fn combined_group(placed: &[PlacedAirStart], ys: &[f64]) -> Il2Entity {
     let mut next = 1i32;
     let mut root = named_group("Air starts", &mut next);
+    // One player in the file: the first field with a single player start keeps it.
+    let mut player_free = true;
     for (i, placed) in placed.iter().enumerate() {
         let y = ys.get(i).copied().unwrap_or(0.0);
         let mut child = named_group(&placed.field.name, &mut next);
-        append_field(&mut child, &placed.field, placed.x, y, placed.z, &mut next);
+        let player = player_free && single_player_plane(&placed.field.planes).is_some();
+        player_free &= !player;
+        append_field(&mut child, &placed.field, placed.x, y, placed.z, player, &mut next);
         root.children.push(child);
     }
     root
@@ -223,6 +234,7 @@ fn append_field(
     x: f64,
     y: f64,
     z: f64,
+    with_player: bool,
     next_id: &mut i32,
 ) {
     let air_id = *next_id;
@@ -272,6 +284,217 @@ fn append_field(
 
     parent.children.push(air);
     parent.children.push(entity);
+
+    if with_player && let Some(plane) = single_player_plane(&field.planes) {
+        let height = (plane.altitude_m as f64).max(y + PLAYER_MIN_AGL_M);
+        parent.children.extend(player_blocks(
+            plane,
+            field.country(),
+            (x, height, z),
+            field.heading_deg,
+            START_IN_AIR,
+            next_id,
+        ));
+    }
+}
+
+/// `Name` on the aircraft a single player start writes.
+pub const PLAYER_PLANE_NAME: &str = "Single player start";
+/// `AILevel` the editor writes on the player's own aircraft.
+pub const AI_LEVEL_PLAYER: i32 = 0;
+/// A single player air start is never lower than this above the ground.
+const PLAYER_MIN_AGL_M: f64 = 100.0;
+const START_IN_AIR: i32 = 0;
+const START_ENGINE_ON: i32 = 1;
+const START_ENGINE_OFF: i32 = 2;
+
+/// The aircraft marked as the single player start, if any.
+pub fn single_player_plane(planes: &[AirStartPlane]) -> Option<&AirStartPlane> {
+    planes.iter().find(|plane| plane.single_player)
+}
+
+/// The player's `Plane` and its `MCU_TR_Entity`, shaped like the player
+/// aircraft in the developers' `_gen.Mission` and `scramble.Mission`:
+/// `AILevel` 0, `CoopStart` 0, entity `Enabled` 1. `pos` is (x, height, z).
+pub fn player_blocks(
+    plane: &AirStartPlane,
+    country: i32,
+    pos: (f64, f64, f64),
+    heading_deg: f64,
+    start_type: i32,
+    next_id: &mut i32,
+) -> [Il2Entity; 2] {
+    let (x, y, z) = pos;
+    let pid = *next_id;
+    let eid = *next_id + 1;
+    *next_id += 2;
+    let (model, script) = plane_paths(&plane.type_id);
+    let mut p = Il2Entity::new("Plane");
+    p.index = Some(pid);
+    p.set_name(PLAYER_PLANE_NAME);
+    p.set_property("Index", pid.to_string());
+    p.set_property("LinkTrId", eid.to_string());
+    set_pos(&mut p, x, y, z, heading_deg);
+    p.set_property("Script", quoted(&script));
+    p.set_property("Model", quoted(&model));
+    p.set_property("Country", country.to_string());
+    p.set_property("Desc", "\"\"");
+    p.set_property("Skin", "\"\"");
+    p.set_property("BotSkin", "\"\"");
+    p.set_property("AILevel", AI_LEVEL_PLAYER.to_string());
+    p.set_property("CoopStart", "0");
+    p.set_property("NumberInFormation", "0");
+    p.set_property("Vulnerable", bit(plane.vulnerable));
+    p.set_property("Engageable", bit(plane.engageable));
+    p.set_property("LimitAmmo", bit(plane.limit_ammo));
+    p.set_property("StartType", start_type.to_string());
+    p.set_property("Callsign", "36");
+    p.set_property("Callnum", "1");
+    p.set_property("DamageReport", "50");
+    p.set_property("DamageThreshold", "1");
+    p.set_property("PayloadId", plane.payload_id.to_string());
+    let mask = if plane.mod_mask.is_empty() {
+        "0".to_string()
+    } else {
+        plane.mod_mask.clone()
+    };
+    p.set_property("ModMask", mask);
+    p.set_property("AiRTBDecision", "0");
+    p.set_property("DeleteAfterDeath", "1");
+    p.set_property("DeleteAfterLand", "1");
+    p.set_property("Spotter", "-1");
+    p.set_property("Fuel", fmt_fuel(plane.fuel));
+    p.set_property("TCode", "\"\"");
+    p.set_property("TCodeColor", "\"\"");
+    p.set_property("GunLoad", "[]");
+    p.set_property("GunBelt", "[]");
+    p.set_property("VictoryCount", "0");
+    p.set_property("Emblem", "0");
+
+    let mut e = Il2Entity::new("MCU_TR_Entity");
+    e.index = Some(eid);
+    e.set_property("Index", eid.to_string());
+    e.set_name("Plane entity");
+    e.set_property("Desc", "\"\"");
+    e.set_targets(vec![]);
+    e.set_objects(vec![]);
+    set_pos(&mut e, x, y + 0.2, z, heading_deg);
+    e.set_property("Enabled", "1");
+    e.set_property("MisObjID", pid.to_string());
+    [p, e]
+}
+
+/// Put the single player start on a harvested airfield at the field-spawn
+/// spot (`x`, `z`, `heading_deg`, from `harvest::place_field_spawn`).
+/// Engine running is `StartType` 1; engine off, parking is 2. A player
+/// aircraft already in the group is replaced. `country` falls back to the
+/// field's own.
+pub fn add_player_on_field(
+    group: &mut Il2Entity,
+    plane: &AirStartPlane,
+    spot: (f64, f64, f64),
+    country: Option<i32>,
+) {
+    strip_player(group);
+    let (x, z, heading) = spot;
+    let air = find_block(group, "Airfield");
+    let y = air.and_then(|a| prop_f64(a, "YPos")).unwrap_or(0.0);
+    let country = country
+        .or_else(|| air.and_then(|a| prop_int(a, "Country")))
+        .unwrap_or(COUNTRY_NATO);
+    let start = if plane.parking_snap {
+        START_ENGINE_OFF
+    } else {
+        START_ENGINE_ON
+    };
+    let mut next = group.max_index() + 1;
+    let blocks = player_blocks(plane, country, (x, y, z), heading, start, &mut next);
+    group.children.extend(blocks);
+}
+
+/// Remove every player aircraft (a standalone `Plane` with `AILevel` 0, not an
+/// airfield list entry) and its entity from `group`. Returns the first one.
+pub fn strip_player(group: &mut Il2Entity) -> Option<AirStartPlane> {
+    let found = find_player(group)?;
+    let mut ids = Vec::new();
+    collect_player_ids(group, &mut ids);
+    remove_ids(group, &ids);
+    Some(found)
+}
+
+/// The first player aircraft in `group`, read back as a list entry.
+fn find_player(group: &Il2Entity) -> Option<AirStartPlane> {
+    if is_player_block(group) {
+        let mut plane = plane_from_entry(group)?;
+        plane.single_player = true;
+        plane.number = 1;
+        plane.name.clear();
+        if let Some(y) = prop_f64(group, "YPos") {
+            plane.altitude_m = y.round().max(0.0) as i32;
+        }
+        return Some(plane);
+    }
+    if group.block_type == "Airfield" {
+        return None;
+    }
+    group.children.iter().find_map(find_player)
+}
+
+fn is_player_block(e: &Il2Entity) -> bool {
+    e.block_type == "Plane"
+        && e.property("LinkTrId").is_some()
+        && prop_int(e, "AILevel") == Some(AI_LEVEL_PLAYER)
+}
+
+fn collect_player_ids(node: &Il2Entity, out: &mut Vec<i32>) {
+    if node.block_type == "Airfield" {
+        return;
+    }
+    for child in &node.children {
+        if is_player_block(child) {
+            if let Some(i) = child.index.or_else(|| prop_int(child, "Index")) {
+                out.push(i);
+            }
+            if let Some(link) = prop_int(child, "LinkTrId") {
+                out.push(link);
+            }
+        } else {
+            collect_player_ids(child, out);
+        }
+    }
+}
+
+fn remove_ids(node: &mut Il2Entity, ids: &[i32]) {
+    if node.block_type == "Airfield" {
+        return;
+    }
+    node.children.retain(|child| {
+        let id = child.index.or_else(|| prop_int(child, "Index"));
+        !(matches!(child.block_type.as_str(), "Plane" | "MCU_TR_Entity")
+            && id.is_some_and(|id| ids.contains(&id)))
+    });
+    for child in &mut node.children {
+        remove_ids(child, ids);
+    }
+}
+
+/// Mark the list entry that matches a player aircraft in `group`. A player
+/// type the list does not carry is added as one more entry.
+fn mark_player(group: &Il2Entity, planes: &mut Vec<AirStartPlane>, in_air: bool) {
+    let Some(mut player) = find_player(group) else {
+        return;
+    };
+    for plane in planes.iter_mut() {
+        plane.single_player = false;
+    }
+    if let Some(entry) = planes.iter_mut().find(|p| p.type_id == player.type_id) {
+        entry.single_player = true;
+        return;
+    }
+    if !in_air {
+        player.altitude_m = 0;
+    }
+    planes.push(player);
 }
 
 /// A `Planes` entry. `start_type` is IL-2's `StartType` (`0` in air, `1` engine
@@ -469,19 +692,22 @@ fn classify_field_group(group: &Il2Entity, out: &mut MissionAir) {
         return;
     };
     if is_pure_fakefield(air) && !has_block(group, "MCU_TR_TaxiGraph") {
-        if let Some(placed) = placed_from_airfield(air, group) {
+        if let Some(mut placed) = placed_from_airfield(air, group) {
+            mark_player(group, &mut placed.field.planes, true);
             out.air_starts.push(placed);
         }
         return;
     }
-    let planes = planes_of(air);
-    if planes.is_empty() {
+    let mut planes = planes_of(air);
+    mark_player(group, &mut planes, false);
+    // A field with no aircraft list still comes back when it carries a scramble.
+    if planes.is_empty() && group.find_by_name(crate::scramble::GROUP_NAME).is_none() {
         return;
     }
-    out.fields.push(ImportedField {
-        group: group.clone(),
-        planes,
-    });
+    // The player aircraft is rewritten from the list on export.
+    let mut group = group.clone();
+    strip_player(&mut group);
+    out.fields.push(ImportedField { group, planes });
 }
 
 fn placed_from_airfield(air: &Il2Entity, group: &Il2Entity) -> Option<PlacedAirStart> {
@@ -986,6 +1212,148 @@ mod tests {
         assert!((plane.fuel - 1.0).abs() < 1e-9);
         apply_type(&mut plane, "f51d");
         assert!((plane.fuel - 0.65).abs() < 1e-9);
+    }
+
+    fn players(root: &Il2Entity) -> Vec<&Il2Entity> {
+        let mut out = Vec::new();
+        fn walk<'a>(node: &'a Il2Entity, out: &mut Vec<&'a Il2Entity>) {
+            if node.block_type == "Airfield" {
+                return;
+            }
+            for child in &node.children {
+                if is_player_block(child) {
+                    out.push(child);
+                }
+                walk(child, out);
+            }
+        }
+        walk(root, &mut out);
+        out
+    }
+
+    fn entity_of<'a>(root: &'a Il2Entity, plane: &Il2Entity) -> &'a Il2Entity {
+        fn find<'a>(n: &'a Il2Entity, id: &str) -> Option<&'a Il2Entity> {
+            if n.block_type == "MCU_TR_Entity" && n.property("Index") == Some(id) {
+                return Some(n);
+            }
+            n.children.iter().find_map(|c| find(c, id))
+        }
+        find(root, plane.property("LinkTrId").unwrap()).expect("player entity")
+    }
+
+    #[test]
+    fn no_single_player_start_writes_no_player() {
+        let group = field_group(&nato_pair(), 1_000.0, 2_000.0, 10.0);
+        assert!(players(&group).is_empty());
+        assert_eq!(group.count_block_type("Plane"), 2, "list entries only");
+    }
+
+    #[test]
+    fn single_player_air_start_writes_one_active_player_plane() {
+        let mut field = nato_pair();
+        field.planes[1].single_player = true;
+        field.planes[1].payload_id = 3;
+        let group = field_group(&field, 1_000.0, 2_000.0, 10.0);
+        let text = crate::serialize::serialize_group(&group);
+        let root = parse_group_file(&text).expect("reparse");
+        let found = players(&root);
+        assert_eq!(found.len(), 1);
+        let p = found[0];
+        assert_eq!(p.name(), Some(PLAYER_PLANE_NAME));
+        assert_eq!(p.property("AILevel"), Some("0"));
+        assert_eq!(p.property("StartType"), Some("0"));
+        assert_eq!(p.property("Country"), Some("601"));
+        assert_eq!(p.property("PayloadId"), Some("3"));
+        assert!(p.property("Script").unwrap().contains("f84e"));
+        assert_eq!(p.property("YPos"), Some("2500.000"));
+        assert_eq!(p.property("YOri"), Some("90.000"));
+        assert_eq!(entity_of(&root, p).property("Enabled"), Some("1"));
+        // The list entry stays for multiplayer.
+        let air = root
+            .children
+            .iter()
+            .find(|c| c.block_type == "Airfield")
+            .unwrap();
+        assert_eq!(planes_of(air).len(), 2);
+
+        let read = read_mission(&root);
+        assert!(is_air_start_group(&root));
+        let planes = &read.air_starts[0].field.planes;
+        assert_eq!(planes.len(), 2);
+        assert!(!planes[0].single_player);
+        assert!(planes[1].single_player);
+    }
+
+    #[test]
+    fn single_player_air_start_stays_above_the_ground() {
+        let mut field = default_field("Low", false);
+        field.planes[0].altitude_m = 50;
+        field.planes[0].single_player = true;
+        let group = field_group(&field, 0.0, 0.0, 400.0);
+        let p = players(&group)[0];
+        assert_eq!(p.property("YPos"), Some("500.000"));
+        assert_eq!(p.property("Country"), Some("502"));
+    }
+
+    #[test]
+    fn combined_group_writes_only_the_first_player() {
+        let mut a = default_field("A", true);
+        a.planes[0].single_player = true;
+        let mut b = default_field("B", false);
+        b.planes[0].single_player = true;
+        let placed = vec![
+            PlacedAirStart {
+                field: a,
+                x: 0.0,
+                z: 0.0,
+            },
+            PlacedAirStart {
+                field: b,
+                x: 5_000.0,
+                z: 0.0,
+            },
+        ];
+        let root = combined_group(&placed, &[0.0, 0.0]);
+        let found = players(&root);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].property("Country"), Some("601"));
+    }
+
+    #[test]
+    fn single_player_on_a_field_is_replaced_not_doubled_and_reads_back() {
+        let mut field = default_field("Kimpo", true);
+        field.planes[0] = default_plane("f86a5");
+        field.planes[0].parking_snap = true;
+        field.planes[0].single_player = true;
+        let mut group = field_group(&field, 0.0, 0.0, 12.0);
+        // A defined airfield: strip the fakefield's own air start player.
+        strip_player(&mut group);
+        group.children.push(Il2Entity::new("MCU_TR_TaxiGraph"));
+        assert!(players(&group).is_empty());
+        add_player_on_field(&mut group, &field.planes[0], (100.0, 200.0, 45.0), None);
+        add_player_on_field(&mut group, &field.planes[0], (100.0, 200.0, 45.0), None);
+        let found = players(&group);
+        assert_eq!(found.len(), 1);
+        let p = found[0];
+        assert_eq!(p.property("StartType"), Some("2"), "engine off");
+        assert_eq!(p.property("XPos"), Some("100.000"));
+        assert_eq!(p.property("ZPos"), Some("200.000"));
+        assert_eq!(p.property("YPos"), Some("12.000"));
+        assert_eq!(p.property("Country"), Some("601"));
+        assert_eq!(group.count_block_type("MCU_TR_Entity"), 2);
+
+        let text = crate::serialize::serialize_group(&group);
+        let root = parse_group_file(&text).expect("reparse");
+        let read = read_mission(&root);
+        assert_eq!(read.fields.len(), 1);
+        assert!(read.fields[0].planes[0].single_player);
+        assert!(players(&read.fields[0].group).is_empty(), "rewritten on export");
+
+        field.planes[0].parking_snap = false;
+        add_player_on_field(&mut group, &field.planes[0], (1.0, 2.0, 0.0), Some(502));
+        let p = players(&group)[0];
+        assert_eq!(p.property("StartType"), Some("1"), "engine running");
+        assert_eq!(p.property("Country"), Some("502"));
     }
 
     #[test]

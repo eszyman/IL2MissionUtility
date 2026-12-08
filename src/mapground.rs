@@ -291,12 +291,6 @@ impl MapGroundLayout {
         }
     }
 
-    /// Rebuild off-road Goto WP hops after heading or objective changes.
-    pub fn layout_offroad_waypoints(&mut self, terrain: &TerrainMap) {
-        for spot in &mut self.spots {
-            spot.layout_offroad_waypoints(terrain);
-        }
-    }
 }
 
 fn heading_toward_front(from: (f64, f64), front: &[(f64, f64)]) -> Option<f64> {
@@ -1170,6 +1164,18 @@ fn coalition_land(
             front: dense,
         }
     }
+}
+
+/// Ground placement's own-side test: true where `eastern`'s units may stand.
+pub fn own_side_test(
+    eastern: bool,
+    front_xz: &[(f64, f64)],
+    aabb: WorldAabb,
+    salients: &[Vec<(f64, f64)>],
+    stretch_east: bool,
+) -> impl Fn(f64, f64) -> bool {
+    let side = coalition_land(eastern, front_xz, aabb, salients, stretch_east);
+    move |x, z| allowed(&side, x, z)
 }
 
 fn allowed(side: &LandSide, x: f64, z: f64) -> bool {

@@ -712,11 +712,80 @@ struct AirRef {
     entity_id: i32,
 }
 
-struct TaxiNode {
-    x: f64,
-    z: f64,
-    runway: bool,
-    end: bool,
+pub(crate) struct TaxiNode {
+    pub x: f64,
+    pub z: f64,
+    pub runway: bool,
+    pub end: bool,
+    /// `Data { Type }`: 1 runway, 2 parking, 3 and 5 special pads, 0 taxiway.
+    pub kind: i32,
+    /// Node numbers from `Links` (0-based order of the graph's nodes).
+    pub links: Vec<usize>,
+}
+
+/// The airfield's taxi graph with the threshold it departs from (the same
+/// rule as the field spawn) and the hold-short the field spawn uses.
+pub(crate) struct TaxiLayout {
+    pub nodes: Vec<TaxiNode>,
+    pub depart: usize,
+    pub far: usize,
+    pub hold_short: usize,
+    /// Airfield block position (x, height, z).
+    pub field: (f64, f64, f64),
+    pub country: Option<i32>,
+}
+
+/// Taxi graph, departure threshold and hold-short for `group`.
+pub(crate) fn taxi_layout(
+    group: &Il2Entity,
+    takeoff_heading: Option<f64>,
+) -> Result<TaxiLayout, String> {
+    let air = find_one_airfield(group)?;
+    let nodes = taxi_nodes_for(group, air.entity_id)?;
+    let ends = threshold_indexes(&nodes)?;
+    let departure = departure_index(group, air.index, &nodes, ends, takeoff_heading)?;
+    let depart = ends[departure];
+    let far = ends[1 - departure];
+    // Fields without a node right at the threshold (no field spawn either)
+    // use the taxiway node nearest it.
+    let hold_short = hold_short(
+        &nodes,
+        &nodes[depart],
+        &nodes[far],
+        takeoff_heading.is_some(),
+    )
+    .or_else(|err| {
+        nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| !n.runway && !matches!(n.kind, 1 | 2 | 3 | 5))
+            .min_by(|a, b| {
+                let d = &nodes[depart];
+                dist2(a.1.x, a.1.z, d.x, d.z).total_cmp(&dist2(b.1.x, b.1.z, d.x, d.z))
+            })
+            .map(|(i, _)| i)
+            .ok_or(err)
+    })?;
+    let mut field = (0.0, 0.0, 0.0);
+    let mut country = None;
+    group.for_each(&mut |e| {
+        if e.block_type == "Airfield" && e.index == Some(air.index) {
+            field = (
+                float_prop(e, "XPos").unwrap_or(0.0),
+                float_prop(e, "YPos").unwrap_or(0.0),
+                float_prop(e, "ZPos").unwrap_or(0.0),
+            );
+            country = int_prop(e, "Country");
+        }
+    });
+    Ok(TaxiLayout {
+        nodes,
+        depart,
+        far,
+        hold_short,
+        field,
+        country,
+    })
 }
 
 fn find_one_airfield(group: &Il2Entity) -> Result<AirRef, String> {
@@ -772,14 +841,32 @@ fn collect_spawn_nodes(e: &Il2Entity, out: &mut Vec<TaxiNode>) {
             if let (Some(x), Some(z)) = (float_prop(child, "X"), float_prop(child, "Z")) {
                 let mut runway = false;
                 let mut end = false;
+                let mut kind = 0;
                 for data in &child.children {
                     if data.block_type != "Data" {
                         continue;
                     }
                     runway |= int_prop(data, "Runway") == Some(0);
                     end |= int_prop(data, "RunwayEnd") == Some(0);
+                    kind = int_prop(data, "Type").unwrap_or(kind);
                 }
-                out.push(TaxiNode { x, z, runway, end });
+                let links = child
+                    .property("Links")
+                    .map(|v| {
+                        v.trim_matches(|c| c == '[' || c == ']')
+                            .split(',')
+                            .filter_map(|n| n.trim().parse::<usize>().ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.push(TaxiNode {
+                    x,
+                    z,
+                    runway,
+                    end,
+                    kind,
+                    links,
+                });
             }
         } else {
             collect_spawn_nodes(child, out);

@@ -986,9 +986,12 @@ pub struct MissionWork {
     pub packages: [MissionPackage; 3],
     /// Byte selection in the briefing, remembered so Bold can use it.
     pub sel: Option<(usize, usize)>,
-    /// Day, month, year for the briefing and the mission file.
+    /// Day, month, year for the briefing, the season, and the mission file.
     /// None follows the Map strip.
     pub date_override: Option<(u8, u8, u16)>,
+    /// The Map strip date the Mission date last followed, day, month, year.
+    /// When the strip moves off it, the Mission date follows the strip again.
+    pub map_date: Option<(u8, u8, u16)>,
     pub dragging_clouds: bool,
     /// Meters between the pointer and the cloud base when a drag starts.
     pub cloud_grab_m: f32,
@@ -1005,6 +1008,7 @@ impl Default for MissionWork {
             ],
             sel: None,
             date_override: None,
+            map_date: None,
             dragging_clouds: false,
             cloud_grab_m: 0.0,
         }
@@ -1022,7 +1026,7 @@ impl MissionWork {
     }
 }
 
-/// Season and date from the Map strip. The landscape prefix is what the
+/// Season and date of the mission. The landscape prefix is what the
 /// mission file loads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MissionScene {
@@ -1057,15 +1061,6 @@ impl MissionScene {
     /// `25 June 1950`. The briefing uses this; the file still stores [`Self::date`].
     pub fn long_date(self) -> String {
         format!("{} {} {}", self.day, month_name(self.month), self.year)
-    }
-
-    pub fn with_date(self, day: u8, month: u8, year: u16) -> Self {
-        Self {
-            day,
-            month,
-            year,
-            ..self
-        }
     }
 
     /// Wind, temperature, and pressure typical of this season on the Korea map.

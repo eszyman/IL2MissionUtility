@@ -280,7 +280,77 @@ fn strip_bracket_index(name: &str) -> Option<&str> {
 }
 
 fn is_placed_copy(entity: &Il2Entity) -> bool {
-    entity.block_type == "Group" && entity.name() != Some(RANDOMIZER_NAME)
+    entity.block_type == "Group"
+        && entity.name() != Some(RANDOMIZER_NAME)
+        && !entity.name().is_some_and(is_overlay_group_name)
+}
+
+/// Subgroups Forces adds inside a copy (recce markers, choke-point
+/// craters). They are part of the copy, never a copy or a wrapper.
+pub fn is_overlay_group_name(name: &str) -> bool {
+    crate::recce::is_recce_name(name) || name == crate::chokepoint::CHOKE_GROUP
+}
+
+fn is_overlay_group(entity: &Il2Entity) -> bool {
+    entity.block_type == "Group" && entity.name().is_some_and(is_overlay_group_name)
+}
+
+/// The group child `pack_root` steps into, if any. With no overlay group
+/// present this is the old rule (exactly one Group child). With one, the
+/// step needs exactly one other group and no units of its own, so a
+/// template that gained a `Recce` group is not mistaken for a wrapper.
+fn pack_wrapper_child(root: &Il2Entity) -> Option<usize> {
+    let has_overlay = root.children.iter().any(is_overlay_group);
+    let groups: Vec<usize> = root
+        .children
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.block_type == "Group" && !is_overlay_group(c))
+        .map(|(i, _)| i)
+        .collect();
+    if has_overlay {
+        let own_units = root
+            .children
+            .iter()
+            .any(|c| WORLD_TYPES.contains(&c.block_type.as_str()));
+        return (groups.len() == 1 && !own_units).then(|| groups[0]);
+    }
+    let all_groups = root.children.iter().filter(|c| c.block_type == "Group").count();
+    (all_groups == 1).then(|| groups[0])
+}
+
+/// Child-index paths from `root` to each army copy, in the order
+/// `inspect_army_copies` lists them. `[]` is `root` itself.
+pub fn army_copy_paths(root: &Il2Entity) -> Vec<Vec<usize>> {
+    let mut path = Vec::new();
+    let mut at = root;
+    while !looks_like_pack_here(at) {
+        let Some(i) = pack_wrapper_child(at) else { break };
+        path.push(i);
+        at = &at.children[i];
+    }
+    if looks_like_pack_here(at) && !top_level_copies(at).is_empty() {
+        at.children
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| is_placed_copy(c))
+            .map(|(i, _)| {
+                let mut p = path.clone();
+                p.push(i);
+                p
+            })
+            .collect()
+    } else {
+        vec![path]
+    }
+}
+
+pub fn entity_at<'a>(root: &'a Il2Entity, path: &[usize]) -> &'a Il2Entity {
+    path.iter().fold(root, |e, &i| &e.children[i])
+}
+
+pub fn entity_at_mut<'a>(root: &'a mut Il2Entity, path: &[usize]) -> &'a mut Il2Entity {
+    path.iter().fold(root, |e, &i| &mut e.children[i])
 }
 
 fn top_level_copies(root: &Il2Entity) -> Vec<&Il2Entity> {
@@ -291,36 +361,17 @@ fn pack_root(root: &Il2Entity) -> &Il2Entity {
     if looks_like_pack_here(root) {
         return root;
     }
-    let groups: Vec<&Il2Entity> = root
-        .children
-        .iter()
-        .filter(|c| c.block_type == "Group")
-        .collect();
-    if groups.len() == 1 {
-        return pack_root(groups[0]);
+    match pack_wrapper_child(root) {
+        Some(i) => pack_root(&root.children[i]),
+        None => root,
     }
-    root
 }
 
 fn pack_root_mut(root: &mut Il2Entity) -> &mut Il2Entity {
     if looks_like_pack_here(root) {
         return root;
     }
-    let idx = {
-        let groups: Vec<usize> = root
-            .children
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.block_type == "Group")
-            .map(|(i, _)| i)
-            .collect();
-        if groups.len() == 1 {
-            Some(groups[0])
-        } else {
-            None
-        }
-    };
-    match idx {
+    match pack_wrapper_child(root) {
         Some(i) => pack_root_mut(&mut root.children[i]),
         None => root,
     }
@@ -758,7 +809,7 @@ fn kept_anchor(root: &Il2Entity, network: Option<&crate::mapnet::NetworkSpot>) -
         .unwrap_or((0.0, 0.0))
 }
 
-fn ground_unchanged(spot: &GroundSpot, copy: &ArmyCopyInfo) -> bool {
+pub fn ground_unchanged(spot: &GroundSpot, copy: &ArmyCopyInfo) -> bool {
     nearly(spot.x, copy.x)
         && nearly(spot.z, copy.z)
         && crate::placement::heading_delta(copy.heading, spot.heading_deg).abs() < 0.05

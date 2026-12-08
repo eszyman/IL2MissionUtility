@@ -1,0 +1,1149 @@
+Group
+{
+  Name = "AirfieldDB";
+  Desc = "Harvested by IL-2 Mission Utility; not an editor group";
+  AirfieldRecord
+  {
+    Name = "Antung_AF";
+    File = "Antung_AF_503.Group";
+    Country = 503;
+    XPos = 380795.000;
+    YPos = 8.182;
+    ZPos = 52596.000;
+    Footprint = 2256;
+    TaxiNodes = 130;
+    AxisHeading = 178.3;
+    AxisLength = 2057;
+    Vehicles = 24;
+    Blocks = 627;
+    Logic = 220;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-12-04_175033Z_gen.Mission";
+    Captured = "2026-12-04 17:50:33 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "Dapu_AF";
+    File = "Dapu_AF_503.Group";
+    Country = 503;
+    XPos = 438249.000;
+    YPos = 69.116;
+    ZPos = 48933.000;
+    Footprint = 3373;
+    TaxiNodes = 132;
+    AxisHeading = 43.0;
+    AxisLength = 2305;
+    Vehicles = 24;
+    Blocks = 401;
+    Logic = 223;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-02_193233Z_gen.Mission";
+    Captured = "2026-11-02 19:32:33 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "Iwon_AF";
+    File = "Iwon_AF_503.Group";
+    Country = 503;
+    XPos = 420609.000;
+    YPos = 19.608;
+    ZPos = 430064.000;
+    Footprint = 2864;
+    TaxiNodes = 74;
+    AxisHeading = 106.4;
+    AxisLength = 2451;
+    Vehicles = 21;
+    Blocks = 363;
+    Logic = 232;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_012330Z_gen.Mission";
+    Captured = "2026-11-20 01:23:30 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-13_Suwon_AF";
+    File = "K-13_Suwon_AF_601.Group";
+    Country = 601;
+    XPos = 70869.000;
+    YPos = 27.103;
+    ZPos = 288613.000;
+    Footprint = 3994;
+    TaxiNodes = 205;
+    AxisHeading = 153.2;
+    AxisLength = 2814;
+    Vehicles = 25;
+    Blocks = 918;
+    Logic = 223;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-10-26_004232Z_gen.Mission";
+    Captured = "2026-10-26 00:42:32 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-14_Kimpo_AF";
+    File = "K-14_Kimpo_AF_503.Group";
+    Country = 503;
+    XPos = 105934.000;
+    YPos = 13.055;
+    ZPos = 269477.000;
+    Footprint = 2733;
+    TaxiNodes = 172;
+    AxisHeading = 132.7;
+    AxisLength = 2426;
+    Vehicles = 24;
+    Blocks = 979;
+    Logic = 225;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_231209Z_gen.Mission";
+    Captured = "2026-11-20 23:12:09 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-14_Kimpo_AF";
+    File = "K-14_Kimpo_AF_601.Group";
+    Country = 601;
+    XPos = 105934.000;
+    YPos = 13.055;
+    ZPos = 269477.000;
+    Footprint = 2733;
+    TaxiNodes = 172;
+    AxisHeading = 132.7;
+    AxisLength = 2426;
+    Vehicles = 25;
+    Blocks = 976;
+    Logic = 224;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-10-26_003951Z_gen.Mission";
+    Captured = "2026-10-26 00:39:51 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-16_Seoul_AF";
+    File = "K-16_Seoul_AF_503.Group";
+    Country = 503;
+    XPos = 102349.000;
+    YPos = 20.401;
+    ZPos = 280779.000;
+    Footprint = 3999;
+    TaxiNodes = 119;
+    AxisHeading = 75.3;
+    AxisLength = 1293;
+    Vehicles = 24;
+    Blocks = 1035;
+    Logic = 235;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_231228Z_gen.Mission";
+    Captured = "2026-11-20 23:12:28 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-16_Seoul_AF";
+    File = "K-16_Seoul_AF_601.Group";
+    Country = 601;
+    XPos = 102349.000;
+    YPos = 20.401;
+    ZPos = 280779.000;
+    Footprint = 3999;
+    TaxiNodes = 119;
+    AxisHeading = 75.3;
+    AxisLength = 1293;
+    Vehicles = 25;
+    Blocks = 1032;
+    Logic = 234;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-10-26_004059Z_gen.Mission";
+    Captured = "2026-10-26 00:40:59 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-17_Ongjin_AF";
+    File = "K-17_Ongjin_AF_601.Group";
+    Country = 601;
+    XPos = 147379.000;
+    YPos = 29.092;
+    ZPos = 148037.000;
+    Footprint = 3874;
+    TaxiNodes = 110;
+    AxisHeading = 102.2;
+    AxisLength = 2000;
+    Vehicles = 23;
+    Blocks = 468;
+    Logic = 248;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-10-26_010833Z_gen.Mission";
+    Captured = "2026-10-26 01:08:33 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-18_Gangneung_AF";
+    File = "K-18_Gangneung_AF_601.Group";
+    Country = 601;
+    XPos = 131518.000;
+    YPos = 7.520;
+    ZPos = 458374.000;
+    Footprint = 3995;
+    TaxiNodes = 128;
+    AxisHeading = 72.2;
+    AxisLength = 2472;
+    Vehicles = 23;
+    Blocks = 533;
+    Logic = 234;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_041445Z_gen.Mission";
+    Captured = "2026-11-20 04:14:45 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-19_Haeju_AF";
+    File = "K-19_Haeju_AF_601.Group";
+    Country = 601;
+    XPos = 155348.000;
+    YPos = 14.122;
+    ZPos = 179588.000;
+    Footprint = 3882;
+    TaxiNodes = 84;
+    AxisHeading = 121.0;
+    AxisLength = 2118;
+    Vehicles = 25;
+    Blocks = 351;
+    Logic = 226;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_014633Z_gen.Mission";
+    Captured = "2026-11-20 01:46:33 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-20_Sinmak_AF";
+    File = "K-20_Sinmak_AF_503.Group";
+    Country = 503;
+    XPos = 202934.000;
+    YPos = 118.701;
+    ZPos = 221507.000;
+    Footprint = 3475;
+    TaxiNodes = 55;
+    AxisHeading = 83.2;
+    AxisLength = 1587;
+    Vehicles = 21;
+    Blocks = 323;
+    Logic = 217;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-19_000835Z_gen.Mission";
+    Captured = "2026-11-19 00:08:35 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-20_Sinmak_AF";
+    File = "K-20_Sinmak_AF_601.Group";
+    Country = 601;
+    XPos = 202934.000;
+    YPos = 118.701;
+    ZPos = 221507.000;
+    Footprint = 3475;
+    TaxiNodes = 55;
+    AxisHeading = 83.2;
+    AxisLength = 1587;
+    Vehicles = 22;
+    Blocks = 320;
+    Logic = 216;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-10-26_005058Z_gen.Mission";
+    Captured = "2026-10-26 00:50:58 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-21_Pyonggang_AF";
+    File = "K-21_Pyonggang_AF_503.Group";
+    Country = 503;
+    XPos = 203550.000;
+    YPos = 336.726;
+    ZPos = 312334.000;
+    Footprint = 3949;
+    TaxiNodes = 72;
+    AxisHeading = 88.3;
+    AxisLength = 1828;
+    Vehicles = 21;
+    Blocks = 469;
+    Logic = 234;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-19_000719Z_gen.Mission";
+    Captured = "2026-11-19 00:07:19 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-22_Onchon_AF";
+    File = "K-22_Onchon_AF_503.Group";
+    Country = 503;
+    XPos = 256140.000;
+    YPos = 14.214;
+    ZPos = 132695.000;
+    Footprint = 3065;
+    TaxiNodes = 80;
+    AxisHeading = 3.2;
+    AxisLength = 2524;
+    Vehicles = 21;
+    Blocks = 499;
+    Logic = 235;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-10-26_010530Z_gen.Mission";
+    Captured = "2026-10-26 01:05:30 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-22_Onchon_AF";
+    File = "K-22_Onchon_AF_601.Group";
+    Country = 601;
+    XPos = 256140.000;
+    YPos = 14.214;
+    ZPos = 132695.000;
+    Footprint = 3065;
+    TaxiNodes = 80;
+    AxisHeading = 3.2;
+    AxisLength = 2524;
+    Vehicles = 22;
+    Blocks = 497;
+    Logic = 234;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-10-31_173438Z_gen.Mission";
+    Captured = "2026-10-31 17:34:38 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-23_Pyongyang_AF";
+    File = "K-23_Pyongyang_AF_503.Group";
+    Country = 503;
+    XPos = 269648.000;
+    YPos = 22.348;
+    ZPos = 180083.000;
+    Footprint = 3994;
+    TaxiNodes = 153;
+    AxisHeading = 57.9;
+    AxisLength = 1742;
+    Vehicles = 21;
+    Blocks = 1106;
+    Logic = 228;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-10-26_005356Z_gen.Mission";
+    Captured = "2026-10-26 00:53:56 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-23_Pyongyang_AF";
+    File = "K-23_Pyongyang_AF_601.Group";
+    Country = 601;
+    XPos = 269648.000;
+    YPos = 22.348;
+    ZPos = 180083.000;
+    Footprint = 3994;
+    TaxiNodes = 153;
+    AxisHeading = 57.9;
+    AxisLength = 1742;
+    Vehicles = 22;
+    Blocks = 1104;
+    Logic = 227;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-10-12_000008Z_gen.Mission";
+    Captured = "2026-10-12 00:00:08 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-24_Pyongyang_AF";
+    File = "K-24_Pyongyang_AF_503.Group";
+    Country = 503;
+    XPos = 267687.000;
+    YPos = 20.854;
+    ZPos = 185575.000;
+    Footprint = 3291;
+    TaxiNodes = 94;
+    AxisHeading = 83.1;
+    AxisLength = 2226;
+    Vehicles = 24;
+    Blocks = 519;
+    Logic = 230;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-10-26_005434Z_gen.Mission";
+    Captured = "2026-10-26 00:54:34 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-24_Pyongyang_AF";
+    File = "K-24_Pyongyang_AF_601.Group";
+    Country = 601;
+    XPos = 267687.000;
+    YPos = 20.854;
+    ZPos = 185575.000;
+    Footprint = 3291;
+    TaxiNodes = 94;
+    AxisHeading = 83.1;
+    AxisLength = 2226;
+    Vehicles = 22;
+    Blocks = 515;
+    Logic = 228;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_074950Z_gen.Mission";
+    Captured = "2026-11-20 07:49:50 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-25_Wonsan_AF";
+    File = "K-25_Wonsan_AF_503.Group";
+    Country = 503;
+    XPos = 285491.000;
+    YPos = 5.470;
+    ZPos = 326960.000;
+    Footprint = 3994;
+    TaxiNodes = 98;
+    AxisHeading = 95.5;
+    AxisLength = 1125;
+    Vehicles = 21;
+    Blocks = 1108;
+    Logic = 219;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_045314Z_gen.Mission";
+    Captured = "2026-11-20 04:53:14 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-26_Sondok_AF";
+    File = "K-26_Sondok_AF_503.Group";
+    Country = 503;
+    XPos = 349730.000;
+    YPos = 6.350;
+    ZPos = 325154.000;
+    Footprint = 3208;
+    TaxiNodes = 137;
+    AxisHeading = 1.0;
+    AxisLength = 2667;
+    Vehicles = 22;
+    Blocks = 788;
+    Logic = 225;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_045426Z_gen.Mission";
+    Captured = "2026-11-20 04:54:26 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-26_Sondok_AF";
+    File = "K-26_Sondok_AF_601.Group";
+    Country = 601;
+    XPos = 349730.000;
+    YPos = 6.350;
+    ZPos = 325154.000;
+    Footprint = 3208;
+    TaxiNodes = 137;
+    AxisHeading = 1.0;
+    AxisLength = 2667;
+    Vehicles = 23;
+    Blocks = 786;
+    Logic = 224;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_011926Z_gen.Mission";
+    Captured = "2026-11-20 01:19:26 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-27_Yonpo_AF";
+    File = "K-27_Yonpo_AF_503.Group";
+    Country = 503;
+    XPos = 355034.000;
+    YPos = 6.123;
+    ZPos = 330619.000;
+    Footprint = 3839;
+    TaxiNodes = 130;
+    AxisHeading = 31.9;
+    AxisLength = 1668;
+    Vehicles = 21;
+    Blocks = 563;
+    Logic = 220;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_045507Z_gen.Mission";
+    Captured = "2026-11-20 04:55:07 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-27_Yonpo_AF";
+    File = "K-27_Yonpo_AF_601.Group";
+    Country = 601;
+    XPos = 355034.000;
+    YPos = 6.123;
+    ZPos = 330619.000;
+    Footprint = 3839;
+    TaxiNodes = 130;
+    AxisHeading = 31.9;
+    AxisLength = 1668;
+    Vehicles = 22;
+    Blocks = 561;
+    Logic = 219;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_012011Z_gen.Mission";
+    Captured = "2026-11-20 01:20:11 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-28_Hamhung West_AF";
+    File = "K-28_Hamhung_West_AF_503.Group";
+    Country = 503;
+    XPos = 372951.000;
+    YPos = 17.283;
+    ZPos = 325912.000;
+    Footprint = 2526;
+    TaxiNodes = 54;
+    AxisHeading = 160.2;
+    AxisLength = 1871;
+    Vehicles = 21;
+    Blocks = 338;
+    Logic = 310;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_012416Z_gen.Mission";
+    Captured = "2026-11-20 01:24:16 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-28_Hamhung West_AF";
+    File = "K-28_Hamhung_West_AF_601.Group";
+    Country = 601;
+    XPos = 372951.000;
+    YPos = 17.283;
+    ZPos = 325912.000;
+    Footprint = 2526;
+    TaxiNodes = 54;
+    AxisHeading = 160.2;
+    AxisLength = 1871;
+    Vehicles = 19;
+    Blocks = 335;
+    Logic = 234;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_012223Z_gen.Mission";
+    Captured = "2026-11-20 01:22:23 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-29_Sinanju_AF";
+    File = "K-29_Sinanju_AF_503.Group";
+    Country = 503;
+    XPos = 349358.000;
+    YPos = 34.411;
+    ZPos = 190861.000;
+    Footprint = 3974;
+    TaxiNodes = 93;
+    AxisHeading = 49.3;
+    AxisLength = 2368;
+    Vehicles = 22;
+    Blocks = 489;
+    Logic = 246;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-17_041941Z_gen.Mission";
+    Captured = "2026-11-17 04:19:41 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-29_Sinanju_AF";
+    File = "K-29_Sinanju_AF_601.Group";
+    Country = 601;
+    XPos = 349358.000;
+    YPos = 34.411;
+    ZPos = 190861.000;
+    Footprint = 3974;
+    TaxiNodes = 93;
+    AxisHeading = 49.3;
+    AxisLength = 2368;
+    Vehicles = 23;
+    Blocks = 486;
+    Logic = 245;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-17_042034Z_gen.Mission";
+    Captured = "2026-11-17 04:20:34 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-30_Sinuiju_AF";
+    File = "K-30_Sinuiju_AF_503.Group";
+    Country = 503;
+    XPos = 387678.000;
+    YPos = 7.951;
+    ZPos = 63257.000;
+    Footprint = 3996;
+    TaxiNodes = 89;
+    AxisHeading = 30.0;
+    AxisLength = 1383;
+    Vehicles = 24;
+    Blocks = 1064;
+    Logic = 283;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-02_191246Z_gen.Mission";
+    Captured = "2026-11-02 19:12:46 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-41_Chungju_AF";
+    File = "K-41_Chungju_AF_601.Group";
+    Country = 601;
+    XPos = 40298.000;
+    YPos = 76.343;
+    ZPos = 368025.000;
+    Footprint = 3879;
+    TaxiNodes = 86;
+    AxisHeading = 5.0;
+    AxisLength = 1986;
+    Vehicles = 23;
+    Blocks = 477;
+    Logic = 229;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_041347Z_gen.Mission";
+    Captured = "2026-11-20 04:13:47 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-44_Changhowon-ni_AF";
+    File = "K-44_Changhowon-ni_AF_601.Group";
+    Country = 601;
+    XPos = 60363.000;
+    YPos = 64.120;
+    ZPos = 344383.000;
+    Footprint = 3966;
+    TaxiNodes = 40;
+    AxisHeading = 1.1;
+    AxisLength = 1729;
+    Vehicles = 17;
+    Blocks = 324;
+    Logic = 214;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_041827Z_gen.Mission";
+    Captured = "2026-11-20 04:18:27 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-45_Yoju_AF";
+    File = "K-45_Yoju_AF_601.Group";
+    Country = 601;
+    XPos = 75702.000;
+    YPos = 59.271;
+    ZPos = 356862.000;
+    Footprint = 2180;
+    TaxiNodes = 134;
+    AxisHeading = 48.4;
+    AxisLength = 1952;
+    Vehicles = 21;
+    Blocks = 352;
+    Logic = 232;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_042526Z_gen.Mission";
+    Captured = "2026-11-20 04:25:26 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-46_Hoengsong_AF";
+    File = "K-46_Hoengsong_AF_601.Group";
+    Country = 601;
+    XPos = 94176.000;
+    YPos = 104.253;
+    ZPos = 372681.000;
+    Footprint = 3996;
+    TaxiNodes = 220;
+    AxisHeading = 28.5;
+    AxisLength = 2816;
+    Vehicles = 23;
+    Blocks = 645;
+    Logic = 248;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_042727Z_gen.Mission";
+    Captured = "2026-11-20 04:27:27 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-47_Chuncheon_AF";
+    File = "K-47_Chuncheon_AF_601.Group";
+    Country = 601;
+    XPos = 143424.000;
+    YPos = 79.484;
+    ZPos = 350278.000;
+    Footprint = 3944;
+    TaxiNodes = 57;
+    AxisHeading = 28.2;
+    AxisLength = 856;
+    Vehicles = 22;
+    Blocks = 835;
+    Logic = 229;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_011711Z_gen.Mission";
+    Captured = "2026-11-20 01:17:11 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-49_Yangsu-ri_AF";
+    File = "K-49_Yangsu-ri_AF_503.Group";
+    Country = 503;
+    XPos = 102114.000;
+    YPos = 20.651;
+    ZPos = 315358.000;
+    Footprint = 3991;
+    TaxiNodes = 46;
+    AxisHeading = 22.4;
+    AxisLength = 1694;
+    Vehicles = 21;
+    Blocks = 376;
+    Logic = 230;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-23_151454Z_gen.Mission";
+    Captured = "2026-11-23 15:14:54 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-49_Yangsu-ri_AF";
+    File = "K-49_Yangsu-ri_AF_601.Group";
+    Country = 601;
+    XPos = 102114.000;
+    YPos = 20.651;
+    ZPos = 315358.000;
+    Footprint = 3991;
+    TaxiNodes = 46;
+    AxisHeading = 22.4;
+    AxisLength = 1694;
+    Vehicles = 19;
+    Blocks = 372;
+    Logic = 228;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-19_001011Z_gen.Mission";
+    Captured = "2026-11-19 00:10:11 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-50_Sokcho-ri_AF";
+    File = "K-50_Sokcho-ri_AF_503.Group";
+    Country = 503;
+    XPos = 173793.000;
+    YPos = 27.046;
+    ZPos = 426868.000;
+    Footprint = 3167;
+    TaxiNodes = 44;
+    AxisHeading = 41.7;
+    AxisLength = 1345;
+    Vehicles = 21;
+    Blocks = 347;
+    Logic = 241;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_043802Z_gen.Mission";
+    Captured = "2026-11-20 04:38:02 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-50_Sokcho-ri_AF";
+    File = "K-50_Sokcho-ri_AF_601.Group";
+    Country = 601;
+    XPos = 173793.000;
+    YPos = 27.046;
+    ZPos = 426868.000;
+    Footprint = 3167;
+    TaxiNodes = 44;
+    AxisHeading = 41.7;
+    AxisLength = 1345;
+    Vehicles = 20;
+    Blocks = 346;
+    Logic = 240;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_041532Z_gen.Mission";
+    Captured = "2026-11-20 04:15:32 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-51_Inje_AF";
+    File = "K-51_Inje_AF_503.Group";
+    Country = 503;
+    XPos = 158012.000;
+    YPos = 185.624;
+    ZPos = 385010.000;
+    Footprint = 2204;
+    TaxiNodes = 35;
+    AxisHeading = 41.9;
+    AxisLength = 1245;
+    Vehicles = 21;
+    Blocks = 390;
+    Logic = 221;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_045227Z_gen.Mission";
+    Captured = "2026-11-20 04:52:27 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-52_Yanggu_AF";
+    File = "K-52_Yanggu_AF_503.Group";
+    Country = 503;
+    XPos = 166307.000;
+    YPos = 202.373;
+    ZPos = 373276.000;
+    Footprint = 3306;
+    TaxiNodes = 46;
+    AxisHeading = 171.3;
+    AxisLength = 1085;
+    Vehicles = 21;
+    Blocks = 322;
+    Logic = 227;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_043648Z_gen.Mission";
+    Captured = "2026-11-20 04:36:48 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-53_Paengyong-do_AF";
+    File = "K-53_Paengyong-do_AF_601.Group";
+    Country = 601;
+    XPos = 149631.000;
+    YPos = 1.306;
+    ZPos = 86019.000;
+    Footprint = 3927;
+    TaxiNodes = 17;
+    AxisHeading = 45.1;
+    AxisLength = 1113;
+    Vehicles = 21;
+    Blocks = 226;
+    Logic = 206;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_042922Z_gen.Mission";
+    Captured = "2026-11-20 04:29:22 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-54_Cho-do_AF";
+    File = "K-54_Cho-do_AF_503.Group";
+    Country = 503;
+    XPos = 216624.000;
+    YPos = 15.129;
+    ZPos = 97250.000;
+    Footprint = 3918;
+    TaxiNodes = 24;
+    AxisHeading = 106.0;
+    AxisLength = 914;
+    Vehicles = 20;
+    Blocks = 223;
+    Logic = 206;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-10-26_010508Z_gen.Mission";
+    Captured = "2026-10-26 01:05:08 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-54_Cho-do_AF";
+    File = "K-54_Cho-do_AF_601.Group";
+    Country = 601;
+    XPos = 216624.000;
+    YPos = 15.129;
+    ZPos = 97250.000;
+    Footprint = 3918;
+    TaxiNodes = 24;
+    AxisHeading = 106.0;
+    AxisLength = 914;
+    Vehicles = 43;
+    Blocks = 222;
+    Logic = 996;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-09-27_024850Z_gen.Mission";
+    Captured = "2026-09-27 02:48:50 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-55_Osan_AF";
+    File = "K-55_Osan_AF_601.Group";
+    Country = 601;
+    XPos = 54157.000;
+    YPos = 12.099;
+    ZPos = 290525.000;
+    Footprint = 3474;
+    TaxiNodes = 175;
+    AxisHeading = 83.5;
+    AxisLength = 2901;
+    Vehicles = 23;
+    Blocks = 1103;
+    Logic = 233;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_030517Z_gen.Mission";
+    Captured = "2026-11-20 03:05:17 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "K-6_Pyongtaek_AF";
+    File = "K-6_Pyongtaek_AF_601.Group";
+    Country = 601;
+    XPos = 39060.000;
+    YPos = 18.462;
+    ZPos = 291127.000;
+    Footprint = 3523;
+    TaxiNodes = 75;
+    AxisHeading = 83.4;
+    AxisLength = 1547;
+    Vehicles = 19;
+    Blocks = 483;
+    Logic = 211;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_041301Z_gen.Mission";
+    Captured = "2026-11-20 04:13:01 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "Kangwon_AF";
+    File = "Kangwon_AF_503.Group";
+    Country = 503;
+    XPos = 229010.000;
+    YPos = 438.828;
+    ZPos = 342607.000;
+    Footprint = 3621;
+    TaxiNodes = 19;
+    AxisHeading = 111.1;
+    AxisLength = 1060;
+    Vehicles = 21;
+    Blocks = 257;
+    Logic = 218;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_043300Z_gen.Mission";
+    Captured = "2026-11-20 04:33:00 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "Kuandian_AF";
+    File = "Kuandian_AF_503.Group";
+    Country = 503;
+    XPos = 455174.000;
+    YPos = 271.646;
+    ZPos = 80031.000;
+    Footprint = 2055;
+    TaxiNodes = 74;
+    AxisHeading = 129.7;
+    AxisLength = 2012;
+    Vehicles = 24;
+    Blocks = 370;
+    Logic = 231;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-02_192833Z_gen.Mission";
+    Captured = "2026-11-02 19:28:33 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "Sariwon_AF";
+    File = "Sariwon_AF_503.Group";
+    Country = 503;
+    XPos = 227086.000;
+    YPos = 15.324;
+    ZPos = 180599.000;
+    Footprint = 3747;
+    TaxiNodes = 47;
+    AxisHeading = 121.9;
+    AxisLength = 2335;
+    Vehicles = 24;
+    Blocks = 325;
+    Logic = 216;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-20_043141Z_gen.Mission";
+    Captured = "2026-11-20 04:31:41 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "Sariwon_AF";
+    File = "Sariwon_AF_601.Group";
+    Country = 601;
+    XPos = 227086.000;
+    YPos = 15.324;
+    ZPos = 180599.000;
+    Footprint = 3747;
+    TaxiNodes = 47;
+    AxisHeading = 121.9;
+    AxisLength = 2335;
+    Vehicles = 23;
+    Blocks = 323;
+    Logic = 215;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-10-31_173537Z_gen.Mission";
+    Captured = "2026-10-31 17:35:37 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "Tatung-kao_AF";
+    File = "Tatung-kao_AF_503.Group";
+    Country = 503;
+    XPos = 372871.812;
+    YPos = 7.629;
+    ZPos = 40736.000;
+    Footprint = 2957;
+    TaxiNodes = 104;
+    AxisHeading = 13.0;
+    AxisLength = 2232;
+    Vehicles = 24;
+    Blocks = 426;
+    Logic = 221;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-02_190310Z_gen.Mission";
+    Captured = "2026-11-02 19:03:10 UTC";
+  }
+
+  
+  AirfieldRecord
+  {
+    Name = "Uiju_AF";
+    File = "Uiju_AF_503.Group";
+    Country = 503;
+    XPos = 394597.000;
+    YPos = 12.306;
+    ZPos = 71273.000;
+    Footprint = 3429;
+    TaxiNodes = 75;
+    AxisHeading = 39.5;
+    AxisLength = 2475;
+    Vehicles = 24;
+    Blocks = 352;
+    Logic = 221;
+    Map = "landscape_korea_su";
+    Date = "8.6.1952";
+    Source = "raw/2026-11-02_192749Z_gen.Mission";
+    Captured = "2026-11-02 19:27:49 UTC";
+  }
+
+  
+}

@@ -54,6 +54,9 @@ pub const EXTEND_WORD: &str = "Extend";
 pub const TRACE_NAME: &str = "Trace";
 const STOP_NAME: &str = "Stop Advances";
 const DISARM_START: &str = "Disarm At Start";
+/// Name stem of the proxy plans airbase scrambles take credits through.
+const SCRAMBLE_PROXY: &str = "Scramble";
+const SCRAMBLE_GROUP: &str = "Scramble Activation";
 
 /// What has to be true for the first sortie to spawn on a fresh scenario.
 pub const FIRING_HINT: &str = "On a timer only, each sortie keeps its own marks and its own number of firings. Generate builds that many flights on that path, and each mark spawns one of them with no check zone. A mark that arrives while that sortie is still out is missed, not moved later, until the sortie finishes or is destroyed. Launch while a sortie is out lets each side keep its own number up. Active at once starts at one NATO and one DPRK. On a timer with a check zone, the mark opens the area and a player there starts the sortie. The gold bar is how long the route on the map takes at the set speed. 180 minutes is 3 hours. With these settings left as they are, the first mark can start immediately and one sortie is out at a time.";
@@ -483,13 +486,35 @@ pub struct SortieDef {
     pub name: &'static str,
     pub side: &'static str,
     pub script_part: &'static str,
+    /// Aircraft in one flight (one box for heavy bombers).
     pub ships: u32,
+    /// Flights in the package, each with its own lead and route. Heavy
+    /// bombers stack them like the developers' Black Thursday raid.
+    pub boxes: u32,
     pub country: i32,
     pub skill: i32,
     pub nato: bool,
 }
 
-/// F-80, F-51, Yak-9, and Il-10 sorties named for the 1950 set.
+impl SortieDef {
+    /// Heavy bombers only fly the strike; there is no B-29 sweep.
+    pub fn strike_only(&self) -> bool {
+        crate::template::is_heavy_bomber(self.script_part)
+    }
+}
+
+/// How far each box of a heavy raid flies below
+/// [`crate::template::HEAVY_STRIKE_ALTITUDE_M`], in the order of
+/// [`crate::template::BLACK_THURSDAY_BOXES`] (lead, left, right, slot). The
+/// developers' Black Thursday stack is 7000 / 7500 / 6500 / 6000 m; here
+/// the top box flies at the strike height, so the lead box is 500 m lower
+/// and the others keep the 500 m steps. The steps keep a box clear of the
+/// bombs from the box ahead of it and keep the boxes apart where their
+/// routes meet at the target.
+pub const HEAVY_BOX_BELOW: [f32; 4] = [500.0, 0.0, 1_000.0, 1_500.0];
+
+/// F-80, F-51, Yak-9, and Il-10 sorties named for the 1950 set, and the
+/// B-29 raid modelled on the developers' Black Thursday mission.
 pub fn builtin_library() -> &'static [SortieDef] {
     &[
         SortieDef {
@@ -498,6 +523,7 @@ pub fn builtin_library() -> &'static [SortieDef] {
             side: "NATO",
             script_part: "f80c10",
             ships: 4,
+            boxes: 1,
             country: 601,
             skill: 2,
             nato: true,
@@ -508,6 +534,7 @@ pub fn builtin_library() -> &'static [SortieDef] {
             side: "NATO",
             script_part: "f80c10",
             ships: 4,
+            boxes: 1,
             country: 601,
             skill: 2,
             nato: true,
@@ -518,6 +545,7 @@ pub fn builtin_library() -> &'static [SortieDef] {
             side: "NATO",
             script_part: "f51d",
             ships: 4,
+            boxes: 1,
             country: 601,
             skill: 2,
             nato: true,
@@ -528,6 +556,7 @@ pub fn builtin_library() -> &'static [SortieDef] {
             side: "NATO",
             script_part: "f51d",
             ships: 4,
+            boxes: 1,
             country: 601,
             skill: 2,
             nato: true,
@@ -538,6 +567,7 @@ pub fn builtin_library() -> &'static [SortieDef] {
             side: "DPRK",
             script_part: "yak9p",
             ships: 4,
+            boxes: 1,
             country: 502,
             skill: 2,
             nato: false,
@@ -548,9 +578,21 @@ pub fn builtin_library() -> &'static [SortieDef] {
             side: "DPRK",
             script_part: "il10",
             ships: 4,
+            boxes: 1,
             country: 502,
             skill: 2,
             nato: false,
+        },
+        SortieDef {
+            id: "b29_raid",
+            name: "B-29 heavy raid",
+            side: "NATO",
+            script_part: "simpleb29",
+            ships: 16,
+            boxes: 4,
+            country: 601,
+            skill: 2,
+            nato: true,
         },
     ]
 }
@@ -562,6 +604,9 @@ pub fn default_target(index: usize) -> (f64, f64) {
 
 /// Build one strike with the current template. `target` is the Zone IN point.
 pub fn build_sortie(def: &SortieDef, target: (f64, f64)) -> Result<Il2Entity, String> {
+    if def.boxes > 1 {
+        return build_box_raid(def, target);
+    }
     let unit = catalog_plane(def.script_part)?;
     let ships = def.ships.max(1);
     let mut seats = Vec::new();
@@ -581,6 +626,7 @@ pub fn build_sortie(def: &SortieDef, target: (f64, f64)) -> Result<Il2Entity, St
     opts.name = def.name.to_string();
     opts.seats = seats;
     opts.per_group = ships;
+    opts.waypoint_speed = library_speed(&unit);
     opts.zone_out_enabled = false;
     // The zone watches the other side. A NATO flight watches DPRK.
     opts.zone_coalition = if def.nato {
@@ -598,9 +644,161 @@ pub fn build_sortie(def: &SortieDef, target: (f64, f64)) -> Result<Il2Entity, St
     Ok(group)
 }
 
+/// Waypoint speed for a library package: what the Template Builder offers
+/// for that aircraft (90% of cruise, so a B-29 box flies 320 km/h). The
+/// library used to write the template fallback of 100 km/h on every hop,
+/// and FAILSAFE times were worked out from it.
+fn library_speed(unit: &crate::template::CatalogUnit) -> f32 {
+    crate::model_spec::suggested_waypoint_speed_kmh([unit.script.as_str()])
+}
+
+/// (north, east) metres.
+type Point = (f64, f64);
+
+/// Several flights on one target, each its own lead with the template's
+/// strike (for a B-29, the heavy raid: Combat box, IP at least 10 km out,
+/// bomb run, Bombs Away, home to WP 2). Heavy boxes spawn in the Combat Box
+/// layout's diamond of boxes ([`crate::template::BLACK_THURSDAY_BOXES`]),
+/// fly at their [`HEAVY_BOX_BELOW`] height for the whole route, and keep
+/// their side offset at the IP. Every box bombs the same target and comes
+/// home to the same WP 2 (each at its own height). The package ends when
+/// every box is home or lost.
+fn build_box_raid(def: &SortieDef, target: (f64, f64)) -> Result<Il2Entity, String> {
+    use crate::template::{FlightRole, HEAVY_STRIKE_ALTITUDE_M, OrderKind, is_heavy_bomber};
+    let unit = catalog_plane(def.script_part)?;
+    let ships = def.ships.max(1);
+    let heavy = is_heavy_bomber(&unit.script);
+    // Heavy boxes spawn in the developers' combat box placement.
+    let layout = if heavy {
+        crate::template::PlaceLayout::CombatBox
+    } else {
+        TemplateOptions::default().place_layout
+    };
+    let mut seats = Vec::new();
+    // (lead seat, the IP and home heavy_strike_orders gave it, the box's
+    // place in the diamond: metres forward, metres right).
+    let mut box_ips: Vec<(usize, Point, Point, Point)> = Vec::new();
+    for b in 0..def.boxes.max(1) as usize {
+        let lead = seats.len();
+        append_seat(&mut seats, unit.clone(), ships);
+        seats[lead].role = FlightRole::Lead;
+        for _ in 1..ships {
+            append_seat(&mut seats, unit.clone(), ships);
+        }
+        for seat in &mut seats[lead..] {
+            seat.country = def.country;
+            seat.skill = def.skill;
+        }
+        apply_mission_package(&mut seats, lead, MissionPackage::Strike, 8_000.0)?;
+        if !heavy {
+            continue;
+        }
+        let below = HEAVY_BOX_BELOW[b % HEAVY_BOX_BELOW.len()];
+        let (fwd, right) = crate::template::BLACK_THURSDAY_BOXES[b % HEAVY_BOX_BELOW.len()];
+        let height = (HEAVY_STRIKE_ALTITUDE_M - below).max(1_000.0);
+        let ceiling = crate::model_spec::ceiling_m(&unit.script);
+        let height = height.min(ceiling);
+        for seat in &mut seats[lead..] {
+            seat.altitude = height;
+        }
+        let orders = &mut seats[lead].orders;
+        let point = |o: &crate::template::OrderSpec| {
+            Some((f64::from(o.wp_north_m?), f64::from(o.wp_east_m?)))
+        };
+        let home = orders
+            .iter()
+            .find(|o| o.kind == OrderKind::GotoWaypoint && o.priority >= 2)
+            .and_then(point);
+        let ip = orders
+            .iter()
+            .find(|o| o.kind == OrderKind::GotoWaypoint && o.priority < 2)
+            .and_then(point);
+        let (Some(home), Some(ip)) = (home, ip) else {
+            continue;
+        };
+        for order in orders.iter_mut() {
+            if order.kind == OrderKind::GotoWaypoint {
+                order.altitude = height;
+            }
+        }
+        box_ips.push((lead, ip, home, (fwd, right)));
+    }
+    // Each box's IP is the shared IP plus the box's place in the diamond,
+    // in the route's frame (forward from home to the IP), so every box flies
+    // a route parallel to the lead box's. A box beside or behind the lead box
+    // can have its IP inside the 10 km heavy standoff, which would pull that
+    // IP out and bend its route, so the shared IP first moves out along its
+    // radial until every box's IP is clear.
+    if let Some(&(_, ip0, home, _)) = box_ips.first() {
+        let len = ip0.0.hypot(ip0.1).max(1.0);
+        let (un, ue) = (ip0.0 / len, ip0.1 / len);
+        let clear = f64::from(crate::template::HEAVY_STRIKE_IP_M) + 50.0;
+        let offsets = |push: f64| -> Vec<(f64, f64)> {
+            let base = (ip0.0 + un * push, ip0.1 + ue * push);
+            let (fn_, fe) = (base.0 - home.0, base.1 - home.1);
+            let l = fn_.hypot(fe).max(1.0);
+            let (fn_, fe) = (fn_ / l, fe / l);
+            let (rn, re) = (-fe, fn_);
+            box_ips
+                .iter()
+                .map(|&(_, _, _, (fwd, right))| {
+                    (
+                        base.0 + fwd * fn_ + right * rn,
+                        base.1 + fwd * fe + right * re,
+                    )
+                })
+                .collect()
+        };
+        let mut push = 0.0;
+        while push < 10_000.0 && offsets(push).iter().any(|p| p.0.hypot(p.1) < clear) {
+            push += 50.0;
+        }
+        for (&(lead, ip, _, _), &(n, e)) in box_ips.iter().zip(offsets(push).iter()) {
+            for order in seats[lead].orders.iter_mut() {
+                let (Some(on), Some(oe)) = (order.wp_north_m, order.wp_east_m) else {
+                    continue;
+                };
+                if order.kind == OrderKind::GotoWaypoint
+                    && order.priority < 2
+                    && (f64::from(on), f64::from(oe)) == ip
+                {
+                    order.wp_north_m = Some(n as f32);
+                    order.wp_east_m = Some(e as f32);
+                }
+            }
+        }
+    }
+    let opts = TemplateOptions {
+        name: def.name.to_string(),
+        seats,
+        per_group: ships,
+        place_layout: layout,
+        waypoint_speed: library_speed(&unit),
+        zone_out_enabled: false,
+        zone_coalition: if def.nato {
+            ZoneCoalition::Eastern
+        } else {
+            ZoneCoalition::Western
+        },
+        ..TemplateOptions::default()
+    };
+    let mut group = generate_template(&opts)?;
+    let zone_at = zone_in_ids(&group)
+        .first()
+        .and_then(|&id| find_ref(&group, id))
+        .map(pos_of);
+    if let Some((x, _, z)) = zone_at {
+        group.translate_xz(target.0 - x, target.1 - z);
+    }
+    Ok(group)
+}
+
 /// Build one CAP patrol with the current template. `center` is the Zone IN point.
 /// The four corners and the RTB waypoint stay where the profile put them.
 pub fn build_cap(def: &SortieDef, center: (f64, f64)) -> Result<Il2Entity, String> {
+    if def.strike_only() {
+        return Err(format!("{} flies strikes only.", def.name));
+    }
     let unit = catalog_plane(def.script_part)?;
     let ships = def.ships.max(1);
     let mut seats = Vec::new();
@@ -620,6 +818,7 @@ pub fn build_cap(def: &SortieDef, center: (f64, f64)) -> Result<Il2Entity, Strin
     opts.name = def.name.to_string();
     opts.seats = seats;
     opts.per_group = ships;
+    opts.waypoint_speed = library_speed(&unit);
     opts.zone_coalition = if def.nato {
         ZoneCoalition::Eastern
     } else {
@@ -1287,7 +1486,11 @@ fn wire_side_active(
 
 /// On a timer only. Each mark is an absolute time. A mark that arrives while
 /// the cap of sorties is already out is missed. The next mark is not delayed.
-fn link_timer_only(plans: &[AirTaskInput], options: &AirOptions) -> Result<Il2Entity, String> {
+fn link_timer_only(
+    plans: &[AirTaskInput],
+    options: &AirOptions,
+    scrambles: (usize, usize),
+) -> Result<Il2Entity, String> {
     let n = plans.len();
     let mut next_id = plans
         .iter()
@@ -1412,6 +1615,48 @@ fn link_timer_only(plans: &[AirTaskInput], options: &AirOptions) -> Result<Il2En
         gate.push(stash(&mut logic, gated));
     }
 
+    // Airbase scrambles take credits like sorties: one proxy plan per
+    // request. `scramble::link_activation` wires the field's request to the
+    // gate and the start to the field's launch.
+    let mut proxy_nato = Vec::new();
+    for (nato, count) in [(true, scrambles.0), (false, scrambles.1)] {
+        let side = if nato { "NATO" } else { "DPRK" };
+        for k in 0..count {
+            let (x, y, z) = at(gate.len(), 0);
+            let started = timer(
+                &format!("{SCRAMBLE_PROXY} {side} Start {}", k + 1),
+                0.0,
+                100,
+                true,
+                &mut next_id,
+                x,
+                y,
+                z,
+            );
+            start.push(stash(&mut logic, started));
+            let gated = timer(
+                &format!("{SCRAMBLE_PROXY} {side} Gate {}", k + 1),
+                0.0,
+                100,
+                true,
+                &mut next_id,
+                x,
+                y,
+                z + 20.0,
+            );
+            gate.push(stash(&mut logic, gated));
+            proxy_nato.push(nato);
+        }
+    }
+    let total = gate.len();
+    let is_nato = |p: usize| {
+        if p < n {
+            copies[p].nato
+        } else {
+            proxy_nato[p - n]
+        }
+    };
+
     let (x, y, z) = at(0, 2);
     let weights: Vec<i32> = copies.iter().map(|copy| copy.weight).collect();
     let times: Vec<f64> = copies.iter().map(|copy| copy.time).collect();
@@ -1437,8 +1682,8 @@ fn link_timer_only(plans: &[AirTaskInput], options: &AirOptions) -> Result<Il2En
     held.extend(gate.iter().copied());
     let mut release_ids = Vec::new();
     if options.launch_while_active {
-        let nato: Vec<usize> = (0..n).filter(|&p| copies[p].nato).collect();
-        let dprk: Vec<usize> = (0..n).filter(|&p| !copies[p].nato).collect();
+        let nato: Vec<usize> = (0..total).filter(|&p| is_nato(p)).collect();
+        let dprk: Vec<usize> = (0..total).filter(|&p| !is_nato(p)).collect();
         let (nx, ny, nz) = at(0, 6);
         let (nato_stop, nato_restore) = wire_side_active(
             &mut logic,
@@ -1466,7 +1711,7 @@ fn link_timer_only(plans: &[AirTaskInput], options: &AirOptions) -> Result<Il2En
             &start,
         );
         for (plans, restores) in [(&nato, &nato_restore), (&dprk, &dprk_restore)] {
-            for &p in plans {
+            for &p in plans.iter().filter(|&&p| p < n) {
                 let end = copies[p].end;
                 if let Some(node) = find_mut(&mut copies[p].root, end) {
                     for id in restores {
@@ -1481,7 +1726,7 @@ fn link_timer_only(plans: &[AirTaskInput], options: &AirOptions) -> Result<Il2En
         let mut hold = deactivate("Hold Launches", &mut next_id, x, y, z + 140.0);
         affect(&mut hold, held.clone());
         let hold_id = stash(&mut logic, hold);
-        for p in 0..n {
+        for p in 0..total {
             set_targets_on(&mut logic, gate[p], vec![start[p], hold_id]);
         }
         let mut release = activate("Release Launches", &mut next_id, x, y, z + 200.0);
@@ -1640,12 +1885,23 @@ fn pulse_out_ids(root: &Il2Entity) -> Vec<i32> {
 
 /// Clone `plans` into one Air Tasking group and wire the queue.
 pub fn link_air_task(plans: &[AirTaskInput], options: &AirOptions) -> Result<Il2Entity, String> {
+    link_air_task_with(plans, options, (0, 0))
+}
+
+/// [`link_air_task`] with `scrambles` (NATO, DPRK) proxy plans in the
+/// per-side "Active at once" credits (on a timer only), so airbase
+/// scrambles and sorties share one cap.
+pub fn link_air_task_with(
+    plans: &[AirTaskInput],
+    options: &AirOptions,
+    scrambles: (usize, usize),
+) -> Result<Il2Entity, String> {
     if plans.is_empty() {
         return Err("add at least one sortie".into());
     }
     let options = clamped(options);
     if options.trigger == AirTrigger::Clock {
-        return link_timer_only(plans, &options);
+        return link_timer_only(plans, &options, scrambles);
     }
     let n = plans.len();
     let mut wanted: Vec<(Vec<i32>, i32)> = Vec::with_capacity(n);
@@ -2834,6 +3090,167 @@ fn mcu(kind: &str, name: &str, next_id: &mut i32, x: f64, y: f64, z: f64) -> Il2
     e
 }
 
+/// One scramble request's place in a credit pool.
+pub struct ScrambleProxy {
+    pub gate: i32,
+    pub start: i32,
+    /// What hands the credit back: that side's Restore timers, or Release
+    /// Launches when one sortie at a time holds every launch.
+    pub release: Vec<i32>,
+}
+
+/// Proxy plans for `nato`'s side, in order, from the group that holds the
+/// most of them (Air Tasking Logic or Scramble Activation).
+pub fn scramble_proxies(root: &Il2Entity, nato: bool) -> Vec<ScrambleProxy> {
+    let side = if nato { "NATO" } else { "DPRK" };
+    let mut best: Vec<ScrambleProxy> = Vec::new();
+    let mut groups = Vec::new();
+    root.for_each(&mut |e| {
+        if e.block_type == "Group"
+            && e.children.iter().any(|c| {
+                c.name()
+                    .is_some_and(|n| n.starts_with(&format!("{SCRAMBLE_PROXY} {side} Gate ")))
+            })
+        {
+            groups.push(e.clone());
+        }
+    });
+    for g in &groups {
+        let named = |name: &str| {
+            g.children
+                .iter()
+                .find(|c| c.name() == Some(name))
+                .and_then(|c| c.index)
+        };
+        let mut release: Vec<i32> = (1..)
+            .map_while(|i| named(&format!("{side} Restore {i}")))
+            .collect();
+        if release.is_empty() {
+            release.extend(named("Release Launches"));
+        }
+        let found: Vec<ScrambleProxy> = (1..)
+            .map_while(|k| {
+                Some(ScrambleProxy {
+                    gate: named(&format!("{SCRAMBLE_PROXY} {side} Gate {k}"))?,
+                    start: named(&format!("{SCRAMBLE_PROXY} {side} Start {k}"))?,
+                    release: release.clone(),
+                })
+            })
+            .collect();
+        if found.len() > best.len() {
+            best = found;
+        }
+    }
+    best
+}
+
+/// A credit pool for scrambles alone (no Air Tasking on a timer in the
+/// mission): `nato_active` / `dprk_active` credits per side, a proxy plan per
+/// request. Starters and restores begin switched off, as in Air Tasking.
+pub fn scramble_activation(
+    options: &AirOptions,
+    nato_n: usize,
+    dprk_n: usize,
+    anchor: (f64, f64),
+    next_id: &mut i32,
+) -> Il2Entity {
+    let (x, z) = anchor;
+    let y = 0.0;
+    let at = |col: usize, row: usize| (x + 400.0 + row as f64 * 30.0, z + col as f64 * 50.0);
+    let mut logic = Vec::new();
+    let mut gate = Vec::new();
+    let mut start = Vec::new();
+    let mut sides = Vec::new();
+    for (nato, count) in [(true, nato_n), (false, dprk_n)] {
+        let side = if nato { "NATO" } else { "DPRK" };
+        for k in 0..count {
+            let (px, pz) = at(gate.len(), 0);
+            let s = timer(
+                &format!("{SCRAMBLE_PROXY} {side} Start {}", k + 1),
+                0.0,
+                100,
+                true,
+                next_id,
+                px,
+                y,
+                pz,
+            );
+            start.push(stash(&mut logic, s));
+            let g = timer(
+                &format!("{SCRAMBLE_PROXY} {side} Gate {}", k + 1),
+                0.0,
+                100,
+                true,
+                next_id,
+                px + 20.0,
+                y,
+                pz,
+            );
+            gate.push(stash(&mut logic, g));
+            sides.push(nato);
+        }
+    }
+    let nato: Vec<usize> = (0..gate.len()).filter(|&p| sides[p]).collect();
+    let dprk: Vec<usize> = (0..gate.len()).filter(|&p| !sides[p]).collect();
+    let (nx, nz) = at(0, 4);
+    wire_side_active(
+        &mut logic,
+        next_id,
+        nx,
+        y,
+        nz,
+        "NATO",
+        &nato,
+        options.nato_active,
+        &gate,
+        &start,
+    );
+    let (dx, dz) = at(8, 4);
+    wire_side_active(
+        &mut logic,
+        next_id,
+        dx,
+        y,
+        dz,
+        "DPRK",
+        &dprk,
+        options.dprk_active,
+        &gate,
+        &start,
+    );
+    let mut off = Vec::new();
+    collect_disabled(&mut logic, &mut off);
+    let mut disarm = deactivate(DISARM_START, next_id, x, y, z - 40.0);
+    affect(&mut disarm, off);
+    let disarm_id = stash(&mut logic, disarm);
+    let mut begin = mcu(
+        "MCU_TR_MissionBegin",
+        "Scramble Activation Begin",
+        next_id,
+        x,
+        y,
+        z - 80.0,
+    );
+    begin.set_property("Enabled", "1");
+    begin.set_targets(vec![disarm_id]);
+    logic.push(begin);
+    let mut group = Il2Entity::new("Group");
+    group.index = Some(*next_id);
+    group.set_property("Index", next_id.to_string());
+    *next_id += 1;
+    group.set_name(SCRAMBLE_GROUP);
+    group.set_property(
+        "Desc",
+        format!(
+            "\"Scrambles only: {} NATO and {} DPRK at once\"",
+            options.nato_active.max(1),
+            options.dprk_active.max(1)
+        ),
+    );
+    group.children = logic;
+    group
+}
+
 fn timer(
     name: &str,
     time: f64,
@@ -2888,6 +3305,7 @@ mod tests {
             side: if nato { "NATO" } else { "DPRK" },
             script_part: if nato { "f80c10" } else { "yak9p" },
             ships: 1,
+            boxes: 1,
             country: if nato { 601 } else { 502 },
             skill: 2,
             nato,
@@ -2964,6 +3382,469 @@ mod tests {
                     .map(str::to_string)
             })
             .collect()
+    }
+
+    fn b29_raid() -> SortieDef {
+        builtin_library()
+            .iter()
+            .find(|def| def.id == "b29_raid")
+            .expect("B-29 raid in the library")
+            .clone()
+    }
+
+    fn prop_f(e: &Il2Entity, key: &str) -> f64 {
+        e.property(key).and_then(|v| v.parse().ok()).unwrap_or(f64::NAN)
+    }
+
+    /// Box suffixes in wiring order: "", " 2", " 3", " 4".
+    const BOXES: [&str; 4] = ["", " 2", " 3", " 4"];
+
+    #[test]
+    fn b29_raid_is_four_boxes_of_sixteen_stacked_like_black_thursday() {
+        let def = b29_raid();
+        assert!(def.nato && def.strike_only());
+        assert!(build_cap(&def, (0.0, 0.0)).is_err());
+        let root = build_sortie(&def, (200_000.0, 150_000.0)).expect("raid");
+        let mut planes = Vec::new();
+        root.for_each(&mut |e| {
+            if e.block_type == "Plane" {
+                planes.push(e.clone());
+            }
+        });
+        assert_eq!(planes.len(), 64);
+        assert!(planes.iter().all(|p| p
+            .property("Script")
+            .is_some_and(|s| s.to_ascii_lowercase().contains("simpleb29"))));
+        let mut lead_heights: Vec<i64> = planes
+            .iter()
+            .filter(|p| prop_f(p, "NumberInFormation") == 0.0)
+            .map(|p| prop_f(p, "YPos").round() as i64)
+            .collect();
+        assert_eq!(lead_heights, vec![7500, 8000, 7000, 6500]);
+        lead_heights.sort();
+        // Each box flies its route at its own height.
+        let mut entity_height = std::collections::HashMap::new();
+        root.for_each(&mut |e| {
+            if e.block_type == "MCU_TR_Entity" {
+                let plane = e
+                    .property("MisObjID")
+                    .and_then(|v| v.parse::<i32>().ok())
+                    .and_then(|id| planes.iter().find(|p| p.index == Some(id)));
+                if let (Some(id), Some(plane)) = (e.index, plane) {
+                    entity_height.insert(id, prop_f(plane, "YPos"));
+                }
+            }
+        });
+        let mut checked = 0;
+        root.for_each(&mut |e| {
+            if e.block_type == "MCU_Waypoint" {
+                let lead = e.objects.first().and_then(|o| entity_height.get(o));
+                assert_eq!(Some(prop_f(e, "YPos")), lead.copied(), "{:?}", e.name());
+                checked += 1;
+            }
+        });
+        assert_eq!(checked, 12, "IP, bomb run and home for each box");
+        // The boxes spawn apart: no lead within 1.5 km of another.
+        let leads: Vec<(f64, f64)> = planes
+            .iter()
+            .filter(|p| prop_f(p, "NumberInFormation") == 0.0)
+            .map(|p| (prop_f(p, "XPos"), prop_f(p, "ZPos")))
+            .collect();
+        for i in 0..leads.len() {
+            for j in i + 1..leads.len() {
+                let d = (leads[i].0 - leads[j].0).hypot(leads[i].1 - leads[j].1);
+                assert!(d > 1_500.0, "boxes {i} and {j} spawn {d:.0} m apart");
+            }
+        }
+        assert!(inspect_air_plan(&root).is_ok());
+    }
+
+    #[test]
+    fn b29_raid_boxes_spawn_in_the_black_thursday_slots() {
+        use crate::template::BLACK_THURSDAY_BOX;
+        let root = build_sortie(&b29_raid(), (200_000.0, 150_000.0)).expect("raid");
+        let mut planes = Vec::new();
+        root.for_each(&mut |e| {
+            if e.block_type == "Plane" {
+                planes.push(e.clone());
+            }
+        });
+        let mut boxes_checked = 0;
+        for lead in planes.iter().filter(|p| prop_f(p, "NumberInFormation") == 0.0) {
+            let lead_entity = lead.property("LinkTrId").unwrap().to_string();
+            let h = prop_f(lead, "YOri").to_radians();
+            let (fx, fz) = (h.cos(), h.sin());
+            let (rx, rz) = (-h.sin(), h.cos());
+            let (lx, ly, lz) = (prop_f(lead, "XPos"), prop_f(lead, "YPos"), prop_f(lead, "ZPos"));
+            let mut members = 0;
+            for p in &planes {
+                // Wingmen of this box: their entity follows the lead entity.
+                let entity = find_id(&root, p.property("LinkTrId").unwrap().parse().unwrap())
+                    .unwrap();
+                let follows = entity
+                    .targets
+                    .iter()
+                    .any(|t| t.to_string() == lead_entity);
+                if !follows && p.index != lead.index {
+                    continue;
+                }
+                let n = prop_f(p, "NumberInFormation") as usize;
+                let (dx, dz) = (prop_f(p, "XPos") - lx, prop_f(p, "ZPos") - lz);
+                let fwd = dx * fx + dz * fz;
+                let right = dx * rx + dz * rz;
+                let (bf, br, bu) = BLACK_THURSDAY_BOX[n];
+                assert!(
+                    (fwd - bf).abs() < 1.0 && (right - br).abs() < 1.0,
+                    "seat {n}: ({fwd:.0}, {right:.0}) vs ({bf}, {br})"
+                );
+                assert!((prop_f(p, "YPos") - ly - bu).abs() < 0.5, "seat {n} height");
+                assert!((prop_f(p, "YOri") - prop_f(lead, "YOri")).abs() < 0.01);
+                members += 1;
+            }
+            assert_eq!(members, 16);
+            boxes_checked += 1;
+        }
+        assert_eq!(boxes_checked, 4);
+        // The four boxes: the Black Thursday diamond of boxes, one heading.
+        let leads: Vec<&Il2Entity> = planes
+            .iter()
+            .filter(|p| prop_f(p, "NumberInFormation") == 0.0)
+            .collect();
+        let a = leads[0];
+        let h = prop_f(a, "YOri").to_radians();
+        for (b, lead) in leads.iter().enumerate() {
+            let (dx, dz) = (prop_f(lead, "XPos") - prop_f(a, "XPos"), prop_f(lead, "ZPos") - prop_f(a, "ZPos"));
+            let fwd = dx * h.cos() + dz * h.sin();
+            let right = -dx * h.sin() + dz * h.cos();
+            let (bf, br) = crate::template::BLACK_THURSDAY_BOXES[b];
+            assert!(
+                (fwd - bf).abs() < 60.0 && (right - br).abs() < 60.0,
+                "box {b} lead at ({fwd:.0}, {right:.0}), Black Thursday ({bf}, {br})"
+            );
+            assert!((prop_f(lead, "YOri") - prop_f(a, "YOri")).abs() < 1.0, "box {b} heading");
+        }
+        let mut densities = Vec::new();
+        root.for_each(&mut |e| {
+            if e.block_type == "MCU_CMD_Formation" {
+                densities.push(e.property("FormationDensity").unwrap().to_string());
+            }
+        });
+        assert!(!densities.is_empty() && densities.iter().all(|d| d == "1"), "{densities:?}");
+    }
+
+    #[test]
+    fn b29_raid_ends_when_every_box_is_home_or_lost() {
+        let root = build_sortie(&b29_raid(), (200_000.0, 150_000.0)).expect("raid");
+        let home = only(&root, crate::template::FLIGHTS_HOME);
+        assert_eq!(home.property("Counter"), Some("4"));
+        assert_eq!(names_of(&root, &home.targets), vec!["MISSION END"]);
+        // The last kill no longer pulses MISSION END beside FLIGHTS HOME.
+        assert!(only(&root, crate::template::ALL_DESTROYED).targets.is_empty());
+        for k in BOXES {
+            let done = format!("Flight Done{k}");
+            let prox = names_of(&root, &only(&root, &format!("WP 2 Prox{k}")).targets);
+            assert!(prox.contains(&done), "WP 2 Prox{k} → {prox:?}");
+            assert!(!prox.iter().any(|n| n == "MISSION END"));
+            let failsafe = names_of(&root, &only(&root, &format!("FAILSAFE WP2{k}")).targets);
+            assert_eq!(failsafe, vec![done.clone()]);
+            let lost = only(&root, &format!("Flight Lost{k}"));
+            assert_eq!(lost.property("Counter"), Some("16"));
+            assert_eq!(names_of(&root, &lost.targets), vec![done.clone()]);
+            let done_node = only(&root, &done);
+            assert_eq!(done_node.property("Counter"), Some("1"));
+            assert_eq!(
+                names_of(&root, &done_node.targets),
+                vec![
+                    crate::template::FLIGHTS_HOME.to_string(),
+                    format!("Flight Force Complete{k}"),
+                    format!("Flight Cleanup{k}"),
+                ]
+            );
+            // The box leaves at once: its lead's orders end, then its 16
+            // aircraft are deactivated, without waiting for the other boxes.
+            let force = only(&root, &format!("Flight Force Complete{k}"));
+            assert_eq!(force.property("Priority"), Some("2"));
+            assert_eq!(force.objects, only(&root, &format!("WP 2 Prox{k}")).objects[..1]);
+            let cleanup = only(&root, &format!("Flight Cleanup{k}"));
+            assert_eq!(cleanup.property("Time"), Some("2"));
+            let off = only(&root, &format!("Deactivate Flight{k}"));
+            assert_eq!(names_of(&root, &cleanup.targets), vec![format!("Deactivate Flight{k}")]);
+            assert_eq!(off.objects.len(), 16);
+        }
+        // Home is reached 10 km out, and the home proximity reaches from its
+        // ground mark up to the box's height.
+        for k in BOXES {
+            let prox = only(&root, &format!("WP 2 Prox{k}"));
+            let d = prop_f(prox, "Distance");
+            let y = prop_f(prox, "YPos");
+            assert!(d > y + 1_000.0, "WP 2 Prox{k}: {d} m at {y} m");
+        }
+        let mut home_areas = Vec::new();
+        root.for_each(&mut |e| {
+            if e.block_type == "MCU_Waypoint" && e.property("Priority") == Some("2") {
+                home_areas.push(e.property("Area").unwrap().to_string());
+            }
+        });
+        assert!(home_areas.len() == 4 && home_areas.iter().all(|a| a == "10000"), "{home_areas:?}");
+        // Arriving home (Mission Complete) ends that box only.
+        let mut completes = 0;
+        root.for_each(&mut |e| {
+            if e.block_type == "MCU_Timer"
+                && e.name().is_some_and(|n| n.starts_with("Mission Complete"))
+            {
+                let to = names_of(&root, &e.targets);
+                assert!(!to.iter().any(|n| n == "MISSION END"), "{:?} → {to:?}", e.name());
+                assert!(to.iter().all(|n| n.starts_with("Flight Done")), "{to:?}");
+                completes += 1;
+            }
+        });
+        assert_eq!(completes, 4);
+        // Every bomber's OnKilled counts toward its own box.
+        let mut lost_hooks = 0;
+        root.for_each(&mut |e| {
+            if e.block_type != "MCU_TR_Entity" {
+                return;
+            }
+            for wrap in e.children.iter().filter(|c| c.block_type == "OnEvents") {
+                for ev in &wrap.children {
+                    let tar = ev.property("TarId").and_then(|v| v.parse().ok());
+                    let name = tar.and_then(|t| find_id(&root, t)).and_then(|t| t.name());
+                    if ev.property("Type") == Some("13")
+                        && name.is_some_and(|n| n.starts_with("Flight Lost"))
+                    {
+                        lost_hooks += 1;
+                    }
+                }
+            }
+        });
+        assert_eq!(lost_hooks, 64);
+    }
+
+    #[test]
+    fn library_packages_fly_the_builders_cruise_speed() {
+        let root = build_sortie(&b29_raid(), (200_000.0, 150_000.0)).expect("raid");
+        let mut speeds = Vec::new();
+        root.for_each(&mut |e| {
+            if e.block_type == "MCU_Waypoint" {
+                speeds.push(e.property("Speed").unwrap().to_string());
+            }
+        });
+        // B-29 cruise 350 km/h × 0.9, as the Template Builder suggests.
+        assert!(speeds.len() == 12 && speeds.iter().all(|v| v == "320"), "{speeds:?}");
+        // FAILSAFE WP2 is three times the home leg at that speed, not at 100.
+        for k in BOXES {
+            let t = prop_f(only(&root, &format!("FAILSAFE WP2{k}")), "Time");
+            assert!(t < 1_000.0, "FAILSAFE WP2{k} {t:.0} s");
+        }
+        let f80 = builtin_library().iter().find(|d| d.id == "f80_strike").unwrap();
+        let root = build_sortie(f80, (200_000.0, 150_000.0)).unwrap();
+        root.for_each(&mut |e| {
+            if e.block_type == "MCU_Waypoint" {
+                assert_ne!(e.property("Speed"), Some("100"));
+            }
+        });
+    }
+
+    #[test]
+    fn b29_raid_bombs_away_listens_to_its_own_box() {
+        let root = build_sortie(&b29_raid(), (200_000.0, 150_000.0)).expect("raid");
+        let mut plane_names: Vec<String> = Vec::new();
+        root.for_each(&mut |e| {
+            if e.block_type == "Plane" {
+                plane_names.push(e.name().unwrap_or_default().to_string());
+            }
+        });
+        let mut seen: Vec<String> = Vec::new();
+        for k in BOXES {
+            let ct = only(&root, &format!("Bombs Away{k}"));
+            let names: Vec<String> = ct
+                .properties
+                .iter()
+                .filter(|(key, _)| key == "ObjectName")
+                .map(|(_, v)| v.trim_matches('"').to_string())
+                .collect();
+            assert_eq!(names.len(), 16, "Bombs Away{k}");
+            assert!(names.iter().all(|n| plane_names.contains(n)));
+            assert!(names.iter().all(|n| !seen.contains(n)), "boxes share a name");
+            seen.extend(names);
+        }
+        assert_eq!(seen.len(), 64);
+    }
+
+    #[test]
+    fn placing_the_b29_raid_moves_every_box_route() {
+        let mut root = build_sortie(&b29_raid(), (200_000.0, 150_000.0)).expect("raid");
+        let wp = |root: &Il2Entity, id: i32| {
+            let e = find_id(root, id).unwrap();
+            (prop_f(e, "XPos"), prop_f(e, "ZPos"))
+        };
+        let named = |root: &Il2Entity, n: &str| {
+            let e = only(root, n);
+            (prop_f(e, "XPos"), prop_f(e, "ZPos"))
+        };
+        // Each box: (its home prox, the waypoint under it, the other waypoints).
+        let boxes = |root: &Il2Entity| -> Vec<(String, i32, Vec<i32>)> {
+            BOXES
+                .iter()
+                .map(|k| {
+                    let prox = only(root, &format!("WP 2 Prox{k}"));
+                    let lead = prox.objects[0];
+                    let mut mine = Vec::new();
+                    root.for_each(&mut |e| {
+                        if e.block_type == "MCU_Waypoint" && e.objects.contains(&lead) {
+                            mine.push(e.index.unwrap());
+                        }
+                    });
+                    let at = (prop_f(prox, "XPos"), prop_f(prox, "ZPos"));
+                    let home = *mine
+                        .iter()
+                        .min_by(|a, b| {
+                            let (pa, pb) = (wp(root, **a), wp(root, **b));
+                            (pa.0 - at.0)
+                                .hypot(pa.1 - at.1)
+                                .total_cmp(&(pb.0 - at.0).hypot(pb.1 - at.1))
+                        })
+                        .unwrap();
+                    (format!("WP 2 Prox{k}"), home, mine)
+                })
+                .collect()
+        };
+        // Later boxes: (IP, home, bomb run) offsets from WP 1, WP 2, target.
+        let shape = |root: &Il2Entity| -> Vec<(i64, i64, i64)> {
+            let ip0 = named(root, "WP 1");
+            let home0 = named(root, "WP 2");
+            let target = named(root, "Zone IN");
+            boxes(root)
+                .iter()
+                .skip(1)
+                .map(|(_, home, ids)| {
+                    let d = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
+                    let run = *ids
+                        .iter()
+                        .min_by(|a, b| d(wp(root, **a), target).total_cmp(&d(wp(root, **b), target)))
+                        .unwrap();
+                    let ip = *ids.iter().find(|id| **id != *home && **id != run).unwrap();
+                    (
+                        d(wp(root, ip), ip0).round() as i64,
+                        d(wp(root, *home), home0).round() as i64,
+                        d(wp(root, run), target).round() as i64,
+                    )
+                })
+                .collect()
+        };
+        let before = shape(&root);
+        // An IP beside the lead's may be pulled back out to 10 km from the
+        // target (the heavy-strike rule), so it can sit closer than the stack.
+        // Boxes share WP 2's point (each at its own height) and the target.
+        assert!(before.iter().all(|(ip, home, run)| *ip > 300 && *home == 0 && *run == 0));
+        // Turn the raid round: start east of the target instead of south.
+        let pose = crate::template::StrikePose {
+            target_x: 250_000.0,
+            target_z: 180_000.0,
+            start_x: 250_000.0,
+            start_z: 230_000.0,
+            ip_x: 258_000.0,
+            ip_z: 194_000.0,
+        };
+        assert!(crate::template::place_strike_at(&mut root, pose));
+        assert_eq!(shape(&root), before, "later boxes kept their place on the route");
+        for (prox, home, _) in boxes(&root) {
+            let at = named(&root, &prox);
+            let h = wp(&root, home);
+            assert!((at.0 - h.0).abs() < 1.0 && (at.1 - h.1).abs() < 1.0, "{prox} off its home");
+            let d = (h.0 - pose.start_x).hypot(h.1 - pose.start_z);
+            assert!(d < 7_000.0, "{prox}: home {d:.0} m from the start");
+        }
+    }
+
+    #[test]
+    fn b29_raid_loads_back_into_the_builder_and_rebuilds_the_same_logic() {
+        let root = build_sortie(&b29_raid(), (200_000.0, 150_000.0)).expect("raid");
+        let loaded = crate::template::load_template(&root, &bundled_catalog()).expect("load");
+        assert!(loaded.native_format);
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .all(|w| !w.contains("Flight") && !w.contains("FLIGHTS")),
+            "{:?}",
+            loaded.warnings
+        );
+        let leads: Vec<usize> = crate::template::lead_indexes(&loaded.options.seats);
+        assert_eq!(leads.len(), 4);
+        // Four boxes, each turned to its route and in its own stack slot:
+        // the Builder still sees Combat Box, 16 per group.
+        assert_eq!(
+            loaded.options.place_layout,
+            crate::template::PlaceLayout::CombatBox
+        );
+        assert_eq!(loaded.options.per_group, 16);
+        assert!(
+            !loaded.warnings.iter().any(|w| w.contains("Non-standard placement")),
+            "{:?}",
+            loaded.warnings
+        );
+        let again = generate_template(&loaded.options).expect("rebuild");
+        let home = only(&again, crate::template::FLIGHTS_HOME);
+        assert_eq!(home.property("Counter"), Some("4"));
+        for k in BOXES {
+            only(&again, &format!("Flight Lost{k}"));
+        }
+        if let Ok(path) = std::env::var("B29_RAID_SAMPLE_OUT") {
+            std::fs::write(path, serialize_group(&root)).unwrap();
+        }
+    }
+
+    #[test]
+    fn b29_raid_aim_points_take_the_bomb_run_and_bombs_away_with_them() {
+        use crate::template::{place_flight_attack_areas, separable_flight_attacks};
+        let mut root = build_sortie(&b29_raid(), (200_000.0, 150_000.0)).expect("raid");
+        let slots = separable_flight_attacks(&root);
+        assert_eq!(slots.len(), 3, "boxes 2–4 each have an aim point");
+        let pos = |root: &Il2Entity, e: &Il2Entity| {
+            let e = find_id(root, e.index.unwrap()).unwrap();
+            (prop_f(e, "XPos"), prop_f(e, "ZPos"))
+        };
+        let ct1 = only(&root, "Bombs Away").clone();
+        let ct2 = only(&root, "Bombs Away 2").clone();
+        let ct1_at = pos(&root, &ct1);
+        // Box 2's bomb run: its waypoint on the target with the 10 km Area.
+        let lead2 = only(&root, "WP 2 Prox 2").objects[0];
+        let mut run2 = None;
+        root.for_each(&mut |e| {
+            if e.block_type == "MCU_Waypoint"
+                && e.objects.contains(&lead2)
+                && e.property("Area") == Some("10000")
+            {
+                run2 = Some(e.clone());
+            }
+        });
+        let run2 = run2.expect("box 2 bomb run");
+        let aim = (215_000.0, 160_000.0);
+        place_flight_attack_areas(&mut root, &[(slots[0].ordinal, aim.0, aim.1)]);
+        let close = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1) < 1.0;
+        assert!(close(pos(&root, &run2), aim), "bomb run follows the aim point");
+        assert!(close(pos(&root, &ct2), aim), "Bombs Away 2 follows the aim point");
+        assert!(close(pos(&root, &ct1), ct1_at), "box 1 stays on the main target");
+        let mut areas = Vec::new();
+        root.for_each(&mut |e| {
+            if e.block_type == "MCU_CMD_AttackArea" {
+                areas.push((prop_f(e, "XPos"), prop_f(e, "ZPos")));
+            }
+        });
+        assert!(close(areas[slots[0].ordinal], aim));
+        assert!(close(areas[0], ct1_at));
+        // Placing the mission again keeps box 2's bomb run on its aim point.
+        let pose = crate::template::StrikePose {
+            target_x: 200_000.0,
+            target_z: 150_000.0,
+            start_x: 180_000.0,
+            start_z: 170_000.0,
+            ip_x: 190_000.0,
+            ip_z: 165_000.0,
+        };
+        assert!(crate::template::place_strike_at(&mut root, pose));
+        assert!(close(pos(&root, &run2), aim), "re-placing left the aim alone");
     }
 
     #[test]

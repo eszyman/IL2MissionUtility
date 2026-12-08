@@ -30,9 +30,9 @@
 //! * World coordinates are game meters: X is north (up on the map), Z is
 //!   east. The map image uses UV and the screen uses `Pos2`; convert only
 //!   through the functions at the bottom of this file.
-//! * Drawn-mark undo/redo lives in [`map`]: `drawn_marks` is the stack of
-//!   what exists; the `redo_*` stacks mirror it for Ctrl-Y. Any new drawing
-//!   clears the redo stacks.
+//! * Map undo/redo is one history in [`map`] (`MapHistory`): every change to
+//!   the map's forces, drawings or AO becomes a step when the frame settles,
+//!   so unit drags, drawings and Clears undo in the order they were made.
 //! * `status` (`Status`) is the single bottom line: `Info`/`Warn` are soft
 //!   placement notes (orange), `Error` is a hard failure.
 
@@ -57,7 +57,7 @@ use crate::bombers::{
 use crate::duplicate::apply_overrides;
 use crate::flights::FlightConfig;
 use crate::frontlines::{BATTLES, ImportedFighterPack, MapRefGroup, Season, timeline_index};
-use crate::harvest::{DEFAULT_DB_DIR, DEFAULT_MISSIONS_DIR, GenWatcher, HarvestConfig};
+use crate::harvest::{DEFAULT_MISSIONS_DIR, GenWatcher, HarvestConfig};
 use crate::help::{self, HelpTopic};
 use crate::shell::{self, Severity};
 use crate::terrain::HeightStore;
@@ -99,14 +99,18 @@ use crate::weapon_range::ArmyUnitKind;
 /// Airfield is `src/ui/airfield.rs`.
 mod builder;
 use builder::{TemplateSnapshot, TplSelect, default_template_seats};
+#[cfg(test)]
+use builder::TplSpecial;
 mod map;
 use map::{
-    DrawnMark, GroundHit, KoreaMapLayer, MAP_TOOLS, MapAction, MapArmySlot, MapDock,
-    MapDrawingMode, MapForces, ShipHit,
+    DrawnMark, GroundHit, KoreaMapLayer, MAP_TOOLS, MapArmySlot, MapDock,
+    MapDrawingMode, ShipHit,
 };
 mod airfield;
 mod cloud_preview;
 mod mission;
+mod scramble;
+mod settings;
 pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -121,6 +125,10 @@ pub fn run() -> eframe::Result {
         Box::new(|cc| {
             theme::apply(&cc.egui_ctx);
             let mut app = GroupGeneratorApp::default();
+            app.load_settings();
+            if app.settings_saved.is_empty() {
+                app.settings_saved = app.settings_text();
+            }
             app.mark_saved(AppMode::Template);
             app.mark_saved(AppMode::Map);
             Ok(Box::new(app))
@@ -138,6 +146,10 @@ enum AppMode {
     Map,
     AirTasking,
     Mission,
+    /// The Forces overview: units placed on the map.
+    Forces,
+    /// Folders the utility reads and exports to, and the harvester.
+    Settings,
 }
 
 /// Status-slot index. Fighter Pack and Exclusive stay addressable after they
@@ -152,28 +164,232 @@ fn mode_slot(mode: AppMode) -> usize {
         AppMode::Map => 5,
         AppMode::AirTasking => 6,
         AppMode::Mission => 7,
+        AppMode::Forces => 8,
+        AppMode::Settings => 9,
     }
 }
 
-/// Rail order. Map is listed first and Mission last. The app still opens on
-/// Template. Ctrl 1–6 follow this list. Fighter packs and exclusive plans are
-/// sections of Mission Tasking, not their own tabs.
-const MODES: [(AppMode, &str); 6] = [
+/// Top-level rail items, in order. Ctrl 1–4 follow this list. The app opens
+/// on Forces › Template.
+const MODES: [(AppMode, &str); 4] = [
     (AppMode::Map, "Map"),
-    (AppMode::Template, "Template"),
-    (AppMode::Recon, "Army Generator"),
-    (AppMode::AirTasking, "Mission Tasking"),
-    (AppMode::Airfield, "Airfields"),
+    (AppMode::Forces, "Forces"),
     (AppMode::Mission, "Mission"),
+    (AppMode::Settings, "Settings"),
 ];
 
-/// Which part of Mission Tasking is on screen. The rail stays on Air Tasking.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TaskView {
-    Tasking,
-    Objectives,
-    Exclusive,
+/// One item of the navigation tree in the rail.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Page {
+    Map,
+    Airfields,
+    Forces,
+    Template,
+    Army,
+    Library,
+    Activation,
     Fighters,
+    Mission,
+    Objectives,
+    Weather,
+    Briefing,
+    Settings,
+}
+
+/// The rail tree: page, label, depth. A child sits under the item above it
+/// with a smaller depth. Every item is always shown.
+const NAV: [(Page, &str, u8); 13] = [
+    (Page::Map, "Map", 0),
+    (Page::Airfields, "Airfields", 1),
+    (Page::Forces, "Forces", 0),
+    (Page::Template, "Template", 1),
+    (Page::Army, "Army Generator", 2),
+    (Page::Library, "Air Support Library", 2),
+    (Page::Activation, "Activation", 3),
+    (Page::Fighters, "Automatic Fighters", 1),
+    (Page::Mission, "Mission", 0),
+    (Page::Objectives, "Objectives", 1),
+    (Page::Weather, "Weather", 1),
+    (Page::Briefing, "Briefing", 1),
+    (Page::Settings, "Settings", 0),
+];
+
+/// The Air Support Library page, or its Activation › Timer sub-mode (same
+/// work mode: the sorties and when they may launch).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AirView {
+    Library,
+    Timer,
+    /// Activation › Scramble: airbase scrambles and the shared cap.
+    Scramble,
+}
+
+/// Activation's sub-modes: sorties on a launch timer, or exclusive plans.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ActivationView {
+    Timer,
+    Exclusive,
+    Scramble,
+}
+
+/// Which part of Mission is on screen. All is the summary.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MissionView {
+    All,
+    Objectives,
+    Weather,
+    Briefing,
+}
+
+impl Page {
+    fn mode(self) -> AppMode {
+        match self {
+            Page::Map => AppMode::Map,
+            Page::Airfields => AppMode::Airfield,
+            Page::Forces => AppMode::Forces,
+            Page::Template => AppMode::Template,
+            Page::Army => AppMode::Recon,
+            Page::Library | Page::Activation => AppMode::AirTasking,
+            Page::Fighters => AppMode::Fighter,
+            Page::Mission | Page::Objectives | Page::Weather | Page::Briefing => AppMode::Mission,
+            Page::Settings => AppMode::Settings,
+        }
+    }
+}
+
+/// Template Builder sub-mode: place the formation, or edit its orders.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TplView {
+    Formation,
+    Battle,
+}
+
+/// Where Template › Send to puts the template.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TplSend {
+    /// A template card on Army Generator › New from templates.
+    Army,
+    /// A strike package open in Mission Tasking › Air Support Library.
+    Missions,
+    /// A ground group on Forces › Units.
+    Units,
+}
+
+/// Template header menu. The name field is the file name the template is
+/// kept under in the session library; empty uses `hint`.
+fn tpl_send_menu(
+    ui: &mut egui::Ui,
+    name: &mut String,
+    hint: &str,
+    air: bool,
+    ground: bool,
+) -> Option<TplSend> {
+    let mut pick = None;
+    ui.menu_button("Send to ▾", |ui| {
+        ui.set_min_width(240.0);
+        ui.label(RichText::new("Name").small().color(c::NEUTRAL_700));
+        ui.add(
+            egui::TextEdit::singleline(name)
+                .hint_text(hint)
+                .desired_width(ui.available_width()),
+        );
+        ui.add_space(4.0);
+        let row = |ui: &mut egui::Ui, enabled: bool, label: &str, tip: &str, off: &str| {
+            ui.add_enabled(
+                enabled,
+                egui::Button::new(label).min_size(Vec2::new(ui.available_width(), 28.0)),
+            )
+            .on_hover_text(tip)
+            .on_disabled_hover_text(off)
+            .clicked()
+        };
+        if row(
+            ui,
+            ground,
+            "→ Army Generator",
+            "Add this template to Army Generator › New from templates.",
+            "Army Generator takes ground units, ships and trains.",
+        ) {
+            pick = Some(TplSend::Army);
+        }
+        if row(
+            ui,
+            air,
+            "→ Air Support Library",
+            "Open this strike package in Mission Tasking › Air Support Library to set its mission.",
+            "Missions take aircraft. Add a plane with a Strike order.",
+        ) {
+            pick = Some(TplSend::Missions);
+        }
+        if row(
+            ui,
+            ground,
+            "→ Forces › Units",
+            "Place this group along the front with the other units.",
+            "Units take ground units, ships and trains.",
+        ) {
+            pick = Some(TplSend::Units);
+        }
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("No file is saved. Use Export Group for a .Group file.")
+                .small()
+                .color(c::NEUTRAL_700),
+        );
+        if pick.is_some() {
+            ui.close();
+        }
+    })
+    .response
+    .on_hover_text("Send this template to Army Generator or Mission Tasking without saving a file.");
+    pick
+}
+
+/// Where sent templates and armies are written for this session, so the
+/// pages that read groups from disk (Army Generator, the base map's
+/// translation merge) find them. The user never has to pick a file.
+fn session_library_dir() -> PathBuf {
+    std::env::temp_dir()
+        .join("IL2MissionUtility")
+        .join(format!("Session library {}", std::process::id()))
+}
+
+/// A file name for `name` in the session library: path separators and other
+/// characters Windows refuses become `_`.
+fn library_path(name: &str) -> PathBuf {
+    let clean: String = name
+        .trim()
+        .chars()
+        .map(|ch| match ch {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            ch if ch.is_control() => '_',
+            ch => ch,
+        })
+        .collect();
+    let clean = clean.trim_end_matches(['.', ' ']).to_string();
+    let stem = if clean.is_empty() { "Template".to_string() } else { clean };
+    session_library_dir().join(format!("{stem}.Group"))
+}
+
+/// Writes `text` and the merged translation tables of `locale_paths` into
+/// the session library as `name`. Returns the group path.
+fn write_library_group(name: &str, text: &str, locale_paths: &[PathBuf]) -> Result<PathBuf, String> {
+    let path = library_path(name);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|err| format!("Could not create {}: {err}", dir.display()))?;
+    }
+    std::fs::write(&path, text).map_err(|err| format!("Could not write {}: {err}", path.display()))?;
+    let tables = merge_template_sidecars(locale_paths);
+    write_sidecars(&path, &tables)?;
+    Ok(path)
+}
+
+/// Airfields sub-mode: the fields in play, or the harvester and database.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AirfieldView {
+    Fields,
+    Scramble,
+    Harvester,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -682,8 +898,33 @@ struct GroupGeneratorApp {
     /// Last target lists for the package in the center.
     package_target_cache: std::cell::RefCell<Option<map::PackageHitCache>>,
     air_options: AirOptions,
-    /// Tasking, exclusive plans, or fighter packs. The rail stays on Mission Tasking.
-    task_view: TaskView,
+    /// Air Support Library or Activation › Timer.
+    air_view: AirView,
+    /// Activation's sub-mode last shown (Timer opens first).
+    activation_view: ActivationView,
+    /// Exclusive plans go into the base map only after Send to Forces.
+    bomber_in_forces: bool,
+    /// Part of Mission on screen (all, package, weather, briefing).
+    mission_view: MissionView,
+    tpl_view: TplView,
+    airfield_view: AirfieldView,
+    /// Name a Template is sent under (Send to › Army Generator / Missions / Units).
+    tpl_send_name: String,
+    /// How many seats "Add to Template" adds at once.
+    tpl_add_count: u32,
+    /// Automatic Fighters: per-flight edits from the pack preview.
+    fighter_overrides: Vec<crate::flights::FlightOverride>,
+    /// Settings: folders Template, Army Generator and the Air Support
+    /// Library list and export to. Airfields uses `harvest_db_dir`.
+    tpl_folder: String,
+    army_folder: String,
+    library_folder: String,
+    /// `settings_text` as last written, so Settings saves only on a change.
+    settings_saved: String,
+    /// Folder listings and when they were read.
+    folder_cache: std::cell::RefCell<HashMap<PathBuf, (std::time::Instant, Vec<PathBuf>)>>,
+    /// A file picked from the Templates folder list, waiting for Load.
+    tpl_pending_load: Option<PathBuf>,
     recon_submode: ReconSubmode,
     recon_slots: Vec<ReconSlot>,
     recon_rework: Vec<ReconSlot>,
@@ -806,6 +1047,8 @@ struct GroupGeneratorApp {
     map_provision_errors: Vec<String>,
     /// Empty until the next Map frame should read the folders again.
     provisions_loaded_for: String,
+    /// The map area the Airfields selection was last checked against.
+    airbase_area_seen: Option<WorldAabb>,
     /// Landscape groups and harvested airfields, parsed off the UI thread.
     /// The first map frame only starts this. It does not wait.
     map_open_rx: Option<std::sync::mpsc::Receiver<map::MapOpenMsg>>,
@@ -865,11 +1108,6 @@ struct GroupGeneratorApp {
     attack_arrows: Vec<((f64, f64), (f64, f64))>,
     attack_drag: Option<((f64, f64), (f64, f64))>,
     drawn_marks: Vec<DrawnMark>,
-    redo_marks: Vec<DrawnMark>,
-    redo_salients: Vec<Vec<(f64, f64)>>,
-    redo_attack_arrows: Vec<((f64, f64), (f64, f64))>,
-    /// Points a front-mark undo took off `custom_front_xz`, for Ctrl Y.
-    redo_fronts: Vec<Vec<(f64, f64)>>,
     /// `custom_front_xz.len()` when the current Draw-front drag started.
     front_stroke: Option<usize>,
     /// A tool was cancelled or switched: ignore the map's left button until
@@ -919,9 +1157,12 @@ struct GroupGeneratorApp {
     map_armies: Vec<MapArmySlot>,
     /// Placed units whose destruction counts toward the other side's objective.
     objective_checked: Vec<crate::objectives::ObjectiveSource>,
-    /// Share of the selected objects that must be destroyed, 1–100. Default 33.
+    /// Share of the map targets each side must destroy, 1–100. Default 33.
     objective_nato_pct: u32,
     objective_dprk_pct: u32,
+    /// Share of the checked placed units each side must destroy, 1–100.
+    objective_nato_unit_pct: u32,
+    objective_dprk_unit_pct: u32,
     /// Automatic fighters the other side must lose. 0 leaves them out.
     objective_nato_aircraft: u32,
     objective_dprk_aircraft: u32,
@@ -943,7 +1184,7 @@ struct GroupGeneratorApp {
     help_topic: HelpTopic,
     status: Status,
     /// Each tab's status while another tab is shown, in `MODES` order (`set_mode` swaps).
-    tab_status: [Status; 8],
+    tab_status: [Status; 10],
     /// Status text last seen, and the tab's edit fingerprint when it appeared (`age_status`).
     status_seen: String,
     status_fp: u64,
@@ -970,12 +1211,9 @@ struct GroupGeneratorApp {
     recon_undo: shell::Undo<(ReconSubmode, Vec<ReconSlot>)>,
     /// The plans before a Remove, and which plan was selected.
     bomber_undo: shell::Undo<(Vec<BomberSlot>, Option<usize>)>,
-    map_undo: shell::Undo<MapForces>,
-    /// `drawn_marks.len()` right after the recorded Clear: marks above it were
-    /// drawn later and undo first; once they are gone the Clear is next.
-    map_undo_marks: usize,
-    /// What Ctrl Z undoes next on Map (see `map_undo_kind`).
-    map_last: MapAction,
+    /// Map, Forces, Air Support Library and Automatic Fighters share this
+    /// undo history (`map::MapHistory`).
+    map_history: map::MapHistory,
     map_saved: String,
     confirm: Option<Confirm>,
     /// Unit card being dragged in the Units list (index at drag start).
@@ -1000,6 +1238,10 @@ struct GroupGeneratorApp {
     tpl_zone_coalition: ZoneCoalition,
     tpl_view_zoom: f32,
     tpl_view_pan: Vec2,
+    /// Formation view: (seat being dragged, the view's centre north / east
+    /// and fit scale when the drag began, held so the view does not move
+    /// under the pointer).
+    tpl_drag: Option<(usize, f64, f64, f32)>,
 }
 
 /// DPRK for the 500-series countries, NATO for the 600-series, none otherwise.
@@ -1084,7 +1326,21 @@ impl Default for GroupGeneratorApp {
             target_pick: None,
             package_target_cache: std::cell::RefCell::new(None),
             air_options: AirOptions::default(),
-            task_view: TaskView::Tasking,
+            mission_view: MissionView::All,
+            air_view: AirView::Library,
+            activation_view: ActivationView::Timer,
+            bomber_in_forces: false,
+            tpl_view: TplView::Formation,
+            airfield_view: AirfieldView::Fields,
+            tpl_send_name: String::new(),
+            tpl_add_count: 1,
+            fighter_overrides: Vec::new(),
+            tpl_folder: crate::provisions::DEFAULT_TEMPLATE_DIR.to_string(),
+            army_folder: crate::provisions::DEFAULT_TEMPLATE_DIR.to_string(),
+            library_folder: crate::provisions::DEFAULT_TEMPLATE_DIR.to_string(),
+            settings_saved: String::new(),
+            folder_cache: Default::default(),
+            tpl_pending_load: None,
             recon_submode: ReconSubmode::New,
             recon_slots: Vec::new(),
             recon_rework: Vec::new(),
@@ -1127,7 +1383,7 @@ impl Default for GroupGeneratorApp {
             strike_tex_nato: None,
             strike_tex_east: None,
             harvest_missions_dir: DEFAULT_MISSIONS_DIR.to_string(),
-            harvest_db_dir: DEFAULT_DB_DIR.to_string(),
+            harvest_db_dir: crate::bundled_airfields::default_db_dir(),
             harvest_cfg: HarvestConfig::default(),
             harvest_watcher: None,
             harvest_log: Vec::new(),
@@ -1173,6 +1429,7 @@ impl Default for GroupGeneratorApp {
             map_provision_missing: Vec::new(),
             map_provision_errors: Vec::new(),
             provisions_loaded_for: String::new(),
+            airbase_area_seen: None,
             map_open_rx: None,
             map_painted: false,
             airbases: Vec::new(),
@@ -1208,10 +1465,6 @@ impl Default for GroupGeneratorApp {
             attack_arrows: Vec::new(),
             attack_drag: None,
             drawn_marks: Vec::new(),
-            redo_marks: Vec::new(),
-            redo_salients: Vec::new(),
-            redo_attack_arrows: Vec::new(),
-            redo_fronts: Vec::new(),
             front_stroke: None,
             map_void_drag: false,
             map_fighters: None,
@@ -1256,6 +1509,8 @@ impl Default for GroupGeneratorApp {
             objective_checked: Vec::new(),
             objective_nato_pct: 33,
             objective_dprk_pct: 33,
+            objective_nato_unit_pct: 33,
+            objective_dprk_unit_pct: 33,
             objective_nato_aircraft: 0,
             objective_dprk_aircraft: 0,
             objective_nato_mission: 0,
@@ -1291,9 +1546,7 @@ impl Default for GroupGeneratorApp {
             tpl_saved: String::new(),
             recon_undo: shell::Undo::default(),
             bomber_undo: shell::Undo::default(),
-            map_undo: shell::Undo::default(),
-            map_undo_marks: 0,
-            map_last: MapAction::Drawing,
+            map_history: map::MapHistory::default(),
             map_saved: String::new(),
             confirm: None,
             tpl_card_drag: None,
@@ -1314,6 +1567,7 @@ impl Default for GroupGeneratorApp {
             tpl_zone_coalition: ZoneCoalition::Western,
             tpl_view_zoom: 1.0,
             tpl_view_pan: Vec2::ZERO,
+            tpl_drag: None,
         }
     }
 }
@@ -1329,6 +1583,7 @@ impl GroupGeneratorApp {
     /// tests (`ui_tests.rs`) can drive frames on a bare `egui::Context`.
     fn ui(&mut self, ctx: &egui::Context) {
         map::ensure_side_textures(ctx);
+        self.sync_mission_date();
         self.poll_map_open();
         self.poll_harvest(ctx);
         let keys = shell::read_shortcuts(ctx, self.mode == AppMode::Map);
@@ -1339,16 +1594,17 @@ impl GroupGeneratorApp {
             .exact_width(shell::RAIL_W)
             .resizable(false)
             .show(ctx, |ui| {
-                let mut idx = MODES.iter().position(|(m, _)| *m == self.mode).unwrap_or(0);
-                let labels = MODES.map(|(_, label)| label);
-                let rail = shell::mode_rail(ui, &labels, &mut idx);
+                let current = self.page();
+                let mut idx = NAV.iter().position(|(p, _, _)| *p == current).unwrap_or(0);
+                let items = NAV.map(|(_, label, depth)| (label, depth));
+                let rail = shell::nav_tree(ui, &items, &mut idx);
                 if rail.help {
                     self.open_help(self.page_help_topic());
                 }
                 if rail.reset {
                     self.confirm = Some(Confirm::ResetAll);
                 }
-                self.set_mode(MODES[idx].0);
+                self.go_page(NAV[idx].0);
             });
         let mut undo = false;
         egui::TopBottomPanel::bottom("status")
@@ -1374,16 +1630,19 @@ impl GroupGeneratorApp {
             AppMode::Airfield => self.airfield_page(ctx),
             AppMode::Map => self.map_page(ctx),
             AppMode::AirTasking => self.air_page(ctx),
+            AppMode::Forces => self.forces_page(ctx),
+            AppMode::Settings => self.settings_page(ctx),
             AppMode::Mission => self.mission_page(ctx),
         }
         self.confirm_dialogs(ctx);
         // The Airfield tab asks which copy to keep. Map mode uses the side of
         // the front and does not ask.
-        if self.mode == AppMode::Airfield {
+        if self.work_mode() == AppMode::Airfield {
             self.airbase_dup_dialog(ctx);
         }
         help::show_window(ctx, &mut self.help_open, &mut self.help_topic);
         self.settle_undo();
+        self.settle_map_history(ctx);
         self.age_status();
     }
 }
@@ -1392,10 +1651,51 @@ impl GroupGeneratorApp {
     /// Mission Tasking keeps one rail slot. Its section decides which page,
     /// generate action, and undo stack run.
     fn work_mode(&self) -> AppMode {
-        match (self.mode, self.task_view) {
-            (AppMode::AirTasking, TaskView::Fighters) => AppMode::Fighter,
-            (AppMode::AirTasking, TaskView::Exclusive) => AppMode::Exclusive,
-            (mode, _) => mode,
+        self.mode
+    }
+
+    /// The rail item for what is on screen.
+    fn page(&self) -> Page {
+        match self.mode {
+            AppMode::Map => Page::Map,
+            AppMode::Airfield => Page::Airfields,
+            AppMode::Forces => Page::Forces,
+            AppMode::Template => Page::Template,
+            AppMode::Recon => Page::Army,
+            AppMode::Fighter => Page::Fighters,
+            AppMode::Exclusive => Page::Activation,
+            AppMode::AirTasking => match self.air_view {
+                AirView::Library => Page::Library,
+                AirView::Timer | AirView::Scramble => Page::Activation,
+            },
+            AppMode::Settings => Page::Settings,
+            AppMode::Mission => match self.mission_view {
+                MissionView::All => Page::Mission,
+                MissionView::Objectives => Page::Objectives,
+                MissionView::Weather => Page::Weather,
+                MissionView::Briefing => Page::Briefing,
+            },
+        }
+    }
+
+    /// Show a rail item: its mode, plus the part of the page it names.
+    fn go_page(&mut self, page: Page) {
+        match page {
+            // Activation opens on the sub-mode last shown, Timer at first.
+            Page::Activation => {
+                self.go_activation(self.activation_view);
+                return;
+            }
+            Page::Library => self.air_view = AirView::Library,
+            _ => {}
+        }
+        self.set_mode(page.mode());
+        match page {
+            Page::Mission => self.mission_view = MissionView::All,
+            Page::Objectives => self.mission_view = MissionView::Objectives,
+            Page::Weather => self.mission_view = MissionView::Weather,
+            Page::Briefing => self.mission_view = MissionView::Briefing,
+            _ => {}
         }
     }
 
@@ -1407,7 +1707,7 @@ impl GroupGeneratorApp {
             AppMode::Recon => HelpTopic::Recon,
             AppMode::Airfield => HelpTopic::Airfield,
             AppMode::Map => HelpTopic::Front,
-            AppMode::AirTasking => HelpTopic::Overview,
+            AppMode::AirTasking | AppMode::Forces | AppMode::Settings => HelpTopic::Overview,
             AppMode::Mission => HelpTopic::Mission,
         }
     }
@@ -1415,6 +1715,39 @@ impl GroupGeneratorApp {
     fn open_help(&mut self, topic: HelpTopic) {
         self.help_topic = topic;
         self.help_open = true;
+    }
+
+    /// Activation › Timer (the sorties' launch logic) or › Exclusive.
+    fn go_activation(&mut self, view: ActivationView) {
+        self.activation_view = view;
+        self.drop_mission_edit();
+        match view {
+            ActivationView::Timer => {
+                self.air_view = AirView::Timer;
+                self.set_mode(AppMode::AirTasking);
+            }
+            ActivationView::Scramble => {
+                self.air_view = AirView::Scramble;
+                self.set_mode(AppMode::AirTasking);
+            }
+            ActivationView::Exclusive => self.set_mode(AppMode::Exclusive),
+        }
+    }
+
+    /// A placed mission opened in the library to change its package stays as
+    /// it was: leaving for Activation drops the unfinished edit, the way the
+    /// Map shows it. A new package being set up is kept for the library.
+    fn drop_mission_edit(&mut self) {
+        if self
+            .air_draft
+            .as_ref()
+            .is_some_and(|draft| draft.editing.is_some())
+        {
+            let editing = self.air_draft.take().and_then(|draft| draft.editing);
+            if self.air_selected.is_none() {
+                self.air_selected = editing.filter(|i| *i < self.map_missions.len());
+            }
+        }
     }
 
     /// Leaving Map drops any half-drawn mark and returns to Select.
@@ -1427,7 +1760,7 @@ impl GroupGeneratorApp {
             self.objective_pick = None;
             self.cancel_map_tool();
         }
-        // Each tab keeps its own status line: park the outgoing one, restore the incoming one.
+        // Each page keeps its own status line: park the outgoing one, restore the incoming one.
         let incoming = std::mem::take(&mut self.tab_status[mode_slot(mode)]);
         self.tab_status[mode_slot(self.mode)] = std::mem::replace(&mut self.status, incoming);
         self.mode = mode;
@@ -1456,11 +1789,10 @@ impl GroupGeneratorApp {
         if keys.load {
             self.load_action();
         }
-        // Redo exists for Map drawings only.
+        if keys.redo {
+            self.redo_current_tab();
+        }
         if self.mode == AppMode::Map {
-            if keys.redo {
-                self.redo_last_mark();
-            }
             if let Some(i) = keys.map_tool {
                 self.pick_map_tool(MAP_TOOLS[i].0);
             }
@@ -1558,7 +1890,7 @@ impl GroupGeneratorApp {
                 self.airfield_info.is_some(),
                 "An airfield file loaded",
             )],
-            AppMode::Map => Vec::new(),
+            AppMode::Map | AppMode::Forces | AppMode::Settings => Vec::new(),
             AppMode::AirTasking => vec![Check::new(
                 self.map_missions
                     .iter()
@@ -1574,7 +1906,7 @@ impl GroupGeneratorApp {
 
     /// The header's primary button and Ctrl G.
     fn primary_action(&mut self) {
-        let mode = self.mode;
+        let mode = self.work_mode();
         self.run_io(mode, |s| s.primary_action_inner());
     }
 
@@ -1588,7 +1920,8 @@ impl GroupGeneratorApp {
             AppMode::Fighter => self.generate_fighter_file(),
             AppMode::Exclusive => self.generate_bomber_file(),
             AppMode::Airfield => self.export_airfield(),
-            AppMode::Map => self.generate_front_file(),
+            AppMode::Map | AppMode::Forces => self.generate_front_file(),
+            AppMode::Settings => self.save_settings_now(),
             AppMode::AirTasking => self.generate_air_file(),
             AppMode::Mission => self.create_mission(),
         }
@@ -1596,6 +1929,8 @@ impl GroupGeneratorApp {
 
     /// The header's first secondary button and Ctrl O. Fighter Pack has none.
     fn load_action(&mut self) {
+        // Load… always asks for a file; a folder-list pick sets its own path.
+        self.tpl_pending_load = None;
         match self.work_mode() {
             AppMode::Template if self.is_dirty(AppMode::Template) => {
                 self.confirm = Some(Confirm::LoadTemplate)
@@ -1613,6 +1948,8 @@ impl GroupGeneratorApp {
             AppMode::Exclusive => self.add_bomber_template(),
             AppMode::Airfield => self.load_airfield(),
             AppMode::AirTasking => self.add_air_template(),
+            AppMode::Forces => self.load_map_armies(),
+            AppMode::Settings => {}
             AppMode::Mission => self.load_mission(),
         }
     }
@@ -1627,13 +1964,18 @@ impl GroupGeneratorApp {
             };
             name.and_then(|n| n.to_str()).map(str::to_owned)
         }
-        let (title, file, primary) = match self.mode {
+        // Map names the mission it is building: "MAP - Dawn strike".
+        let map_title = match self.mission.package().title.trim() {
+            "" => "Map".to_string(),
+            name => format!("Map - {name}"),
+        };
+        let (title, file, primary) = match self.work_mode() {
             AppMode::Template => (
                 "Template Builder",
                 file_label(&self.tpl_loaded_path, true).map(|n| format!("Editing {n}")),
-                "Generate File",
+                "Export Group",
             ),
-            AppMode::Recon => ("Army Generator", None, "Generate File"),
+            AppMode::Recon => ("Army Generator", None, "Export Group"),
             AppMode::Fighter => (
                 "Automatic Fighters",
                 Some(
@@ -1642,7 +1984,7 @@ impl GroupGeneratorApp {
                 "Generate File",
             ),
             AppMode::Exclusive => (
-                "Exclusive Activation",
+                "Activation",
                 // Only while plans from that generated pack are still listed.
                 self.bomber_loaded_path
                     .as_ref()
@@ -1657,23 +1999,16 @@ impl GroupGeneratorApp {
                 file_label(&self.airfield_path, false),
                 "Generate File",
             ),
-            AppMode::AirTasking => {
-                let file = match self.task_view {
-                    TaskView::Exclusive => self
-                        .bomber_loaded_path
-                        .as_ref()
-                        .filter(|p| self.bomber_slots.iter().any(|s| &s.path == *p))
-                        .and_then(|p| p.file_stem())
-                        .and_then(|n| n.to_str())
-                        .map(|n| format!("Editing {n}")),
-                    TaskView::Fighters => Some(
-                        file_label(&self.custom_path, false)
-                            .unwrap_or_else(|| "Built-in logic".into()),
-                    ),
-                    TaskView::Tasking | TaskView::Objectives => None,
-                };
-                ("Mission Tasking", file, "Generate File")
-            }
+            AppMode::AirTasking => (
+                match self.air_view {
+                    AirView::Library => "Air Support Library",
+                    AirView::Timer | AirView::Scramble => "Activation",
+                },
+                None,
+                "Generate File",
+            ),
+            AppMode::Forces => ("Forces", None, "Generate Base Map"),
+            AppMode::Settings => ("Settings", None, "Save Settings"),
             AppMode::Map => {
                 let battle = self
                     .front_focus
@@ -1684,21 +2019,53 @@ impl GroupGeneratorApp {
                     self.front_season.label(),
                     self.front_year
                 );
-                ("Map", Some(period), "Generate Base Map")
+                (map_title.as_str(), Some(period), "Generate Base Map")
             }
             AppMode::Mission => (
-                "Mission",
+                match self.mission_view {
+                    MissionView::All => "Mission",
+                    MissionView::Objectives => "Objectives",
+                    MissionView::Weather => "Weather",
+                    MissionView::Briefing => "Briefing",
+                },
                 Some(self.mission.active.label().to_string()),
                 "Create Mission",
             ),
         };
-        let mode = self.mode;
         let work = self.work_mode();
         let submode = self.recon_submode;
         let mut new_submode = submode;
-        let mut new_task = self.task_view;
+        let mut tpl_view = self.tpl_view;
+        let mut airfield_view = self.airfield_view;
+        let air_timer = matches!(self.air_view, AirView::Timer | AirView::Scramble);
+        let mut activation_view = if work == AppMode::Exclusive {
+            ActivationView::Exclusive
+        } else if self.air_view == AirView::Scramble {
+            ActivationView::Scramble
+        } else {
+            ActivationView::Timer
+        };
+        let activation_before = activation_view;
+        let mut exclusive_to_forces = false;
+        let exclusive_ready = work == AppMode::Exclusive && shell::all_ok(&self.readiness_checks());
         let (mut load, mut reset, mut add_folder, mut create_mission) =
             (false, false, false, false);
+        let mut send: Option<TplSend> = None;
+        let mut army_to_units = false;
+        let tpl_air = self.tpl_seats.iter().any(|seat| seat.unit.is_air());
+        let tpl_ground = self.tpl_seats.iter().any(|seat| !seat.unit.is_air());
+        let send_hint = self.tpl_default_send_name();
+        let mut send_name = std::mem::take(&mut self.tpl_send_name);
+        let army_ready = work == AppMode::Recon
+            && submode == ReconSubmode::New
+            && shell::all_ok(&self.readiness_checks());
+        let mut fighters_to_forces = false;
+        let fighters_ready = work == AppMode::Fighter && shell::all_ok(&self.readiness_checks());
+        let fighter_side = if crate::aircraft::country_is_nato(self.country) == Some(false) {
+            "DPRK"
+        } else {
+            "NATO"
+        };
         let checks = self.readiness_checks();
         let generate = shell::page_header(
             ui,
@@ -1707,8 +2074,18 @@ impl GroupGeneratorApp {
             primary,
             shell::all_ok(&checks),
             &checks,
-            |ui| {
-                if mode == AppMode::Recon {
+            |ui| match work {
+                AppMode::Template => {
+                    shell::segmented(
+                        ui,
+                        &mut tpl_view,
+                        &[
+                            (TplView::Formation, "1 · Formation"),
+                            (TplView::Battle, "2 · Order of battle"),
+                        ],
+                    );
+                }
+                AppMode::Recon => {
                     shell::segmented(
                         ui,
                         &mut new_submode,
@@ -1718,22 +2095,45 @@ impl GroupGeneratorApp {
                         ],
                     );
                 }
-                if mode == AppMode::AirTasking {
+                AppMode::Exclusive => {
                     shell::segmented(
                         ui,
-                        &mut new_task,
+                        &mut activation_view,
                         &[
-                            (TaskView::Tasking, "Tasking"),
-                            (TaskView::Objectives, "Objectives"),
-                            (TaskView::Exclusive, "Exclusive plans"),
-                            (TaskView::Fighters, "Automatic fighters"),
+                            (ActivationView::Timer, "Timer"),
+                            (ActivationView::Exclusive, "Exclusive"),
+                            (ActivationView::Scramble, "Scramble"),
                         ],
                     );
                 }
+                AppMode::AirTasking if air_timer => {
+                    shell::segmented(
+                        ui,
+                        &mut activation_view,
+                        &[
+                            (ActivationView::Timer, "Timer"),
+                            (ActivationView::Exclusive, "Exclusive"),
+                            (ActivationView::Scramble, "Scramble"),
+                        ],
+                    );
+                }
+                AppMode::Airfield => {
+                    shell::segmented(
+                        ui,
+                        &mut airfield_view,
+                        &[
+                            (AirfieldView::Fields, "Airbases"),
+                            (AirfieldView::Scramble, "Scramble"),
+                            (AirfieldView::Harvester, "Harvester"),
+                        ],
+                    );
+                }
+                _ => {}
             },
             // Right-to-left: the button added last sits leftmost.
             |ui| match work {
                 AppMode::Template => {
+                    send = tpl_send_menu(ui, &mut send_name, &send_hint, tpl_air, tpl_ground);
                     reset = ui
                         .button("Reset")
                         .on_hover_text("Clear units and options so you can author a new template from scratch. Catalog stays.")
@@ -1745,6 +2145,11 @@ impl GroupGeneratorApp {
                 }
                 AppMode::Recon => match submode {
                     ReconSubmode::New => {
+                        army_to_units = ui
+                            .add_enabled(army_ready, egui::Button::new("Send to Forces › Units"))
+                            .on_hover_text("Build the army and add it to Forces › Units. No file is saved.")
+                            .on_disabled_hover_text("Finish the checks on the right first.")
+                            .clicked();
                         add_folder = ui.button("Add folder…").clicked();
                         load = ui
                             .button("Add templates…")
@@ -1756,12 +2161,24 @@ impl GroupGeneratorApp {
                     }
                 },
                 AppMode::Fighter => {
+                    fighters_to_forces = ui
+                        .add_enabled(fighters_ready, egui::Button::new("Add to Forces"))
+                        .on_hover_text(format!(
+                            "Place this pack in the {fighter_side} zone and list it on Forces. No file is saved. Placing again replaces the fighters already placed."
+                        ))
+                        .on_disabled_hover_text("Select at least one aircraft type first.")
+                        .clicked();
                     reset = ui
                         .button("Reset")
                         .on_hover_text("Back to the default pack, flights, types, country, altitudes and timers.")
                         .clicked();
                 }
                 AppMode::Exclusive => {
+                    exclusive_to_forces = ui
+                        .add_enabled(exclusive_ready, egui::Button::new("Send to Forces"))
+                        .on_hover_text("Put these plans in the base map, one active at a time. Forces lists them under Build forces.")
+                        .on_disabled_hover_text("Finish the checks on the right first.")
+                        .clicked();
                     load = ui
                         .button("Add templates…")
                         .on_hover_text(
@@ -1793,6 +2210,13 @@ impl GroupGeneratorApp {
                         .on_hover_text("Reload a previously generated Korea base map: AO, front, attack arrows, units, fighters, air starts, and airfield aircraft. Preview objective markers are not stored. Mission objectives from the Objectives sub-mode are restored.  (Ctrl O)")
                         .clicked();
                 }
+                AppMode::Settings => {}
+                AppMode::Forces => {
+                    load = ui
+                        .button("Load units…")
+                        .on_hover_text("Load army .Group files onto the map. Each file's coalition comes from its vehicles.  (Ctrl O)")
+                        .clicked();
+                }
                 AppMode::Mission => {
                     load = ui
                         .button("Load mission…")
@@ -1802,7 +2226,29 @@ impl GroupGeneratorApp {
             },
         );
         self.recon_submode = new_submode;
-        self.task_view = new_task;
+        self.tpl_view = tpl_view;
+        self.airfield_view = airfield_view;
+        if activation_view != activation_before {
+            self.go_activation(activation_view);
+        }
+        if exclusive_to_forces {
+            self.bomber_in_forces = true;
+            let n = self.bomber_slots.len();
+            self.status = Status::Info(format!(
+                "Sent {n} plan{} to Forces. Generate Base Map writes them, one active at a time.",
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+        self.tpl_send_name = send_name;
+        if let Some(target) = send {
+            self.run_io(AppMode::Template, |app| app.send_template(target));
+        }
+        if army_to_units {
+            self.run_io(AppMode::Recon, |app| app.send_army_to_units());
+        }
+        if fighters_to_forces {
+            self.add_fighters_to_forces();
+        }
         if reset {
             self.confirm = match work {
                 AppMode::Fighter => Some(Confirm::ResetFighter),
@@ -1835,7 +2281,7 @@ impl GroupGeneratorApp {
     fn age_status(&mut self) {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (self.mode as u8, self.tab_edit_text()).hash(&mut h);
+        (self.work_mode() as u8, self.tab_edit_text()).hash(&mut h);
         let fp = h.finish();
         let text = self.status_text();
         if text != self.status_seen {
@@ -1907,7 +2353,12 @@ impl GroupGeneratorApp {
                         self.max_in_flight,
                         self.country
                     ),
-                    (&self.type_enabled, &self.type_skill, &self.custom_path),
+                    (
+                        &self.type_enabled,
+                        &self.type_skill,
+                        &self.custom_path,
+                        &self.fighter_overrides
+                    ),
                     (
                         self.cooldown,
                         self.reinforcement,
@@ -1937,6 +2388,8 @@ impl GroupGeneratorApp {
                     pkg.briefing.text
                 )
             }
+            AppMode::Forces => self.map_fingerprint(),
+            AppMode::Settings => self.settings_text(),
             AppMode::AirTasking => format!(
                 "{:?}",
                 (
@@ -2016,41 +2469,14 @@ impl GroupGeneratorApp {
                 ));
                 self.bomber_undo.settle(fp);
             }
-            AppMode::Map => {
-                // Lines count too when the snapshot holds them (a line Clear).
-                // Drawings with their own undo rebase it instead (`note_map_drawing`).
-                // The AO box counts so a resize replaces the previous undo, and a
-                // later edit drops a resize undo instead of restoring a stale box.
-                let lines = self.map_undo.peek().is_some_and(|f| f.lines.is_some());
-                let ao = self.front_aabb;
-                let fp = hash(format!(
-                    "{:?}",
-                    (
-                        (
-                            &self.map_ships,
-                            &self.map_ground_east,
-                            &self.map_ground_nato,
-                            &self.map_fighters
-                        ),
-                        (
-                            &self.east_objectives,
-                            &self.nato_objectives,
-                            self.map_armies.len(),
-                            self.map_refs.len()
-                        ),
-                        &self.placed_air_starts,
-                        self.map_imported_fighters.len(),
-                        lines.then_some((
-                            &self.custom_front_xz,
-                            &self.salients,
-                            &self.attack_arrows
-                        )),
-                        (ao.x_min, ao.x_max, ao.z_min, ao.z_max),
-                    )
-                ));
-                self.map_undo.settle(fp);
-            }
-            AppMode::Fighter | AppMode::Airfield | AppMode::AirTasking | AppMode::Mission => {}
+            // The map history settles on its own (`settle_map_history`).
+            AppMode::Map
+            | AppMode::Fighter
+            | AppMode::Airfield
+            | AppMode::AirTasking
+            | AppMode::Mission
+            | AppMode::Forces
+            | AppMode::Settings => {}
         }
     }
 
@@ -2062,8 +2488,10 @@ impl GroupGeneratorApp {
             AppMode::Exclusive => self.bomber_undo.label(),
             // Placement edits made from Mission Tasking, including Automatic
             // fighters, live on the map stack.
-            AppMode::Map | AppMode::AirTasking | AppMode::Fighter => self.map_undo_label(),
-            AppMode::Airfield | AppMode::Mission => None,
+            AppMode::Map | AppMode::AirTasking | AppMode::Fighter | AppMode::Forces => {
+                self.map_undo_label()
+            }
+            AppMode::Airfield | AppMode::Mission | AppMode::Settings => None,
         }
     }
 
@@ -2093,20 +2521,27 @@ impl GroupGeneratorApp {
                     self.bomber_selected = selected;
                 }
             }
-            AppMode::Map | AppMode::AirTasking | AppMode::Fighter => match self.map_undo_kind() {
-                Some(MapAction::Clear) => {
-                    if let Some(f) = self.map_undo.take() {
-                        self.restore_map_forces(f);
-                    }
-                    self.map_last = MapAction::Drawing;
+            AppMode::Map | AppMode::AirTasking | AppMode::Fighter | AppMode::Forces => {
+                if self.undo_map_step().is_none() {
+                    return;
                 }
-                Some(MapAction::Drawing) => self.remove_last_mark(),
-                None => return,
-            },
-            AppMode::Airfield | AppMode::Mission => return,
+            }
+            AppMode::Airfield | AppMode::Mission | AppMode::Settings => return,
         }
         if let Some(label) = label {
             self.status = Status::Info(format!("Undone: {label}."));
+        }
+    }
+
+    /// Ctrl Y and the Map palette's Redo. Only the map history has redo.
+    fn redo_current_tab(&mut self) {
+        if matches!(
+            self.work_mode(),
+            AppMode::Map | AppMode::AirTasking | AppMode::Fighter | AppMode::Forces
+        ) {
+            if let Some(label) = self.redo_map_step() {
+                self.status = Status::Info(format!("Redone: {label}."));
+            }
         }
     }
 
@@ -2176,7 +2611,7 @@ impl GroupGeneratorApp {
             ),
             Confirm::ResetAll => (
                 "Clear everything?",
-                "This wipes the template, map, missions, airfields, and every other setting. You can then load a group or mission, or start from scratch.".to_string(),
+                "This wipes the units, the map, missions, airfields, and everything else set for the current mission, as if the utility were restarted. Settings (folders and harvester options) are kept. You can then load a group or mission, or start from scratch.".to_string(),
                 "Clear",
             ),
         };
@@ -2206,34 +2641,6 @@ impl GroupGeneratorApp {
             self.recon_settings_panel(ui)
         });
         egui::CentralPanel::default().show(ctx, |ui| {
-            let rework = self.recon_submode == ReconSubmode::Rework;
-            let empty = if rework {
-                self.recon_rework.is_empty()
-            } else {
-                self.recon_slots.is_empty()
-            };
-            if !empty {
-                // COPY MIX is its own block at the bottom, sized to its rows.
-                let max_h = (ui.available_height() * 0.45).max(120.0);
-                egui::TopBottomPanel::bottom("recon_mix")
-                    .resizable(false)
-                    .frame(egui::Frame::new().inner_margin(egui::Margin {
-                        left: 0,
-                        right: 0,
-                        top: 8,
-                        bottom: 4,
-                    }))
-                    .show_inside(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("recon_mix_scroll")
-                            .max_height(max_h)
-                            // Without this the area stops at egui's 64 px
-                            // default and hides the table rows.
-                            .min_scrolled_height(max_h)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| self.recon_copy_mix(ui));
-                    });
-            }
             egui::ScrollArea::vertical()
                 .id_salt("recon_center")
                 .auto_shrink([false, false])
@@ -2246,6 +2653,9 @@ impl GroupGeneratorApp {
 
     fn recon_templates_panel(&mut self, ui: &mut egui::Ui) {
         let rework = self.recon_submode == ReconSubmode::Rework;
+        if !rework {
+            self.recon_folder_section(ui);
+        }
         let n = if rework {
             self.recon_rework.len()
         } else {
@@ -2270,17 +2680,10 @@ impl GroupGeneratorApp {
         }
         let side = shell::Side::from_eastern(self.recon_eastern);
         let removed = if rework {
-            let label = (!self.recon_strip_randomizer).then_some("Activate %");
-            recon_slot_list(ui, &mut self.recon_rework, label, None, side)
+            recon_slot_list(ui, &mut self.recon_rework, None, None, side)
         } else {
             let icons = self.type_icons(self.recon_eastern);
-            recon_slot_list(
-                ui,
-                &mut self.recon_slots,
-                Some("Influence"),
-                Some(icons),
-                side,
-            )
+            recon_slot_list(ui, &mut self.recon_slots, None, Some(icons), side)
         };
         if let Some(i) = removed {
             let (sub, slots) = if rework {
@@ -2294,6 +2697,68 @@ impl GroupGeneratorApp {
             );
             slots.remove(i);
         }
+    }
+
+    /// The .Group files in the Army Generator folder (Settings), each with
+    /// Add, and Add all.
+    fn recon_folder_section(&mut self, ui: &mut egui::Ui) {
+        let files = self.folder_groups(&self.army_folder);
+        let fresh: Vec<PathBuf> = files
+            .iter()
+            .filter(|path| !self.recon_slots.iter().any(|slot| &slot.path == *path))
+            .cloned()
+            .collect();
+        let summary = format!("{} file{}", files.len(), if files.len() == 1 { "" } else { "s" });
+        let mut add: Vec<PathBuf> = Vec::new();
+        let mut settings = false;
+        shell::settings_section(
+            ui,
+            "army_folder",
+            "Army Generator folder",
+            &summary,
+            self.recon_slots.is_empty(),
+            |ui| {
+                if files.is_empty() {
+                    shell::hint(ui, "No .Group files at the top of this folder.", false);
+                }
+                for path in &files {
+                    let name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("group");
+                    let added = !fresh.contains(path);
+                    ui.horizontal(|ui| {
+                        let width = (ui.available_width() - 76.0).max(40.0);
+                        ui.add_sized([width, 18.0], egui::Label::new(name).truncate())
+                            .on_hover_text(path.display().to_string());
+                        if ui
+                            .add_enabled(
+                                !added,
+                                egui::Button::new(if added { "Added" } else { "+ Add" })
+                                    .min_size(Vec2::new(68.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            add.push(path.clone());
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!fresh.is_empty(), egui::Button::new("Add all"))
+                        .on_hover_text("Add every template in the folder that is not listed yet")
+                        .clicked()
+                    {
+                        add.extend(fresh.iter().cloned());
+                    }
+                    settings = shell::link(ui, "Folder in Settings ›").clicked();
+                });
+            },
+        );
+        if settings {
+            self.go_page(Page::Settings);
+        }
+        if !add.is_empty() {
+            self.add_recon_paths(add);
+        }
+        ui.add_space(6.0);
     }
 
     fn recon_center(&mut self, ui: &mut egui::Ui) {
@@ -2323,13 +2788,153 @@ impl GroupGeneratorApp {
             }
             return;
         }
+        self.recon_army_mix(ui);
         if !rework {
+            ui.add_space(10.0);
             self.recon_parking_grid(ui);
         }
     }
 
+    /// Everything that decides how many copies there are and which start, in
+    /// one block: Templates to create, Activate ratio, and each template's
+    /// influence (Rework: each pack's Activate %), with the result per row.
+    fn recon_army_mix(&mut self, ui: &mut egui::Ui) {
+        let rework = self.recon_submode == ReconSubmode::Rework;
+        let strip = self.recon_strip_randomizer;
+        let verb = if strip { "spawn" } else { "activate" };
+        shell::section_title(ui, "Army mix", Some(if rework { "per pack" } else { "per template" }));
+        ui.spacing_mut().slider_width = 180.0;
+        egui::Grid::new("recon_mix_totals")
+            .num_columns(2)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                if !rework {
+                    ui.label("Templates to create");
+                    ui.add(
+                        egui::Slider::new(&mut self.recon_total, 1..=64).trailing_fill(true),
+                    )
+                    .on_hover_text("Copies in the pack, shared out by influence.");
+                    ui.end_row();
+                }
+                if !strip {
+                    ui.label("Activate ratio");
+                    let changed = ui
+                        .add(
+                            egui::Slider::new(&mut self.recon_percent, 1..=100)
+                                .suffix("%")
+                                .trailing_fill(true),
+                        )
+                        .on_hover_text(if rework {
+                            "Sets every pack's Activate %. Adjust one pack in its row."
+                        } else {
+                            "Share of each type's copies that start."
+                        })
+                        .changed();
+                    if changed && rework {
+                        for slot in &mut self.recon_rework {
+                            slot.influence = self.recon_percent;
+                        }
+                    }
+                    ui.end_row();
+                }
+            });
+        if strip {
+            shell::hint(ui, "Spawn all copies is on: every copy starts.", false);
+        }
+        ui.add_space(6.0);
+        let icons = self.type_icons(self.recon_eastern);
+        let bold = |text: &str| RichText::new(text).font(FontId::new(12.0, theme::bold_family()));
+        let mut placed = 0usize;
+        let mut live = 0usize;
+        if rework {
+            egui::Grid::new("recon_mix")
+                .num_columns(4)
+                .striped(true)
+                .spacing([14.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label(bold("Pack"));
+                    ui.label(bold("On map"));
+                    ui.label(bold("Activate %"));
+                    ui.label(bold(if strip { "Spawn" } else { "Activate" }));
+                    ui.end_row();
+                    for slot in &mut self.recon_rework {
+                        let n = slot.detected.unwrap_or(0);
+                        ui.add(egui::Label::new(&slot.info.name).truncate());
+                        ui.label(n.to_string());
+                        ui.add_enabled(
+                            !strip,
+                            egui::Slider::new(&mut slot.influence, 1..=100)
+                                .suffix("%")
+                                .trailing_fill(true),
+                        );
+                        let mix = TypeMix::from_copies(n, slot.influence.clamp(1, 100));
+                        let act = if strip { mix.copies } else { mix.activate };
+                        placed += mix.copies;
+                        live += act;
+                        ui.label(act.to_string());
+                        ui.end_row();
+                    }
+                });
+        } else {
+            let weights: Vec<u32> = self.recon_slots.iter().map(|s| s.influence).collect();
+            let mix = allocate_mix(&weights, self.recon_total as usize, self.recon_percent);
+            egui::Grid::new("recon_mix")
+                .num_columns(5)
+                .striped(true)
+                .spacing([14.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("");
+                    ui.label(bold("Name"));
+                    ui.label(bold("Influence"));
+                    ui.label(bold("Placed"));
+                    ui.label(bold(if strip { "Spawn" } else { "Activate" }));
+                    ui.end_row();
+                    for (slot, m) in self.recon_slots.iter_mut().zip(mix.iter()) {
+                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
+                        if let Some(tex) = &icons[slot.kind.index()] {
+                            ui.painter().image(
+                                tex.id(),
+                                rect,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        }
+                        ui.add(egui::Label::new(&slot.info.name).truncate())
+                            .on_hover_text(slot.kind.label());
+                        ui.add(egui::Slider::new(&mut slot.influence, 0..=100).trailing_fill(true))
+                            .on_hover_text("Relative share of the copies this template gets.");
+                        let act = if strip { m.copies } else { m.activate };
+                        placed += m.copies;
+                        live += act;
+                        ui.label(m.copies.to_string());
+                        ui.label(act.to_string());
+                        ui.end_row();
+                    }
+                });
+        }
+        ui.add_space(6.0);
+        if placed > 0 {
+            ui.label(
+                RichText::new(format!("{live} of {placed} copies will {verb}."))
+                    .font(FontId::new(13.0, theme::bold_family()))
+                    .color(c::ACCENT_800),
+            );
+        }
+        if !strip {
+            let text = if rework {
+                "Copies stay where they are. Each pack's Activate % runs its own waterfall."
+            } else {
+                "Activate ratio applies per type, not to the pack total."
+            };
+            if shell::hint(ui, text, true) {
+                self.open_help(HelpTopic::Recon);
+            }
+        }
+    }
+
     /// Schematic of the parking grid: one square block per template, sized
-    /// to its copies (2×2 for 4, 3×3 for 9), with a side marker per copy.
+    /// to its copies (2×2 for 4, 3×3 for 9). Each copy is drawn with its
+    /// template's unit-type icon; copies that stay inactive are faded.
     fn recon_parking_grid(&mut self, ui: &mut egui::Ui) {
         shell::section_title(ui, "Parking grid · 10 km cells from 40000, 40000", None);
         if self.recon_keep_positions {
@@ -2342,34 +2947,41 @@ impl GroupGeneratorApp {
         }
         let weights: Vec<u32> = self.recon_slots.iter().map(|s| s.influence).collect();
         let mix = allocate_mix(&weights, self.recon_total as usize, self.recon_percent);
+        let strip = self.recon_strip_randomizer;
         let side = shell::Side::from_eastern(self.recon_eastern);
-        const CELL: f32 = 18.0;
-        const BLOCK_W: f32 = 132.0;
-        let blocks: Vec<(String, usize)> = self
+        let icons = self.type_icons(self.recon_eastern);
+        const CELL: f32 = 26.0;
+        const BLOCK_GAP: f32 = 16.0;
+        let blocks: Vec<(String, UnitKind, usize, usize)> = self
             .recon_slots
             .iter()
             .zip(&mix)
             .filter(|(_, m)| m.copies > 0)
-            .map(|(slot, m)| (slot.info.name.clone(), m.copies))
+            .map(|(slot, m)| {
+                let live = if strip { m.copies } else { m.activate };
+                (slot.info.name.clone(), slot.kind, m.copies, live)
+            })
             .collect();
-        let per_row = ((ui.available_width() / BLOCK_W).floor() as usize).max(1);
-        let rows = blocks.len().div_ceil(per_row).max(1);
         let max_side = blocks
             .iter()
-            .map(|(_, n)| (*n as f32).sqrt().ceil() as usize)
+            .map(|(_, _, n, _)| (*n as f32).sqrt().ceil() as usize)
             .max()
             .unwrap_or(1);
-        let row_h = max_side as f32 * CELL + 30.0;
+        let block_w = (max_side as f32 * CELL).max(132.0) + BLOCK_GAP;
+        let per_row = ((ui.available_width() / block_w).floor() as usize).max(1);
+        let rows = blocks.len().div_ceil(per_row).max(1);
+        let row_h = max_side as f32 * CELL + 44.0;
         let (rect, _) = ui.allocate_exact_size(
             Vec2::new(ui.available_width(), rows as f32 * row_h),
             Sense::hover(),
         );
         let p = ui.painter_at(rect);
-        for (bi, (name, copies)) in blocks.iter().enumerate() {
+        let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+        for (bi, (name, kind, copies, live)) in blocks.iter().enumerate() {
             let side_n = (*copies as f32).sqrt().ceil() as usize;
             let origin = rect.min
                 + Vec2::new(
-                    (bi % per_row) as f32 * BLOCK_W,
+                    (bi % per_row) as f32 * block_w,
                     (bi / per_row) as f32 * row_h,
                 );
             for k in 0..side_n * side_n {
@@ -2383,92 +2995,43 @@ impl GroupGeneratorApp {
                     Stroke::new(1.0_f32, c::NEUTRAL_400),
                     egui::StrokeKind::Inside,
                 );
-                if k < *copies {
-                    shell::paint_side_marker(&p, cell.center(), 10.0, side);
+                if k >= *copies {
+                    continue;
+                }
+                let tint = if k < *live {
+                    Color32::WHITE
+                } else {
+                    Color32::from_white_alpha(70)
+                };
+                match &icons[kind.index()] {
+                    Some(tex) => {
+                        p.image(tex.id(), cell.shrink(2.0), uv, tint);
+                    }
+                    None => shell::paint_side_marker(&p, cell.center(), 10.0, side),
                 }
             }
-            p.with_clip_rect(Rect::from_min_size(
-                origin + Vec2::new(0.0, side_n as f32 * CELL + 4.0),
-                Vec2::new(BLOCK_W - 8.0, 20.0),
-            ))
-            .text(
-                origin + Vec2::new(0.0, side_n as f32 * CELL + 4.0),
-                Align2::LEFT_TOP,
-                format!("{name} · {copies}"),
-                FontId::proportional(12.0),
-                c::NEUTRAL_800,
-            );
-        }
-    }
-
-    fn recon_copy_mix(&mut self, ui: &mut egui::Ui) {
-        shell::section_title(ui, "Copy mix", None);
-        let rework = self.recon_submode == ReconSubmode::Rework;
-        let strip = self.recon_strip_randomizer;
-        let verb = if strip { "spawn" } else { "activate" };
-        let mut placed = 0usize;
-        let mut live = 0usize;
-        egui::Grid::new("recon_mix")
-            .num_columns(if rework { 3 } else { 4 })
-            .striped(true)
-            .spacing([18.0, 6.0])
-            .show(ui, |ui| {
-                ui.label(RichText::new("Template").font(FontId::new(12.0, theme::bold_family())));
-                if rework {
-                    ui.label(RichText::new("On map").font(FontId::new(12.0, theme::bold_family())));
-                } else {
-                    ui.label(RichText::new("Type").font(FontId::new(12.0, theme::bold_family())));
-                    ui.label(RichText::new("Placed").font(FontId::new(12.0, theme::bold_family())));
-                }
-                ui.label(
-                    RichText::new(if strip { "Spawn" } else { "Activate" })
-                        .font(FontId::new(12.0, theme::bold_family())),
+            let text_w = block_w - BLOCK_GAP;
+            let label_at = origin + Vec2::new(0.0, side_n as f32 * CELL + 4.0);
+            p.with_clip_rect(Rect::from_min_size(label_at, Vec2::new(text_w, 36.0)))
+                .text(
+                    label_at,
+                    Align2::LEFT_TOP,
+                    name,
+                    FontId::proportional(12.0),
+                    c::NEUTRAL_800,
                 );
-                ui.end_row();
-                if rework {
-                    for slot in &self.recon_rework {
-                        let n = slot.detected.unwrap_or(0);
-                        let mix = TypeMix::from_copies(n, slot.influence.clamp(1, 100));
-                        let act = if strip { mix.copies } else { mix.activate };
-                        placed += mix.copies;
-                        live += act;
-                        ui.label(&slot.info.name);
-                        ui.label(mix.copies.to_string());
-                        ui.label(act.to_string());
-                        ui.end_row();
-                    }
-                } else {
-                    let weights: Vec<u32> = self.recon_slots.iter().map(|s| s.influence).collect();
-                    let mix = allocate_mix(&weights, self.recon_total as usize, self.recon_percent);
-                    for (slot, m) in self.recon_slots.iter().zip(mix.iter()) {
-                        let act = if strip { m.copies } else { m.activate };
-                        placed += m.copies;
-                        live += act;
-                        ui.label(&slot.info.name);
-                        ui.label(slot.kind.label());
-                        ui.label(m.copies.to_string());
-                        ui.label(act.to_string());
-                        ui.end_row();
-                    }
-                }
-            });
-        ui.add_space(6.0);
-        if placed > 0 {
-            ui.label(
-                RichText::new(format!("{live} of {placed} copies will {verb}."))
-                    .font(FontId::new(13.0, theme::bold_family()))
-                    .color(c::ACCENT_800),
-            );
+            let verb = if strip { "spawn" } else { "active" };
+            p.with_clip_rect(Rect::from_min_size(label_at, Vec2::new(text_w, 36.0)))
+                .text(
+                    label_at + Vec2::new(0.0, 16.0),
+                    Align2::LEFT_TOP,
+                    format!("{} · {live} of {copies} {verb}", kind.label()),
+                    FontId::proportional(12.0),
+                    c::NEUTRAL_700,
+                );
         }
-        if !strip {
-            let text = if rework {
-                "Copies stay where they are. Each type's Activate % runs its own waterfall."
-            } else {
-                "Activate % applies per type, not to the pack total."
-            };
-            if shell::hint(ui, text, true) {
-                self.open_help(HelpTopic::Recon);
-            }
+        if !strip && !blocks.is_empty() {
+            shell::hint(ui, "Faded copies are placed but stay inactive until the randomizer picks them.", false);
         }
     }
 
@@ -2507,38 +3070,7 @@ impl GroupGeneratorApp {
             }
             let detected_total: usize = self.recon_rework.iter().filter_map(|s| s.detected).sum();
             ui.label(format!("{detected_total} groups detected on the map"));
-            if !self.recon_strip_randomizer {
-                ui.label("Activate ratio");
-                ui.horizontal(|ui| {
-                    let changed = ui
-                        .add(
-                            egui::Slider::new(&mut self.recon_percent, 1..=100)
-                                .show_value(false)
-                                .trailing_fill(true),
-                        )
-                        .changed();
-                    let typed = ui
-                        .add(
-                            egui::DragValue::new(&mut self.recon_percent)
-                                .range(1..=100)
-                                .speed(0.2)
-                                .suffix("%"),
-                        )
-                        .changed();
-                    if changed || typed {
-                        for slot in &mut self.recon_rework {
-                            slot.influence = self.recon_percent;
-                        }
-                    }
-                });
-                shell::hint(
-                    ui,
-                    "Sets every pack's Activate %. Adjust one pack on its card.",
-                    false,
-                );
-            }
         } else {
-            labeled_slider(ui, "Templates to create", &mut self.recon_total, 1..=64);
             ui.checkbox(
                 &mut self.recon_strip_randomizer,
                 "Spawn all copies (no randomizer)",
@@ -2549,14 +3081,14 @@ impl GroupGeneratorApp {
                     "Every copy keeps its Mission Begin chain and starts.",
                     false,
                 );
-            } else {
-                labeled_slider_suffix(ui, "Activate ratio", &mut self.recon_percent, 1..=100, "%");
-                if shell::hint(ui, "Share of each type's copies that start.", true) {
-                    self.open_help(HelpTopic::Recon);
-                }
             }
             ui.checkbox(&mut self.recon_keep_positions, "Keep loaded positions");
         }
+        shell::hint(
+            ui,
+            "Templates to create, Activate ratio and influence are in Army mix, in the middle.",
+            false,
+        );
         recon_dserver_note(ui);
         ui.add_space(4.0);
         ui.separator();
@@ -2660,11 +3192,10 @@ impl GroupGeneratorApp {
     // ── Fighter Pack (README §5.3) ─────────────────────────────────────────
 
     fn fighter_page(&mut self, ctx: &egui::Context) {
-        side_panel(ctx, "fighter_left", true, 304.0, |ui| {
+        self.ensure_map_assets(ctx);
+        self.fighter_overrides.truncate(self.flight_count.clamp(1, 10) as usize);
+        side_panel(ctx, "fighter_left", true, 320.0, |ui| {
             self.fighter_types_panel(ui)
-        });
-        side_panel(ctx, "fighter_right", false, 304.0, |ui| {
-            self.fighter_settings_panel(ui)
         });
         egui::CentralPanel::default().show(ctx, |ui| {
             paint_blueprint_grid(ui.painter(), ui.max_rect());
@@ -2688,15 +3219,42 @@ impl GroupGeneratorApp {
             delete_orders: self.delete_orders,
             altitude_min: self.altitude_min,
             altitude_max: self.altitude_max,
+            overrides: self.fighter_overrides.clone(),
         }
     }
 
+    /// The big map fighter icon for a country's side (none for other countries).
+    fn fighter_icon(&self, country: i32) -> Option<TextureHandle> {
+        match seat_side(country) {
+            Some(shell::Side::Dprk) => self.fighter_tex_east.clone(),
+            Some(shell::Side::Nato) => self.fighter_tex_nato.clone(),
+            None => None,
+        }
+    }
+
+    /// "MiG-15bis×6, La-11×4": the aircraft Group 1 will hold, by type.
+    fn fighter_mix_label(&self) -> String {
+        let mut mix: Vec<(&'static str, usize)> = Vec::new();
+        for flight in crate::flights::preview_flights(&self.fighter_flight_config()) {
+            match mix.iter_mut().find(|(label, _)| *label == flight.type_label) {
+                Some((_, n)) => *n += flight.seats.len(),
+                None => mix.push((flight.type_label, flight.seats.len())),
+            }
+        }
+        mix.iter()
+            .map(|(label, n)| format!("{label}×{n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Left column: the pack, then types, country, altitude, timers and the
+    /// custom template. Placing is Add to Forces in the header.
     fn fighter_types_panel(&mut self, ui: &mut egui::Ui) {
-        self.task_fighters(ui);
+        self.fighter_pack_controls(ui);
         ui.add_space(4.0);
         ui.separator();
         ui.add_space(4.0);
-        self.fighter_pack_controls(ui);
+        self.fighter_settings_panel(ui);
     }
 
     fn fighter_aircraft_types(&mut self, ui: &mut egui::Ui) {
@@ -2751,6 +3309,19 @@ impl GroupGeneratorApp {
         if shell::hint(ui, "Each flight is one randomizer slot.", true) {
             self.open_help(HelpTopic::Fighter);
         }
+        labeled_slider(ui, "Groups at once", &mut self.fighter_waves, 1..=6);
+        ui.checkbox(
+            &mut self.fighter_fill,
+            format!("Fill AO (up to {} at once)", crate::mapfighters::MAX_PACKS),
+        )
+        .on_hover_text(
+            "Cover the whole coalition zone at Zone In spacing, including narrow parts. Groups at once split the spots evenly, up to 8 packs.",
+        );
+        shell::hint(
+            ui,
+            "Groups at once and Fill AO set how Add to Forces places the pack.",
+            false,
+        );
     }
 
     fn fighter_preview(&mut self, ui: &mut egui::Ui) {
@@ -2771,25 +3342,47 @@ impl GroupGeneratorApp {
             .and_then(|n| n.to_str());
         ui.label(Self::fighter_pack_sentence(custom, groups));
         ui.add_space(12.0);
-        Self::fighter_group_cards(ui, groups, total, self.country);
+        let icon = self.fighter_icon(self.country);
+        Self::fighter_group_cards(ui, groups, total, self.country, icon.as_ref());
         ui.add_space(12.0);
 
         let sizes: Vec<String> = flights.iter().map(|f| f.seats.len().to_string()).collect();
+        let base_sizes = crate::flights::flight_sizes(
+            self.flight_count.clamp(1, 10) as usize,
+            self.max_in_flight.clamp(1, 8) as usize,
+        );
+        let edited = self.fighter_overrides.iter().any(|o| !o.is_empty());
+        let mut edits: Vec<(usize, crate::flights::FlightOverride)> = Vec::new();
+        let mut reset_all = false;
         shell::blueprint(ui, c::DIVIDER, |ui| {
             shell::section_title(
                 ui,
                 "Group 1 · flights",
                 Some(&format!("{total} aircraft · sizes {}", sizes.join("/"))),
             );
+            ui.horizontal(|ui| {
+                shell::hint(
+                    ui,
+                    "Change a flight's aircraft or altitude here. Every linked group copies Group 1.",
+                    false,
+                );
+                if edited {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        reset_all = shell::link(ui, "Reset all flights")
+                            .on_hover_text("Back to what the pack settings give")
+                            .clicked();
+                    });
+                }
+            });
             // Stripes are painted by hand across the full table width; the
             // grid's own stripes stop at its last column.
             let table_w = ui.available_width();
             let row_gap = 6.0;
             egui::Grid::new("fighter_flights")
-                .num_columns(5)
-                .spacing([22.0, row_gap])
+                .num_columns(6)
+                .spacing([18.0, row_gap])
                 .show(ui, |ui| {
-                    for h in ["Flight", "Type", "Aircraft", "Role", "Altitude"] {
+                    for h in ["Flight", "Type", "Aircraft", "Role", "Altitude", ""] {
                         ui.label(RichText::new(h).font(FontId::new(12.0, theme::bold_family())));
                     }
                     ui.end_row();
@@ -2799,7 +3392,18 @@ impl GroupGeneratorApp {
                         let (low, high) = Self::flight_element_altitudes(&fl.seats);
                         let slot = (f % 2 == 0).then(|| ui.painter().add(egui::Shape::Noop));
                         let top = ui.cursor().top();
-                        Self::fighter_flight_row(ui, f, fl, low, high);
+                        let current = self.fighter_overrides.get(f).copied().unwrap_or_default();
+                        if let Some(changed) = Self::fighter_flight_row(
+                            ui,
+                            f,
+                            fl,
+                            low,
+                            high,
+                            current,
+                            base_sizes.get(f).copied().unwrap_or(1),
+                        ) {
+                            edits.push((f, changed));
+                        }
                         if let Some(slot) = slot {
                             let bottom = ui.cursor().top() - row_gap;
                             let rect = egui::Rect::from_min_max(
@@ -2814,22 +3418,88 @@ impl GroupGeneratorApp {
             ui.add_space(10.0);
             Self::fighter_altitude_strip(ui, &flights, self.altitude_min, self.altitude_max);
         });
+        if reset_all {
+            self.fighter_overrides.clear();
+        }
+        for (f, edit) in edits {
+            if self.fighter_overrides.len() <= f {
+                self.fighter_overrides
+                    .resize(f + 1, crate::flights::FlightOverride::default());
+            }
+            self.fighter_overrides[f] = edit;
+        }
+        while self.fighter_overrides.last().is_some_and(|o| o.is_empty()) {
+            self.fighter_overrides.pop();
+        }
     }
 
-    /// One row of the Group 1 flights table (ends the grid row).
+    /// One row of the Group 1 flights table (ends the grid row). The
+    /// aircraft count and the element altitudes can be changed; returns the
+    /// flight's new override when one of them was.
+    #[allow(clippy::too_many_arguments)]
     fn fighter_flight_row(
         ui: &mut egui::Ui,
         f: usize,
         fl: &crate::flights::FlightPreview,
         low: f64,
         high: Option<f64>,
-    ) {
-        ui.label(crate::aircraft::plane_display_name(f, 0));
+        current: crate::flights::FlightOverride,
+        base_size: usize,
+    ) -> Option<crate::flights::FlightOverride> {
+        let mut next = current;
+        let name = crate::aircraft::plane_display_name(f, 0);
+        ui.label(&name);
         ui.label(fl.type_label);
-        ui.label(fl.seats.len().to_string());
+        let mut size = fl.seats.len();
+        if ui
+            .add(egui::DragValue::new(&mut size).range(1..=8).speed(0.05))
+            .on_hover_text(format!("Aircraft in {name} (1–8)"))
+            .changed()
+        {
+            next.size = (size != base_size).then_some(size);
+        }
         ui.label(Self::flight_role_text(&fl.seats));
-        ui.label(RichText::new(Self::altitude_text(low, high)).monospace());
+        ui.horizontal(|ui| {
+            let mut lo = low.round();
+            if ui
+                .add(
+                    egui::DragValue::new(&mut lo)
+                        .range(0.0..=12_000.0)
+                        .speed(10.0)
+                        .suffix(" m"),
+                )
+                .on_hover_text(format!("{name}: altitude of the low element's lead"))
+                .changed()
+            {
+                next.low_m = Some(lo);
+            }
+            if crate::flights::has_high_element(fl.seats.len()) {
+                ui.label("/");
+                let mut hi = high.unwrap_or(low).round();
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut hi)
+                            .range(0.0..=12_000.0)
+                            .speed(10.0)
+                            .suffix(" m"),
+                    )
+                    .on_hover_text(format!("{name}: altitude of the high pair's lead"))
+                    .changed()
+                {
+                    next.high_m = Some(hi);
+                }
+            }
+        });
+        if current.is_empty() {
+            ui.label("");
+        } else if shell::link(ui, "Reset")
+            .on_hover_text(format!("{name} back to what the pack settings give"))
+            .clicked()
+        {
+            next = crate::flights::FlightOverride::default();
+        }
         ui.end_row();
+        (next != current).then_some(next)
     }
 
     /// "Group logic is built in. 3 linked groups, chained through NodeGates,
@@ -2854,7 +3524,13 @@ impl GroupGeneratorApp {
 
     /// Group cards and NodeGate links, broken into rows so a link always
     /// travels with the card after it (a row never ends on a link).
-    fn fighter_group_cards(ui: &mut egui::Ui, groups: usize, total: usize, country: i32) {
+    fn fighter_group_cards(
+        ui: &mut egui::Ui,
+        groups: usize,
+        total: usize,
+        country: i32,
+        icon: Option<&TextureHandle>,
+    ) {
         let width = ui.available_width();
         for (r, row) in Self::pack_card_rows(groups, width).into_iter().enumerate() {
             let n = row.len() as f32;
@@ -2905,9 +3581,23 @@ impl GroupGeneratorApp {
                     );
                     shell::corner_marks(p, rect, c::MARK);
                     let left = rect.left() + 10.0;
-                    paint_seat_marker(p, Pos2::new(left + 6.0, rect.top() + 18.0), 12.0, country);
+                    let icon_rect = Rect::from_min_size(
+                        Pos2::new(left - 2.0, rect.top() + 6.0),
+                        Vec2::splat(26.0),
+                    );
+                    match icon {
+                        Some(tex) => {
+                            p.image(
+                                tex.id(),
+                                icon_rect,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        }
+                        None => paint_seat_marker(p, icon_rect.center(), 12.0, country),
+                    }
                     p.text(
-                        Pos2::new(left + 18.0, rect.top() + 18.0),
+                        Pos2::new(left + 28.0, rect.top() + 18.0),
                         Align2::LEFT_CENTER,
                         title,
                         FontId::new(13.0, theme::bold_family()),
@@ -3095,9 +3785,20 @@ impl GroupGeneratorApp {
         ui.spacing_mut().slider_width = 110.0;
 
         shell::section_title(ui, "Country", None);
+        let country_icon = self.fighter_icon(self.country);
         ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
-            paint_seat_marker(ui.painter(), r.center(), 12.0, self.country);
+            let (r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+            match &country_icon {
+                Some(tex) => {
+                    ui.painter().image(
+                        tex.id(),
+                        r,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                None => paint_seat_marker(ui.painter(), r.center(), 12.0, self.country),
+            }
             let selected = COUNTRIES
                 .iter()
                 .find(|(id, _)| *id == self.country)
@@ -3105,7 +3806,7 @@ impl GroupGeneratorApp {
                 .unwrap_or("501  USSR");
             egui::ComboBox::from_id_salt("country")
                 .selected_text(selected)
-                .width(220.0)
+                .width(ui.available_width() - 8.0)
                 .show_ui(ui, |ui| {
                     for (id, label) in COUNTRIES {
                         ui.selectable_value(&mut self.country, *id, *label);
@@ -3208,9 +3909,16 @@ impl GroupGeneratorApp {
         );
     }
 
-    /// Rail Reset all: the same state as a fresh launch.
+    /// Rail Reset all: the same state as a fresh launch. What Settings keeps
+    /// (folders, harvester options) survives, as a restart reads it back from
+    /// `settings.ini`; `settings_saved` is carried too, so the Settings page
+    /// does not take the reset for an edit and save defaults over the file.
     fn reset_utility(&mut self) {
+        let settings = self.settings_text();
+        let saved = std::mem::take(&mut self.settings_saved);
         *self = Self::default();
+        self.apply_settings_text(&settings);
+        self.settings_saved = saved;
         self.mark_saved(AppMode::Template);
         self.mark_saved(AppMode::Map);
         self.status = Status::Info(
@@ -3233,19 +3941,96 @@ impl GroupGeneratorApp {
         self.delete_orders = d.delete_orders;
         self.altitude_min = d.altitude_min;
         self.altitude_max = d.altitude_max;
+        self.fighter_overrides.clear();
         self.status = Status::Info("Automatic Fighters reset to the default settings.".into());
     }
 
     // ── Air Tasking ────────────────────────────────────────────────────────
 
-    fn air_page(&mut self, ctx: &egui::Context) {
-        if self.task_view == TaskView::Objectives {
-            side_panel(ctx, "objective_left", true, 290.0, |ui| {
-                self.objective_units_panel(ui)
+    /// Forces overview: ground units on the left, then the aircraft
+    /// (automatic fighters and air support), then the pages that build forces.
+    fn forces_page(&mut self, ctx: &egui::Context) {
+        self.ensure_map_assets(ctx);
+        side_panel(ctx, "forces_left", true, 330.0, |ui| self.task_units(ui));
+        side_panel(ctx, "forces_aircraft", true, 310.0, |ui| self.forces_aircraft(ui));
+        center_panel(ctx, "forces_center", |ui| self.forces_center(ui));
+    }
+
+    fn forces_center(&mut self, ui: &mut egui::Ui) {
+        shell::section_title(ui, "Build forces", None);
+        shell::hint(
+            ui,
+            "Build a unit on Template, multiply it on Army Generator or task it from the Air Support Library, then send it here. Generate Base Map writes everything listed on this page.",
+            false,
+        );
+        ui.add_space(8.0);
+        let rows = [
+            (
+                Page::Template,
+                "Template",
+                format!("{} unit(s) in the builder", self.tpl_seats.len()),
+            ),
+            (
+                Page::Army,
+                "Army Generator",
+                format!("{} template(s) in the mix", self.recon_slots.len()),
+            ),
+            (
+                Page::Library,
+                "Air Support Library",
+                format!("{} air support mission(s)", self.map_missions.len()),
+            ),
+            (
+                Page::Fighters,
+                "Automatic Fighters",
+                "Linked random CAP and intercept flights".to_string(),
+            ),
+            (
+                Page::Activation,
+                "Activation",
+                format!(
+                    "{} exclusive plan(s), one runs at a time{}",
+                    self.bomber_slots.len(),
+                    if self.bomber_slots.is_empty() {
+                        ""
+                    } else if self.bomber_in_forces {
+                        " · in Forces"
+                    } else {
+                        " · not sent to Forces"
+                    }
+                ),
+            ),
+        ];
+        let mut open = None;
+        for (page, label, detail) in rows {
+            shell::card(ui, false, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(label).font(FontId::new(14.0, theme::bold_family())),
+                        );
+                        ui.label(RichText::new(detail).small().color(c::NEUTRAL_700));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button(format!("Open {label}")).clicked() {
+                            open = Some(page);
+                        }
+                    });
+                });
             });
-            center_panel(ctx, "objective_center", |ui| self.objective_targets_panel(ui));
-            return;
+            ui.add_space(4.0);
         }
+        if let Some(page) = open {
+            self.go_page(page);
+        }
+    }
+
+    /// Air Support Library: the packages, the folder and the missions on the
+    /// left, the package being set up in the middle. Clicking a mission opens
+    /// it here again to change its sweep or strike. Activation › Timer is the
+    /// same work mode: the missions, the selected one's options and the
+    /// timeline in the middle, and when sorties may launch on the right.
+    fn air_page(&mut self, ctx: &egui::Context) {
         if self.map_missions.is_empty() {
             self.air_selected = None;
         } else if self
@@ -3254,18 +4039,49 @@ impl GroupGeneratorApp {
         {
             self.air_selected = Some(0);
         }
-        side_panel(ctx, "air_left", true, 290.0, |ui| self.air_plans_panel(ui));
-        side_panel(ctx, "air_right", false, 290.0, |ui| {
-            self.air_settings_panel(ui)
-        });
-        center_panel(ctx, "air_center", |ui| self.air_center(ui));
+        match self.air_view {
+            AirView::Library => {
+                side_panel(ctx, "library_left", true, 290.0, |ui| {
+                    self.air_library_panel(ui);
+                    ui.add_space(8.0);
+                    ui.separator();
+                    self.air_plans_panel(ui);
+                });
+                center_panel(ctx, "library_center", |ui| {
+                    if self.air_draft.is_some() {
+                        self.air_package_builder(ui);
+                    } else if empty_state(
+                        ui,
+                        "Choose a package on the left, or click a mission to change its sweep or strike. Set Activation Logic adds it to Forces and opens Activation.",
+                        "F-80C HVAR strike",
+                    ) {
+                        self.stage_library_package(1);
+                    }
+                });
+            }
+            AirView::Timer => {
+                side_panel(ctx, "timer_left", true, 290.0, |ui| self.air_plans_panel(ui));
+                side_panel(ctx, "air_right", false, 290.0, |ui| {
+                    self.air_settings_panel(ui)
+                });
+                center_panel(ctx, "timer_center", |ui| self.air_center(ui));
+            }
+            AirView::Scramble => {
+                side_panel(ctx, "scramble_act_left", true, 290.0, |ui| {
+                    self.scramble_activation_list(ui)
+                });
+                side_panel(ctx, "scramble_act_right", false, 290.0, |ui| {
+                    self.scramble_activation_cap(ui)
+                });
+                center_panel(ctx, "scramble_act_center", |ui| {
+                    self.scramble_activation_center(ui)
+                });
+            }
+        }
     }
 
-    fn air_plans_panel(&mut self, ui: &mut egui::Ui) {
-        // The map Forces dock keeps visibility and objectives. Automatic
-        // fighters are placed from that sub-mode; this column only lists them.
-        self.task_fighter_list(ui);
-        ui.separator();
+    /// Air Support Library, left: the built-in packages and Load package….
+    fn air_library_panel(&mut self, ui: &mut egui::Ui) {
         shell::section_title(ui, "Air support library", Some("opens in the middle"));
         for (index, def) in airtask::builtin_library().iter().enumerate() {
             let selected = self
@@ -3286,18 +4102,54 @@ impl GroupGeneratorApp {
                 self.stage_library_package(index);
             }
         }
+        ui.add_space(6.0);
+        let files = self.folder_groups(&self.library_folder);
+        shell::section_title(ui, "From the folder", Some(&files.len().to_string()));
+        if files.is_empty() {
+            shell::hint(ui, "No .Group files at the top of the Air Support Library folder.", false);
+        }
+        let mut open = None;
+        for path in &files {
+            let name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("package");
+            let selected = self
+                .air_draft
+                .as_ref()
+                .is_some_and(|draft| draft.path.as_ref() == Some(path));
+            if ui
+                .add_sized(
+                    [ui.available_width(), 28.0],
+                    egui::Button::selectable(selected, name).truncate(),
+                )
+                .on_hover_text(format!("Open {} in the middle", path.display()))
+                .clicked()
+            {
+                open = Some(path.clone());
+            }
+        }
+        if let Some(path) = open {
+            self.add_air_paths(vec![path]);
+        }
+        ui.add_space(4.0);
         if ui
             .add_sized(
                 [ui.available_width(), 28.0],
                 egui::Button::new("Load package…"),
             )
-            .on_hover_text("Load a strike package built in Template")
+            .on_hover_text("Load a strike package built in Template  (Ctrl O)")
             .clicked()
         {
             self.add_air_template();
         }
-        ui.add_space(8.0);
-        ui.separator();
+        ui.add_space(6.0);
+        shell::hint(
+            ui,
+            "Template › Send to › Air Support Library opens a package here without saving a file.",
+            false,
+        );
+    }
+
+    /// Air Support Library, left: the missions set up from packages.
+    fn air_plans_panel(&mut self, ui: &mut egui::Ui) {
         shell::section_title(
             ui,
             "Missions",
@@ -3306,12 +4158,11 @@ impl GroupGeneratorApp {
         if self.map_missions.is_empty() {
             shell::hint(
                 ui,
-                "A package becomes a mission after Sweep or Strike is set in the middle.",
+                "A package becomes a mission after Sweep or Strike is set and Set Activation Logic is clicked.",
                 false,
             );
         }
         let mut clicked = None;
-        let mut open_exclusive = None;
         for i in 0..self.map_missions.len() {
             let mission = &self.map_missions[i];
             let side = if mission.eastern { "DPRK" } else { "NATO" };
@@ -3361,30 +4212,14 @@ impl GroupGeneratorApp {
             }
             ui.add_space(4.0);
         }
-        if clicked.is_some() {
-            self.air_draft = None;
-            self.air_selected = clicked;
-        }
-        ui.add_space(8.0);
-        ui.separator();
-        self.task_units(ui);
-        if !self.bomber_slots.is_empty() {
-            ui.add_space(4.0);
-            shell::section_title(
-                ui,
-                &format!("Exclusive · {}", self.bomber_slots.len()),
-                Some("one plan at a time"),
-            );
-            for i in 0..self.bomber_slots.len() {
-                let name = self.bomber_slots[i].info.name.clone();
-                if ui.button(format!("{} · {name}", i + 1)).clicked() {
-                    open_exclusive = Some(i);
-                }
+        match (clicked, self.air_view) {
+            // In the library a mission opens again to change its package.
+            (Some(i), AirView::Library) => self.edit_placed_mission(i),
+            (Some(i), AirView::Timer | AirView::Scramble) => {
+                self.drop_mission_edit();
+                self.air_selected = Some(i);
             }
-        }
-        if let Some(i) = open_exclusive {
-            self.task_view = TaskView::Exclusive;
-            self.bomber_selected = Some(i);
+            (None, _) => {}
         }
     }
 
@@ -3433,8 +4268,9 @@ impl GroupGeneratorApp {
                         .sum::<u32>()
                         .max(1)
                 };
-                let nato_max = side_runs(false);
-                let dprk_max = side_runs(true);
+                // Scrambles take credits from the same pool.
+                let nato_max = side_runs(false) + self.scramble_requests(false);
+                let dprk_max = side_runs(true) + self.scramble_requests(true);
                 self.air_options.nato_active = self.air_options.nato_active.clamp(1, nato_max);
                 self.air_options.dprk_active = self.air_options.dprk_active.clamp(1, dprk_max);
                 air_control(ui, 11, &mut self.air_options.nato_active, 1..=nato_max);
@@ -3467,17 +4303,13 @@ impl GroupGeneratorApp {
             self.air_selected,
         );
         ui.add_space(12.0);
-        if self.air_draft.is_some() {
-            self.air_package_builder(ui);
-            return;
-        }
         if self.map_missions.is_empty() {
             if empty_state(
                 ui,
-                "Choose a package from Air support library.",
-                "F-80C HVAR strike",
+                "No missions yet. Set one up in the Air Support Library, then Set Activation Logic.",
+                "Open Air Support Library",
             ) {
-                self.stage_library_package(1);
+                self.go_page(Page::Library);
             }
             return;
         }
@@ -3627,12 +4459,17 @@ impl GroupGeneratorApp {
     }
 
     fn add_air_template(&mut self) {
-        let Some(paths) = dialog::FileDialog::new()
+        let Some(paths) = settings::in_folder(dialog::FileDialog::new(), &self.library_folder)
             .add_filter("IL-2 Group", &["Group", "group"])
             .pick_files()
         else {
             return;
         };
+        self.add_air_paths(paths);
+    }
+
+    /// Open strike packages from files in the middle, as Load package… does.
+    fn add_air_paths(&mut self, paths: Vec<PathBuf>) {
         let mut staged = 0usize;
         let mut last_err = None;
         for path in paths {
@@ -3692,18 +4529,25 @@ impl GroupGeneratorApp {
                 )
             })
             .unwrap_or((false, false));
+        // Heavy bombers (B-29 raid) fly the strike only.
+        let strike_only = self
+            .air_draft
+            .as_ref()
+            .and_then(|draft| draft.library)
+            .and_then(|i| airtask::builtin_library().get(i))
+            .is_some_and(|def| def.strike_only());
         ui.horizontal(|ui| {
-            if ui
-                .add_sized(
-                    [140.0, 28.0],
-                    egui::Button::selectable(sweep, "Fighter Sweep"),
-                )
-                .clicked()
+            if !strike_only
+                && ui
+                    .add_sized(
+                        [140.0, 28.0],
+                        egui::Button::selectable(sweep, "Fighter Sweep"),
+                    )
+                    .clicked()
+                && let Some(draft) = self.air_draft.as_mut()
             {
-                if let Some(draft) = self.air_draft.as_mut() {
-                    draft.kind = Some(map::PackageKind::Sweep);
-                    draft.target = None;
-                }
+                draft.kind = Some(map::PackageKind::Sweep);
+                draft.target = None;
             }
             if ui
                 .add_sized([120.0, 28.0], egui::Button::selectable(strike, "Strike"))
@@ -3751,13 +4595,17 @@ impl GroupGeneratorApp {
             });
         if ui
             .add_enabled_ui(ready, |ui| {
-                ui.add_sized([180.0, 28.0], egui::Button::new("Add to missions"))
+                ui.add_sized([180.0, 28.0], egui::Button::new("Set Activation Logic"))
+                    .on_hover_text("Add this package to Forces and set when it may launch on Activation › Timer")
                     .on_disabled_hover_text("Pick a target first.")
             })
             .inner
             .clicked()
         {
             self.commit_air_package();
+            if self.air_draft.is_none() {
+                self.go_activation(ActivationView::Timer);
+            }
         }
     }
 
@@ -3933,7 +4781,7 @@ impl GroupGeneratorApp {
         let terrain_note = self.apply_terrain(&mut generated);
         let text = serialize_group(&generated);
         let suggested = format!("Mission_Tasking_{}sortie.Group", inputs.len());
-        let Some(save_path) = dialog::FileDialog::new()
+        let Some(save_path) = settings::in_folder(dialog::FileDialog::new(), &self.library_folder)
             .add_filter("IL-2 Group", &["Group"])
             .set_file_name(&suggested)
             .save_file()
@@ -4415,6 +5263,12 @@ impl GroupGeneratorApp {
             AppMode::AirTasking => {
                 "Add a sortie or a mission. It is listed here and placed on the map."
             }
+            AppMode::Forces => {
+                "Units placed on the map. Load army groups, or send them from Template and Army Generator."
+            }
+            AppMode::Settings => {
+                "Folders the utility reads and exports to. They are saved for next time."
+            }
         }
     }
 
@@ -4675,7 +5529,7 @@ impl GroupGeneratorApp {
     }
 
     fn add_recon_template(&mut self) {
-        let Some(paths) = dialog::FileDialog::new()
+        let Some(paths) = settings::in_folder(dialog::FileDialog::new(), &self.army_folder)
             .add_filter("IL-2 Group", &["Group", "group"])
             .pick_files()
         else {
@@ -4701,15 +5555,19 @@ impl GroupGeneratorApp {
         self.add_recon_paths(paths);
     }
 
-    fn generate_recon_file(&mut self) {
+    /// The Army Generator group for the current templates and mix, with the
+    /// template paths whose translation sidecars go next to it, a default
+    /// file name, a summary for the status line and the terrain note.
+    #[allow(clippy::type_complexity)]
+    fn build_recon_group(
+        &mut self,
+    ) -> Result<(String, Vec<PathBuf>, String, String, Option<(String, bool)>), String> {
         if self.recon_slots.is_empty() {
-            self.status = Status::Error("Add at least one unit template.".into());
-            return;
+            return Err("Add at least one unit template.".into());
         }
         let weights: Vec<u32> = self.recon_slots.iter().map(|s| s.influence).collect();
         if weights.iter().all(|w| *w == 0) {
-            self.status = Status::Error("Set influence above 0 on at least one template.".into());
-            return;
+            return Err("Set influence above 0 on at least one template.".into());
         }
         let copies = allocate_copies(&weights, self.recon_total as usize);
 
@@ -4720,33 +5578,21 @@ impl GroupGeneratorApp {
                 continue;
             }
             if slot.selected_triggers.is_empty() {
-                self.status = Status::Error(format!("Select a Zone In for {}.", slot.info.name));
-                return;
+                return Err(format!("Select a Zone In for {}.", slot.info.name));
             }
-            match std::fs::read_to_string(&slot.path) {
-                Ok(text) => match parse_group_file(&text) {
-                    Ok(root) => {
-                        locale_paths.push(slot.path.clone());
-                        inputs.push(ReconInput {
-                            label: slot.info.name.clone(),
-                            trigger_zone_ids: slot.selected_triggers.clone(),
-                            copies: *n,
-                            root,
-                        });
-                    }
-                    Err(err) => {
-                        self.status = Status::Error(format!("Parse failed: {err}"));
-                        return;
-                    }
-                },
-                Err(err) => {
-                    self.status = Status::Error(format!("Could not read template: {err}"));
-                    return;
-                }
-            }
+            let text = std::fs::read_to_string(&slot.path)
+                .map_err(|err| format!("Could not read template: {err}"))?;
+            let root = parse_group_file(&text).map_err(|err| format!("Parse failed: {err}"))?;
+            locale_paths.push(slot.path.clone());
+            inputs.push(ReconInput {
+                label: slot.info.name.clone(),
+                trigger_zone_ids: slot.selected_triggers.clone(),
+                copies: *n,
+                root,
+            });
         }
 
-        let mut generated = match generate_recon_ex(
+        let mut generated = generate_recon_ex(
             &inputs,
             ReconBuild {
                 activate_percent: self.recon_percent,
@@ -4755,13 +5601,7 @@ impl GroupGeneratorApp {
                 group_delay_s: self.recon_group_delay_ms as f64 / 1000.0,
                 spawn_all: self.recon_strip_randomizer,
             },
-        ) {
-            Ok(g) => g,
-            Err(err) => {
-                self.status = Status::Error(err);
-                return;
-            }
-        };
+        )?;
         let terrain_note = self.apply_terrain(&mut generated);
         let text = serialize_group(&generated);
         let mix = allocate_mix(&weights, self.recon_total as usize, self.recon_percent);
@@ -4770,13 +5610,6 @@ impl GroupGeneratorApp {
             format!("Army_{}.Group", self.recon_total)
         } else {
             format!("Random_Ground_Units_{}of{}.Group", live, self.recon_total)
-        };
-        let Some(save_path) = dialog::FileDialog::new()
-            .add_filter("IL-2 Group", &["Group"])
-            .set_file_name(&suggested)
-            .save_file()
-        else {
-            return;
         };
         let delay_note = recon_delay_note(self.recon_start_delay_s, self.recon_group_delay_ms);
         let summary = if self.recon_strip_randomizer {
@@ -4790,7 +5623,49 @@ impl GroupGeneratorApp {
                 self.recon_total, live
             )
         };
+        Ok((text, locale_paths, suggested, summary, terrain_note))
+    }
+
+    fn generate_recon_file(&mut self) {
+        let (text, locale_paths, suggested, summary, terrain_note) =
+            match self.build_recon_group() {
+                Ok(built) => built,
+                Err(err) => {
+                    self.status = Status::Error(err);
+                    return;
+                }
+            };
+        let Some(save_path) = settings::in_folder(dialog::FileDialog::new(), &self.army_folder)
+            .add_filter("IL-2 Group", &["Group"])
+            .set_file_name(&suggested)
+            .save_file()
+        else {
+            return;
+        };
         self.status = save_with_sidecars(&save_path, &text, &locale_paths, &summary);
+        self.add_terrain_note(terrain_note);
+    }
+
+    /// Army Generator › Send to Forces › Units: the same group Export writes, kept in
+    /// the session library and placed on Forces › Units.
+    fn send_army_to_units(&mut self) {
+        let (text, locale_paths, suggested, _summary, terrain_note) =
+            match self.build_recon_group() {
+                Ok(built) => built,
+                Err(err) => {
+                    self.status = Status::Error(err);
+                    return;
+                }
+            };
+        let name = suggested.trim_end_matches(".Group").to_string();
+        let result = write_library_group(&name, &text, &locale_paths)
+            .and_then(|path| self.add_map_army_file(path));
+        self.status = match result {
+            Ok(side) => Status::Info(format!(
+                "Sent {name} to Forces › Units ({side}). It is placed along the front."
+            )),
+            Err(err) => Status::Error(err),
+        };
         self.add_terrain_note(terrain_note);
     }
 
@@ -4828,7 +5703,7 @@ impl GroupGeneratorApp {
     }
 
     fn add_placed_packs(&mut self) {
-        let Some(paths) = dialog::FileDialog::new()
+        let Some(paths) = settings::in_folder(dialog::FileDialog::new(), &self.army_folder)
             .add_filter("IL-2 Group", &["Group", "group"])
             .pick_files()
         else {
@@ -4934,7 +5809,7 @@ impl GroupGeneratorApp {
             let terrain_note = self.apply_terrain(&mut combined);
             let text = serialize_group(&combined);
             let suggested = format!("Ground_Units_{n}_always_on.Group");
-            let Some(save_path) = dialog::FileDialog::new()
+            let Some(save_path) = settings::in_folder(dialog::FileDialog::new(), &self.army_folder)
                 .add_filter("IL-2 Group", &["Group"])
                 .set_file_name(&suggested)
                 .save_file()
@@ -4974,7 +5849,7 @@ impl GroupGeneratorApp {
         let terrain_note = self.apply_terrain(&mut combined);
         let text = serialize_group(&combined);
         let suggested = format!("Random_Ground_Units_{live}of{n}.Group");
-        let Some(save_path) = dialog::FileDialog::new()
+        let Some(save_path) = settings::in_folder(dialog::FileDialog::new(), &self.army_folder)
             .add_filter("IL-2 Group", &["Group"])
             .set_file_name(&suggested)
             .save_file()
@@ -4989,6 +5864,24 @@ impl GroupGeneratorApp {
             &format!("Reworked {n} groups (exactly {live} live{delay_note})"),
         );
         self.add_terrain_note(terrain_note);
+    }
+
+    /// Automatic Fighters › Add to Forces: place the configured pack in the
+    /// zone of its country's side, as Place DPRK / Place NATO do, so it is
+    /// listed on Forces and written into the base map.
+    fn add_fighters_to_forces(&mut self) {
+        let eastern = crate::aircraft::country_is_nato(self.country) == Some(false);
+        let side = if eastern { "DPRK" } else { "NATO" };
+        let replaced = self.map_fighters.is_some() || !self.map_imported_fighters.is_empty();
+        self.place_map_fighters(eastern);
+        if let Status::Info(msg) = &self.status {
+            let note = if replaced {
+                " It replaced the fighters placed before (Ctrl Z brings them back)."
+            } else {
+                ""
+            };
+            self.status = Status::Info(format!("Added to Forces ({side}). {msg}{note}"));
+        }
     }
 
     fn generate_fighter_file(&mut self) {

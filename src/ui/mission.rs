@@ -1,8 +1,11 @@
 //! # mission.rs — Mission mode
 //!
-//! The last rail tab. It keeps three packages (single-player, co-op,
-//! deathmatch). The center shows the captured cloud type and an altitude
-//! scale from sea level to the highest measured ground in Korea. **Create
+//! The last rail item. It keeps three packages (single-player, co-op,
+//! deathmatch). The summary (Mission) has the package type, date,
+//! precipitation and sea state, the editable title and the briefing as the
+//! file will hold it. Weather has time, clouds and season air, with the
+//! captured cloud type and an altitude scale from sea level to the highest
+//! measured ground in Korea. Briefing is only the text to edit. **Create
 //! Mission** on this tab and on Map writes the `.mission` and the description
 //! sidecar around the current base map.
 //!
@@ -13,22 +16,29 @@
 //! * `mission_page` — the tab
 //! * `create_mission` — Create Mission / Ctrl G
 //! * `load_mission` — Load mission… / Ctrl O
+//! * `sync_mission_date` — each frame, before the page
+//!
+//! **Date.** The Mission date starts at the Map strip date and follows it
+//! whenever the strip moves. Changing it here sets the briefing date, the
+//! file date, and the season (landscape and typical weather). It never moves
+//! the strip, so the front stays as drawn. Loading a mission sets the strip
+//! to the last mark on or before the file's date and keeps the file's date.
 //!
 //! Presentation only. The file text is built by [`crate::mission`]. The base
 //! map group is built by Map (`build_base_map`) and embedded unchanged.
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 
+use crate::frontlines::{Season, TIMELINE, mark_on_or_before};
 use crate::locale::{decode_locale_bytes, parse_locale, write_sidecars};
 use crate::mission::{self, CloudPreset, MissionKind, MissionScene, Precip, StyleBit};
 use crate::parser::{parse_group_file, parse_il2_document};
 use crate::shell;
 use crate::theme::{self, c};
 
-use super::{Status, dialog, group_digits, labeled_slider, section_heading, side_panel};
+use super::{MissionView, Status, dialog, group_digits, labeled_slider, section_heading, side_panel};
 
 const LEFT_W: f32 = 300.0;
-const RIGHT_W: f32 = 304.0;
 
 impl super::GroupGeneratorApp {
     pub(super) fn mission_page(&mut self, ctx: &egui::Context) {
@@ -36,24 +46,63 @@ impl super::GroupGeneratorApp {
         for package in &mut self.mission.packages {
             package.follow_season(scene);
         }
-        side_panel(ctx, "mission_left", true, LEFT_W, |ui| {
-            self.mission_packages(ui);
-        });
-        side_panel(ctx, "mission_right", false, RIGHT_W, |ui| {
-            self.mission_briefing(ui);
-        });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.add_space(8.0);
-            self.mission_center(ui);
-        });
+        match self.mission_view {
+            MissionView::Objectives => {
+                side_panel(ctx, "objective_left", true, 380.0, |ui| {
+                    self.objective_units_panel(ui)
+                });
+                super::center_panel(ctx, "objective_center", |ui| {
+                    self.objective_targets_panel(ui)
+                });
+            }
+            // Summary: package, date, precipitation and sea state on the left;
+            // the title and the briefing as it will be written in the middle.
+            MissionView::All => {
+                side_panel(ctx, "mission_left", true, LEFT_W, |ui| {
+                    self.mission_summary_controls(ui);
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("mission_summary")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add_space(8.0);
+                            self.mission_summary_center(ui);
+                        });
+                });
+            }
+            // Weather: time, clouds and season air on the left; the cloud
+            // picture and the altitude scale in the middle.
+            MissionView::Weather => {
+                side_panel(ctx, "mission_weather_left", true, LEFT_W, |ui| {
+                    self.mission_weather_controls(ui);
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add_space(8.0);
+                    self.mission_weather_center(ui);
+                });
+            }
+            // Briefing: only the text to edit, with its styles.
+            MissionView::Briefing => {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("mission_briefing_only")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add_space(8.0);
+                            ui.set_max_width(760.0);
+                            self.mission_briefing(ui);
+                        });
+                });
+            }
+        }
     }
 
     /// Write the active package and the current base map as a `.mission`.
     pub(super) fn create_mission(&mut self) {
         let kind = self.mission.active;
-        let map_scene = self.mission_scene();
-        self.mission.packages[kind.index()].follow_season(map_scene);
-        let scene = self.mission_scene_dated();
+        let scene = self.mission_scene();
+        self.mission.packages[kind.index()].follow_season(scene);
         let package = self.mission.packages[kind.index()].clone();
         if package.title.trim().is_empty() {
             self.status = Status::Error("Give the mission a title.".into());
@@ -163,7 +212,8 @@ impl super::GroupGeneratorApp {
                 self.mission.packages[kind.index()] = loaded.package;
                 self.mission.sel = None;
                 self.mission.dragging_clouds = false;
-                if let Some(date) = mission::parse_file_date(&loaded.date) {
+                let file_date = mission::parse_file_date(&loaded.date);
+                if let Some(date) = file_date {
                     self.mission.date_override = Some(date);
                 }
                 let file = path
@@ -195,9 +245,13 @@ impl super::GroupGeneratorApp {
                         return;
                     }
                 };
+                if let Some((day, month, year)) = file_date {
+                    self.set_map_date_from_mission(day, month, year);
+                }
                 self.status = Status::Info(format!(
-                    "Loaded {file} ({}, {}). {summary}",
+                    "Loaded {file} ({}, {}, {}). {summary}",
                     kind.label(),
+                    self.mission_scene().long_date(),
                     self.mission.package().clock(),
                 ));
             }
@@ -219,26 +273,54 @@ impl super::GroupGeneratorApp {
         }
     }
 
-    fn mission_scene(&self) -> MissionScene {
+    /// Day, month, year of the Map strip.
+    fn map_strip_date(&self) -> (u8, u8, u16) {
         let mark = self.current_mark();
+        (mark.day, mark.month, mark.year)
+    }
+
+    /// The Mission date and the season it falls in. That season picks the
+    /// landscape and the typical weather of the written file.
+    pub(super) fn mission_scene(&self) -> MissionScene {
+        let (day, month, year) = self
+            .mission
+            .date_override
+            .unwrap_or_else(|| self.map_strip_date());
         MissionScene {
-            season: mark.season,
-            year: mark.year,
-            month: mark.month,
-            day: mark.day,
+            season: Season::for_date(month, day),
+            year,
+            month,
+            day,
         }
     }
 
-    /// Map season, with the briefing date when one has been set.
-    fn mission_scene_dated(&self) -> MissionScene {
-        let scene = self.mission_scene();
-        match self.mission.date_override {
-            Some((day, month, year)) => scene.with_date(day, month, year),
-            None => scene,
+    /// The Map strip overrides the Mission date: when the strip moves, a date
+    /// set on this tab is dropped. Called once a frame, before the page.
+    pub(super) fn sync_mission_date(&mut self) {
+        let strip = self.map_strip_date();
+        if self.mission.map_date != Some(strip) {
+            self.mission.map_date = Some(strip);
+            self.mission.date_override = None;
         }
     }
 
-    fn mission_packages(&mut self, ui: &mut egui::Ui) {
+    /// Put the Map strip on the last mark on or before a loaded mission's
+    /// date. A front read from the file stays; only the dated line follows.
+    /// The Mission date keeps the file's day.
+    fn set_map_date_from_mission(&mut self, day: u8, month: u8, year: u16) {
+        let idx = mark_on_or_before(day, month, year);
+        if let Some(mark) = TIMELINE.get(idx) {
+            self.front_t = idx as f32;
+            self.front_year = mark.year;
+            self.front_season = mark.season;
+        }
+        self.mission.map_date = Some(self.map_strip_date());
+        self.mission.date_override = Some((day, month, year));
+    }
+
+    /// Mission summary, left: the package type, the date, precipitation and
+    /// haze, and the sea state.
+    fn mission_summary_controls(&mut self, ui: &mut egui::Ui) {
         ui.label(section_heading("Package"));
         shell::hint(
             ui,
@@ -267,50 +349,9 @@ impl super::GroupGeneratorApp {
         ui.separator();
         self.mission_date(ui);
         ui.add_space(6.0);
-
-        let scene = self.mission_scene();
+        ui.separator();
         let pkg = self.mission.package_mut();
         pkg.clamp_weather();
-        ui.label(section_heading("Time"));
-        labeled_slider(ui, "Hour", &mut pkg.hour, 0..=23);
-        labeled_slider(ui, "Minute", &mut pkg.minute, 0..=59);
-        ui.add_space(6.0);
-        ui.separator();
-
-        ui.label(section_heading("Clouds"));
-        ui.label(pkg.clouds.name());
-        let mut index = pkg.clouds.index() as u32;
-        ui.add(
-            egui::Slider::new(&mut index, 0..=49)
-                .show_value(false)
-                .trailing_fill(true),
-        );
-        if index as usize != pkg.clouds.index() {
-            let preset = CloudPreset::new(index as u8);
-            pkg.clouds = preset;
-            pkg.cloud_base_m = preset.suggested_base_m();
-        }
-        ui.add_space(4.0);
-        let base = pkg.cloud_base_m;
-        let mut base_edit = base;
-        ui.label("Cloud base");
-        ui.add(
-            egui::Slider::new(&mut base_edit, 0.0..=8_000.0)
-                .step_by(10.0)
-                .suffix(" m")
-                .trailing_fill(true),
-        );
-        if (base_edit - base).abs() > 0.5 {
-            pkg.cloud_base_m = base_edit;
-        }
-        shell::hint(
-            ui,
-            "Scroll the type. Drag the cloud line on the scale to move the base.",
-            false,
-        );
-        ui.add_space(6.0);
-        ui.separator();
-
         ui.label(section_heading("Precipitation"));
         let mut precip = pkg.precip;
         ui.horizontal(|ui| {
@@ -355,6 +396,54 @@ impl super::GroupGeneratorApp {
         ui.label(section_heading("Sea state"));
         ui.label(mission::sea_state_name(pkg.sea_state));
         labeled_slider(ui, "State", &mut pkg.sea_state, 0..=6);
+        ui.add_space(6.0);
+        ui.separator();
+
+        shell::hint(ui, "Time, clouds and season air are on Weather.", false);
+    }
+
+    /// Weather, left: time, clouds and season air.
+    fn mission_weather_controls(&mut self, ui: &mut egui::Ui) {
+        let scene = self.mission_scene();
+        let pkg = self.mission.package_mut();
+        pkg.clamp_weather();
+        ui.label(section_heading("Time"));
+        labeled_slider(ui, "Hour", &mut pkg.hour, 0..=23);
+        labeled_slider(ui, "Minute", &mut pkg.minute, 0..=59);
+        ui.add_space(6.0);
+        ui.separator();
+
+        ui.label(section_heading("Clouds"));
+        ui.label(pkg.clouds.name());
+        let mut index = pkg.clouds.index() as u32;
+        ui.add(
+            egui::Slider::new(&mut index, 0..=49)
+                .show_value(false)
+                .trailing_fill(true),
+        );
+        if index as usize != pkg.clouds.index() {
+            let preset = CloudPreset::new(index as u8);
+            pkg.clouds = preset;
+            pkg.cloud_base_m = preset.suggested_base_m();
+        }
+        ui.add_space(4.0);
+        let base = pkg.cloud_base_m;
+        let mut base_edit = base;
+        ui.label("Cloud base");
+        ui.add(
+            egui::Slider::new(&mut base_edit, 0.0..=8_000.0)
+                .step_by(10.0)
+                .suffix(" m")
+                .trailing_fill(true),
+        );
+        if (base_edit - base).abs() > 0.5 {
+            pkg.cloud_base_m = base_edit;
+        }
+        shell::hint(
+            ui,
+            "Scroll the type. Drag the cloud line on the scale to move the base.",
+            false,
+        );
         ui.add_space(6.0);
         ui.separator();
 
@@ -418,19 +507,8 @@ impl super::GroupGeneratorApp {
     fn mission_date(&mut self, ui: &mut egui::Ui) {
         ui.label(section_heading("Date"));
         let scene = self.mission_scene();
-        let shown = self
-            .mission
-            .date_override
-            .unwrap_or((scene.day, scene.month, scene.year));
-        ui.label(
-            mission::MissionScene {
-                season: scene.season,
-                year: shown.2,
-                month: shown.1,
-                day: shown.0,
-            }
-            .long_date(),
-        );
+        let shown = (scene.day, scene.month, scene.year);
+        ui.label(format!("{}, {}", scene.long_date(), scene.season.label()));
         let max_day = u32::from(mission::days_in_month(shown.1, shown.2));
         let mut day = u32::from(shown.0).min(max_day);
         let mut month = shown.1;
@@ -485,7 +563,7 @@ impl super::GroupGeneratorApp {
         }
         shell::hint(
             ui,
-            "Season still follows the Map strip. The date starts there. Change it to keep your own in the briefing and the file.",
+            "Follows the Map strip date. Change it here to set the season, the briefing, and the file. The front does not move.",
             false,
         );
     }
@@ -521,18 +599,14 @@ impl super::GroupGeneratorApp {
             self.apply_brief_action(action);
         }
         ui.add_space(8.0);
-        ui.label(section_heading("Your text"));
         let kind = self.mission.active.index();
-        self.edit_brief(ui, ("mission_brief", kind), 8, "Briefing");
-        ui.add_space(8.0);
-        ui.separator();
-        ui.label(section_heading("In the file"));
+        self.edit_brief(ui, ("mission_brief", kind), 20, "Briefing");
+        ui.add_space(4.0);
         shell::hint(
             ui,
-            "The date and weather, the balloon report, your text, then the airfield chart.",
+            "The briefing as it will be written (date, weather, your text, airfield chart) is on the Mission summary.",
             false,
         );
-        self.preview_mission_brief(ui);
     }
 
     fn apply_brief_action(&mut self, action: BriefAction) {
@@ -553,7 +627,7 @@ impl super::GroupGeneratorApp {
     }
 
     fn preview_mission_brief(&self, ui: &mut egui::Ui) {
-        let scene = self.mission_scene_dated();
+        let scene = self.mission_scene();
         let weather = mission::weather_brief(self.mission.package(), &scene);
         let body = self.mission.package().briefing.preview_lines();
         paint_underlined_lead(ui, "Date:", &format!(" {}", weather.date));
@@ -609,8 +683,26 @@ impl super::GroupGeneratorApp {
         names
     }
 
-    fn mission_center(&mut self, ui: &mut egui::Ui) {
-        let scene = self.mission_scene_dated();
+    /// The line under the title: clouds, landscape, season, date and time.
+    fn mission_scene_line(&self, ui: &mut egui::Ui) {
+        let scene = self.mission_scene();
+        let preset = self.mission.package().clouds;
+        ui.label(
+            RichText::new(format!(
+                "{}    landscape_korea_{}    {}    {}    {}",
+                preset.name(),
+                scene.prefix(),
+                scene.season.label(),
+                scene.long_date(),
+                self.mission.package().clock()
+            ))
+            .color(c::NEUTRAL_700),
+        );
+    }
+
+    /// Mission summary, middle: the editable title and the briefing as the
+    /// file will hold it.
+    fn mission_summary_center(&mut self, ui: &mut egui::Ui) {
         let mut title = self.mission.package().title.clone();
         ui.horizontal(|ui| {
             ui.label(section_heading("Title"));
@@ -626,19 +718,21 @@ impl super::GroupGeneratorApp {
             self.mission.package_mut().title = title;
         }
         ui.add_space(4.0);
+        self.mission_scene_line(ui);
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(section_heading("Briefing"));
+        shell::hint(ui, "As it will be written. Edit your text on Briefing.", false);
+        ui.add_space(4.0);
+        self.preview_mission_brief(ui);
+    }
+
+    /// Weather, middle: the cloud picture and the altitude scale, with the
+    /// cloud line to drag.
+    fn mission_weather_center(&mut self, ui: &mut egui::Ui) {
+        self.mission_scene_line(ui);
         let preset = self.mission.package().clouds;
         let hour = self.mission.package().hour;
-        ui.label(
-            RichText::new(format!(
-                "{}    landscape_korea_{}    {}    {}    {}",
-                preset.name(),
-                scene.prefix(),
-                scene.season.label(),
-                scene.long_date(),
-                self.mission.package().clock()
-            ))
-            .color(c::NEUTRAL_700),
-        );
         ui.add_space(6.0);
         show_cloud_type(ui, preset, hour);
         ui.add_space(8.0);

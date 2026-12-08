@@ -39,7 +39,8 @@ use crate::parser::parse_group_file;
 
 mod timeline;
 pub use timeline::{
-    TIMELINE, TimelineMark, front_xz, mark_for_battle, preview_front_xz, timeline_index,
+    TIMELINE, TimelineMark, front_xz, mark_for_battle, mark_on_or_before, preview_front_xz,
+    timeline_index,
 };
 
 const LINE_STEP: f64 = 4_000.0;
@@ -98,6 +99,23 @@ impl Season {
             Season::Summer => "Summer",
             Season::Fall => "Fall",
             Season::Winter => "Winter",
+        }
+    }
+
+    /// Season for a calendar day on the Korea map. Winter runs from 20
+    /// November through February, early spring is March, late spring runs
+    /// to 20 June, summer through August, and fall to 19 November. Every
+    /// dated mark in [`TIMELINE`] carries the season this returns, so a
+    /// Mission date equal to a Map date keeps that mark's season.
+    pub fn for_date(month: u8, day: u8) -> Season {
+        match (month, day) {
+            (12, _) | (1, _) | (2, _) => Season::Winter,
+            (11, d) if d >= 20 => Season::Winter,
+            (3, _) => Season::EarlySpring,
+            (4, _) | (5, _) => Season::LateSpring,
+            (6, d) if d <= 20 => Season::LateSpring,
+            (6, _) | (7, _) | (8, _) => Season::Summer,
+            _ => Season::Fall,
         }
     }
 }

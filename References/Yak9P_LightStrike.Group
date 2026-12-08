@@ -1,0 +1,1601 @@
+Group
+{
+  Index = 1;
+  Name = "Yak9P_LightStrike";
+  Desc = "";
+  Group
+  {
+    Index = 2;
+    Name = "Logic";
+    Desc = "";
+    MCU_TR_MissionBegin
+    {
+      Index = 14;
+      Name = "Translator Mission Begin";
+      Desc = "";
+      Targets = [15];
+      Objects = [];
+      XPos = 40150.000;
+      YPos = 0.000;
+      ZPos = 40000.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Enabled = 1;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 15;
+      Name = "ENABLE / PULSE IN";
+      Desc = "";
+      Targets = [17];
+      Objects = [];
+      XPos = 40000.000;
+      YPos = 0.000;
+      ZPos = 40000.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.10;
+      Random = 100;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 16;
+      Name = "PULSE OUT";
+      Desc = "";
+      Targets = [18];
+      Objects = [];
+      XPos = 40000.000;
+      YPos = 0.000;
+      ZPos = 40000.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.10;
+      Random = 100;
+    }
+
+    
+    MCU_CheckZone
+    {
+      Index = 17;
+      Name = "Zone IN";
+      Desc = "";
+      Targets = [19,20,16,25];
+      Objects = [];
+      XPos = 40000.000;
+      YPos = 0.000;
+      ZPos = 40000.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Zone = 16000;
+      Cylinder = 1;
+      Closer = 1;
+      PlaneCoalitions = [2];
+    }
+
+    
+    MCU_CheckZone
+    {
+      Index = 18;
+      Name = "Zone Out";
+      Desc = "";
+      Targets = [21];
+      Objects = [];
+      XPos = 40000.000;
+      YPos = 0.000;
+      ZPos = 40000.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Zone = 35000;
+      Cylinder = 1;
+      Closer = 0;
+      PlaneCoalitions = [2];
+    }
+
+    
+    MCU_Deactivate
+    {
+      Index = 19;
+      Name = "Self Deactivate";
+      Desc = "";
+      Targets = [17];
+      Objects = [];
+      XPos = 40000.000;
+      YPos = 0.000;
+      ZPos = 40000.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+    
+    MCU_Activate
+    {
+      Index = 20;
+      Name = "Zone Out ReActivate";
+      Desc = "";
+      Targets = [18];
+      Objects = [];
+      XPos = 40000.000;
+      YPos = 0.000;
+      ZPos = 40000.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+    
+    MCU_Deactivate
+    {
+      Index = 21;
+      Name = "Self Deactivate";
+      Desc = "";
+      Targets = [18];
+      Objects = [];
+      XPos = 40000.000;
+      YPos = 0.000;
+      ZPos = 40000.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+    
+    MCU_Activate
+    {
+      Index = 22;
+      Name = "Zone In ReActivate";
+      Desc = "";
+      Targets = [17];
+      Objects = [];
+      XPos = 40000.000;
+      YPos = 0.000;
+      ZPos = 40000.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 23;
+      Name = "COOLDOWN";
+      Desc = "";
+      Targets = [22,15];
+      Objects = [];
+      XPos = 40000.000;
+      YPos = 0.000;
+      ZPos = 40000.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0;
+      Random = 100;
+    }
+
+    
+    MCU_CMD_ForceComplete
+    {
+      Index = 27;
+      Name = "Force Complete - High";
+      Desc = "";
+      Targets = [];
+      Objects = [7];
+      XPos = 39850.000;
+      YPos = 0.000;
+      ZPos = 40300.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Priority = 2;
+      EmergencyOrdnanceDrop = 0;
+    }
+
+    
+    MCU_Deactivate
+    {
+      Index = 28;
+      Name = "Deactivate Units";
+      Desc = "";
+      Targets = [47,58,59,62,64,66,67,70];
+      Objects = [7,9,11,13];
+      XPos = 39700.000;
+      YPos = 0.000;
+      ZPos = 40300.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 29;
+      Name = "MISSION END";
+      Desc = "";
+      Targets = [30,31];
+      Objects = [];
+      XPos = 40000.000;
+      YPos = 0.000;
+      ZPos = 40150.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.10;
+      Random = 100;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 30;
+      Name = "MISSION END ORDERS";
+      Desc = "";
+      Targets = [27];
+      Objects = [];
+      XPos = 39850.000;
+      YPos = 0.000;
+      ZPos = 40150.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.05;
+      Random = 100;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 31;
+      Name = "DELAYED END ORDERS";
+      Desc = "";
+      Targets = [28];
+      Objects = [];
+      XPos = 39700.000;
+      YPos = 0.000;
+      ZPos = 40150.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 2;
+      Random = 100;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 25;
+      Name = "MISSION BEGIN";
+      Desc = "";
+      Targets = [24,26];
+      Objects = [];
+      XPos = 40000.000;
+      YPos = 0.000;
+      ZPos = 39850.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.50;
+      Random = 100;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 26;
+      Name = "AFTER BRING UP";
+      Desc = "";
+      Targets = [32];
+      Objects = [];
+      XPos = 39850.000;
+      YPos = 0.000;
+      ZPos = 39850.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.50;
+      Random = 100;
+    }
+
+    
+    MCU_Counter
+    {
+      Index = 47;
+      Name = "Out of Ammo";
+      Desc = "";
+      Targets = [39,48,65,71];
+      Objects = [];
+      XPos = 38500.000;
+      YPos = 0.000;
+      ZPos = 40300.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Counter = 4;
+      Dropcount = 0;
+    }
+
+    
+    MCU_Deactivate
+    {
+      Index = 48;
+      Name = "Out of Ammo Stop TOT";
+      Desc = "";
+      Targets = [38];
+      Objects = [];
+      XPos = 38650.000;
+      YPos = 0.000;
+      ZPos = 40300.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+    
+    MCU_Deactivate
+    {
+      Index = 49;
+      Name = "Deactivate Out of Ammo";
+      Desc = "";
+      Targets = [47];
+      Objects = [];
+      XPos = 38650.000;
+      YPos = 0.000;
+      ZPos = 40150.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+    
+    MCU_Counter
+    {
+      Index = 50;
+      Name = "Out of Ammo 1";
+      Desc = "";
+      Targets = [51];
+      Objects = [];
+      XPos = 38200.000;
+      YPos = 0.000;
+      ZPos = 40450.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Counter = 1;
+      Dropcount = 0;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 51;
+      Name = "Out of Ammo Tick 1";
+      Desc = "";
+      Targets = [47];
+      Objects = [];
+      XPos = 38350.000;
+      YPos = 0.000;
+      ZPos = 40450.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0;
+      Random = 100;
+    }
+
+    
+    MCU_Counter
+    {
+      Index = 52;
+      Name = "Out of Ammo 2";
+      Desc = "";
+      Targets = [53];
+      Objects = [];
+      XPos = 38200.000;
+      YPos = 0.000;
+      ZPos = 40600.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Counter = 1;
+      Dropcount = 0;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 53;
+      Name = "Out of Ammo Tick 2";
+      Desc = "";
+      Targets = [47];
+      Objects = [];
+      XPos = 38350.000;
+      YPos = 0.000;
+      ZPos = 40600.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.05;
+      Random = 100;
+    }
+
+    
+    MCU_Counter
+    {
+      Index = 54;
+      Name = "Out of Ammo 3";
+      Desc = "";
+      Targets = [55];
+      Objects = [];
+      XPos = 38200.000;
+      YPos = 0.000;
+      ZPos = 40750.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Counter = 1;
+      Dropcount = 0;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 55;
+      Name = "Out of Ammo Tick 3";
+      Desc = "";
+      Targets = [47];
+      Objects = [];
+      XPos = 38350.000;
+      YPos = 0.000;
+      ZPos = 40750.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.10;
+      Random = 100;
+    }
+
+    
+    MCU_Counter
+    {
+      Index = 56;
+      Name = "Out of Ammo 4";
+      Desc = "";
+      Targets = [57];
+      Objects = [];
+      XPos = 38200.000;
+      YPos = 0.000;
+      ZPos = 40900.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Counter = 1;
+      Dropcount = 0;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 57;
+      Name = "Out of Ammo Tick 4";
+      Desc = "";
+      Targets = [47];
+      Objects = [];
+      XPos = 38350.000;
+      YPos = 0.000;
+      ZPos = 40900.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.15;
+      Random = 100;
+    }
+
+    
+    MCU_Proximity
+    {
+      Index = 58;
+      Name = "Engage Near";
+      Desc = "";
+      Targets = [59];
+      Objects = [7];
+      XPos = 39550.000;
+      YPos = 1500.000;
+      ZPos = 40300.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Distance = 4000;
+      Closer = 1;
+      PlaneCoalitions = [2];
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 59;
+      Name = "ENGAGE";
+      Desc = "";
+      Targets = [60,61,62,64];
+      Objects = [];
+      XPos = 39700.000;
+      YPos = 0.000;
+      ZPos = 40300.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.10;
+      Random = 100;
+    }
+
+    
+    MCU_CMD_ForceComplete
+    {
+      Index = 60;
+      Name = "Engage Break";
+      Desc = "";
+      Targets = [];
+      Objects = [7];
+      XPos = 39850.000;
+      YPos = 0.000;
+      ZPos = 40300.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Priority = 2;
+      EmergencyOrdnanceDrop = 0;
+    }
+
+    
+    MCU_Deactivate
+    {
+      Index = 61;
+      Name = "Engage Scrub";
+      Desc = "";
+      Targets = [43,45,38,36];
+      Objects = [];
+      XPos = 39850.000;
+      YPos = 0.000;
+      ZPos = 40450.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 62;
+      Name = "Engage Air Delay";
+      Desc = "";
+      Targets = [63];
+      Objects = [];
+      XPos = 39850.000;
+      YPos = 0.000;
+      ZPos = 40600.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 1;
+      Random = 100;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 64;
+      Name = "Engage Time";
+      Desc = "";
+      Targets = [41];
+      Objects = [];
+      XPos = 39850.000;
+      YPos = 0.000;
+      ZPos = 40750.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 240;
+      Random = 100;
+    }
+
+    
+    MCU_Deactivate
+    {
+      Index = 65;
+      Name = "Deactivate Engage";
+      Desc = "";
+      Targets = [58];
+      Objects = [];
+      XPos = 39550.000;
+      YPos = 0.000;
+      ZPos = 40150.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+    
+    MCU_Counter
+    {
+      Index = 66;
+      Name = "Abort Losses";
+      Desc = "";
+      Targets = [67];
+      Objects = [];
+      XPos = 38950.000;
+      YPos = 0.000;
+      ZPos = 40300.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Counter = 2;
+      Dropcount = 0;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 67;
+      Name = "ABORT";
+      Desc = "";
+      Targets = [68,69,70];
+      Objects = [];
+      XPos = 39100.000;
+      YPos = 0.000;
+      ZPos = 40300.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.10;
+      Random = 100;
+    }
+
+    
+    MCU_CMD_ForceComplete
+    {
+      Index = 68;
+      Name = "Emergency Ordnance Drop";
+      Desc = "";
+      Targets = [];
+      Objects = [7];
+      XPos = 39250.000;
+      YPos = 0.000;
+      ZPos = 40300.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Priority = 2;
+      EmergencyOrdnanceDrop = 1;
+    }
+
+    
+    MCU_Deactivate
+    {
+      Index = 69;
+      Name = "Scrub Route";
+      Desc = "";
+      Targets = [43,45,38,47,58,59,62,64];
+      Objects = [];
+      XPos = 39250.000;
+      YPos = 0.000;
+      ZPos = 40450.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 70;
+      Name = "Abort RTB";
+      Desc = "";
+      Targets = [41];
+      Objects = [];
+      XPos = 39250.000;
+      YPos = 0.000;
+      ZPos = 40600.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 3;
+      Random = 100;
+    }
+
+    
+    MCU_Deactivate
+    {
+      Index = 71;
+      Name = "Deactivate ABORT";
+      Desc = "";
+      Targets = [66,67,70];
+      Objects = [];
+      XPos = 39100.000;
+      YPos = 0.000;
+      ZPos = 40150.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+    
+    MCU_Counter
+    {
+      Index = 72;
+      Name = "Abort Loss 1";
+      Desc = "";
+      Targets = [73];
+      Objects = [];
+      XPos = 38800.000;
+      YPos = 0.000;
+      ZPos = 40750.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Counter = 1;
+      Dropcount = 0;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 73;
+      Name = "Abort Tick 1";
+      Desc = "";
+      Targets = [66];
+      Objects = [];
+      XPos = 38950.000;
+      YPos = 0.000;
+      ZPos = 40750.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0;
+      Random = 100;
+    }
+
+    
+    MCU_Counter
+    {
+      Index = 74;
+      Name = "Abort Loss 2";
+      Desc = "";
+      Targets = [75];
+      Objects = [];
+      XPos = 38800.000;
+      YPos = 0.000;
+      ZPos = 40900.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Counter = 1;
+      Dropcount = 0;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 75;
+      Name = "Abort Tick 2";
+      Desc = "";
+      Targets = [66];
+      Objects = [];
+      XPos = 38950.000;
+      YPos = 0.000;
+      ZPos = 40900.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.05;
+      Random = 100;
+    }
+
+    
+    MCU_Counter
+    {
+      Index = 76;
+      Name = "Abort Loss 3";
+      Desc = "";
+      Targets = [77];
+      Objects = [];
+      XPos = 38800.000;
+      YPos = 0.000;
+      ZPos = 41050.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Counter = 1;
+      Dropcount = 0;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 77;
+      Name = "Abort Tick 3";
+      Desc = "";
+      Targets = [66];
+      Objects = [];
+      XPos = 38950.000;
+      YPos = 0.000;
+      ZPos = 41050.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.10;
+      Random = 100;
+    }
+
+    
+    MCU_Counter
+    {
+      Index = 78;
+      Name = "Abort Loss 4";
+      Desc = "";
+      Targets = [79];
+      Objects = [];
+      XPos = 38800.000;
+      YPos = 0.000;
+      ZPos = 41200.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Counter = 1;
+      Dropcount = 0;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 79;
+      Name = "Abort Tick 4";
+      Desc = "";
+      Targets = [66];
+      Objects = [];
+      XPos = 38950.000;
+      YPos = 0.000;
+      ZPos = 41200.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.15;
+      Random = 100;
+    }
+
+    
+    MCU_Activate
+    {
+      Index = 24;
+      Name = "Activate Units";
+      Desc = "";
+      Targets = [];
+      Objects = [7,9,11,13];
+      XPos = 40000.000;
+      YPos = 0.000;
+      ZPos = 39700.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+    }
+
+    
+    MCU_Counter
+    {
+      Index = 46;
+      Name = "ALL DESTROYED";
+      Desc = "";
+      Targets = [29];
+      Objects = [];
+      XPos = 40000.000;
+      YPos = 0.000;
+      ZPos = 40450.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Counter = 4;
+      Dropcount = 0;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 32;
+      Name = "Formation 1";
+      Desc = "";
+      Targets = [33,34];
+      Objects = [];
+      XPos = 39550.000;
+      YPos = 0.000;
+      ZPos = 39850.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.50;
+      Random = 100;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 34;
+      Name = "Goto WP 1";
+      Desc = "";
+      Targets = [43,58];
+      Objects = [];
+      XPos = 39400.000;
+      YPos = 0.000;
+      ZPos = 39850.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.50;
+      Random = 100;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 35;
+      Name = "Goto WP 3";
+      Desc = "";
+      Targets = [45];
+      Objects = [];
+      XPos = 39250.000;
+      YPos = 0.000;
+      ZPos = 39850.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.50;
+      Random = 100;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 36;
+      Name = "AttackArea 1";
+      Desc = "";
+      Targets = [37];
+      Objects = [];
+      XPos = 39100.000;
+      YPos = 0.000;
+      ZPos = 39850.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.50;
+      Random = 100;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 38;
+      Name = "Time on Target 1";
+      Desc = "";
+      Targets = [39,49,65,71];
+      Objects = [];
+      XPos = 38950.000;
+      YPos = 0.000;
+      ZPos = 39850.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 480;
+      Random = 100;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 39;
+      Name = "Formation 1";
+      Desc = "";
+      Targets = [40,41];
+      Objects = [];
+      XPos = 38800.000;
+      YPos = 0.000;
+      ZPos = 39850.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.50;
+      Random = 100;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 41;
+      Name = "Goto WP 2";
+      Desc = "";
+      Targets = [44];
+      Objects = [];
+      XPos = 38650.000;
+      YPos = 0.000;
+      ZPos = 39850.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.50;
+      Random = 100;
+    }
+
+    
+    MCU_Timer
+    {
+      Index = 42;
+      Name = "Mission Complete 1";
+      Desc = "";
+      Targets = [29];
+      Objects = [];
+      XPos = 38500.000;
+      YPos = 0.000;
+      ZPos = 39850.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Time = 0.50;
+      Random = 100;
+    }
+
+    
+  }
+
+  
+  Group
+  {
+    Index = 3;
+    Name = "Units";
+    Desc = "";
+    Plane
+    {
+      Name = "Red 11";
+      Index = 6;
+      LinkTrId = 7;
+      XPos = 80000.000;
+      YPos = 1500.000;
+      ZPos = 40000.000;
+      XOri = 0;
+      YOri = 191.310;
+      ZOri = 0;
+      Script = "LuaScripts\WorldObjects\Planes\yak9p.txt";
+      Model = "graphics\planes\yak9p\yak9p.mgm";
+      Country = 502;
+      Desc = "";
+      Skin = "";
+      BotSkin = "";
+      AILevel = 2;
+      CoopStart = 0;
+      NumberInFormation = 0;
+      Vulnerable = 1;
+      Engageable = 1;
+      LimitAmmo = 1;
+      StartType = 0;
+      Callsign = 0;
+      Callnum = 0;
+      DamageReport = 50;
+      DamageThreshold = 1;
+      PayloadId = 0;
+      ModMask = 1;
+      AiRTBDecision = 1;
+      DeleteAfterDeath = 1;
+      DeleteAfterLand = 1;
+      Spotter = -1;
+      Fuel = 1;
+      TCode = "%22%22";
+      TCodeColor = "22";
+      GunLoad = [];
+      GunBelt = [];
+      VictoryCount = 0;
+      Emblem = 0;
+    }
+
+    
+    MCU_TR_Entity
+    {
+      Index = 7;
+      Name = "Plane entity";
+      Desc = "";
+      Targets = [];
+      Objects = [];
+      XPos = 80000.000;
+      YPos = 1500.200;
+      ZPos = 40000.000;
+      XOri = 0;
+      YOri = 191.310;
+      ZOri = 0;
+      Enabled = 0;
+      MisObjID = 6;
+      OnEvents
+      {
+        OnEvent
+        {
+          Type = 13;
+          TarId = 46;
+        }
+
+        
+        OnEvent
+        {
+          Type = 8;
+          TarId = 50;
+        }
+
+        
+        OnEvent
+        {
+          Type = 13;
+          TarId = 50;
+        }
+
+        
+        OnEvent
+        {
+          Type = 13;
+          TarId = 72;
+        }
+
+        
+      }
+
+      
+    }
+
+    
+    Plane
+    {
+      Name = "Red 12";
+      Index = 8;
+      LinkTrId = 9;
+      XPos = 80080.898;
+      YPos = 1500.000;
+      ZPos = 39863.209;
+      XOri = 0;
+      YOri = 191.310;
+      ZOri = 0;
+      Script = "LuaScripts\WorldObjects\Planes\yak9p.txt";
+      Model = "graphics\planes\yak9p\yak9p.mgm";
+      Country = 502;
+      Desc = "";
+      Skin = "";
+      BotSkin = "";
+      AILevel = 2;
+      CoopStart = 0;
+      NumberInFormation = 1;
+      Vulnerable = 1;
+      Engageable = 1;
+      LimitAmmo = 1;
+      StartType = 0;
+      Callsign = 0;
+      Callnum = 0;
+      DamageReport = 50;
+      DamageThreshold = 1;
+      PayloadId = 0;
+      ModMask = 1;
+      AiRTBDecision = 1;
+      DeleteAfterDeath = 1;
+      DeleteAfterLand = 1;
+      Spotter = -1;
+      Fuel = 1;
+      TCode = "%22%23";
+      TCodeColor = "22";
+      GunLoad = [];
+      GunBelt = [];
+      VictoryCount = 0;
+      Emblem = 0;
+    }
+
+    
+    MCU_TR_Entity
+    {
+      Index = 9;
+      Name = "Plane entity";
+      Desc = "";
+      Targets = [7];
+      Objects = [];
+      XPos = 80080.898;
+      YPos = 1500.200;
+      ZPos = 39863.209;
+      XOri = 0;
+      YOri = 191.310;
+      ZOri = 0;
+      Enabled = 0;
+      MisObjID = 8;
+      OnEvents
+      {
+        OnEvent
+        {
+          Type = 13;
+          TarId = 46;
+        }
+
+        
+        OnEvent
+        {
+          Type = 8;
+          TarId = 52;
+        }
+
+        
+        OnEvent
+        {
+          Type = 13;
+          TarId = 52;
+        }
+
+        
+        OnEvent
+        {
+          Type = 13;
+          TarId = 74;
+        }
+
+        
+      }
+
+      
+    }
+
+    
+    Plane
+    {
+      Name = "Red 13";
+      Index = 10;
+      LinkTrId = 11;
+      XPos = 80073.544;
+      YPos = 1500.000;
+      ZPos = 40167.679;
+      XOri = 0;
+      YOri = 191.310;
+      ZOri = 0;
+      Script = "LuaScripts\WorldObjects\Planes\yak9p.txt";
+      Model = "graphics\planes\yak9p\yak9p.mgm";
+      Country = 502;
+      Desc = "";
+      Skin = "";
+      BotSkin = "";
+      AILevel = 2;
+      CoopStart = 0;
+      NumberInFormation = 2;
+      Vulnerable = 1;
+      Engageable = 1;
+      LimitAmmo = 1;
+      StartType = 0;
+      Callsign = 0;
+      Callnum = 0;
+      DamageReport = 50;
+      DamageThreshold = 1;
+      PayloadId = 0;
+      ModMask = 1;
+      AiRTBDecision = 1;
+      DeleteAfterDeath = 1;
+      DeleteAfterLand = 1;
+      Spotter = -1;
+      Fuel = 1;
+      TCode = "%22%24";
+      TCodeColor = "22";
+      GunLoad = [];
+      GunBelt = [];
+      VictoryCount = 0;
+      Emblem = 0;
+    }
+
+    
+    MCU_TR_Entity
+    {
+      Index = 11;
+      Name = "Plane entity";
+      Desc = "";
+      Targets = [7];
+      Objects = [];
+      XPos = 80073.544;
+      YPos = 1500.200;
+      ZPos = 40167.679;
+      XOri = 0;
+      YOri = 191.310;
+      ZOri = 0;
+      Enabled = 0;
+      MisObjID = 10;
+      OnEvents
+      {
+        OnEvent
+        {
+          Type = 13;
+          TarId = 46;
+        }
+
+        
+        OnEvent
+        {
+          Type = 8;
+          TarId = 54;
+        }
+
+        
+        OnEvent
+        {
+          Type = 13;
+          TarId = 54;
+        }
+
+        
+        OnEvent
+        {
+          Type = 13;
+          TarId = 76;
+        }
+
+        
+      }
+
+      
+    }
+
+    
+    Plane
+    {
+      Name = "Red 14";
+      Index = 12;
+      LinkTrId = 13;
+      XPos = 80095.607;
+      YPos = 1500.000;
+      ZPos = 40325.062;
+      XOri = 0;
+      YOri = 191.310;
+      ZOri = 0;
+      Script = "LuaScripts\WorldObjects\Planes\yak9p.txt";
+      Model = "graphics\planes\yak9p\yak9p.mgm";
+      Country = 502;
+      Desc = "";
+      Skin = "";
+      BotSkin = "";
+      AILevel = 2;
+      CoopStart = 0;
+      NumberInFormation = 3;
+      Vulnerable = 1;
+      Engageable = 1;
+      LimitAmmo = 1;
+      StartType = 0;
+      Callsign = 0;
+      Callnum = 0;
+      DamageReport = 50;
+      DamageThreshold = 1;
+      PayloadId = 0;
+      ModMask = 1;
+      AiRTBDecision = 1;
+      DeleteAfterDeath = 1;
+      DeleteAfterLand = 1;
+      Spotter = -1;
+      Fuel = 1;
+      TCode = "%22%25";
+      TCodeColor = "22";
+      GunLoad = [];
+      GunBelt = [];
+      VictoryCount = 0;
+      Emblem = 0;
+    }
+
+    
+    MCU_TR_Entity
+    {
+      Index = 13;
+      Name = "Plane entity";
+      Desc = "";
+      Targets = [7];
+      Objects = [];
+      XPos = 80095.607;
+      YPos = 1500.200;
+      ZPos = 40325.062;
+      XOri = 0;
+      YOri = 191.310;
+      ZOri = 0;
+      Enabled = 0;
+      MisObjID = 12;
+      OnEvents
+      {
+        OnEvent
+        {
+          Type = 13;
+          TarId = 46;
+        }
+
+        
+        OnEvent
+        {
+          Type = 8;
+          TarId = 56;
+        }
+
+        
+        OnEvent
+        {
+          Type = 13;
+          TarId = 56;
+        }
+
+        
+        OnEvent
+        {
+          Type = 13;
+          TarId = 78;
+        }
+
+        
+      }
+
+      
+    }
+
+    
+  }
+
+  
+  Group
+  {
+    Index = 4;
+    Name = "Orders";
+    Desc = "";
+    MCU_CMD_Formation
+    {
+      Index = 33;
+      Name = "Formation";
+      Desc = "";
+      Targets = [];
+      Objects = [7];
+      XPos = 39550.000;
+      YPos = 0.000;
+      ZPos = 39700.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      FormationType = 19;
+      FormationDensity = 2;
+      FlightSize = 1;
+      WaitForWingmen = 1;
+    }
+
+    
+    MCU_CMD_AttackArea
+    {
+      Index = 37;
+      Name = "AttackArea";
+      Desc = "";
+      Targets = [];
+      Objects = [7];
+      XPos = 40000.000;
+      YPos = 0.000;
+      ZPos = 40000.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      AttackGround = 0;
+      AttackAir = 0;
+      AttackGTargets = 1;
+      AttackArea = 3000;
+      Time = 59940;
+      Priority = 1;
+    }
+
+    
+    MCU_CMD_Formation
+    {
+      Index = 40;
+      Name = "Formation";
+      Desc = "";
+      Targets = [];
+      Objects = [7];
+      XPos = 38800.000;
+      YPos = 0.000;
+      ZPos = 39700.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      FormationType = 19;
+      FormationDensity = 2;
+      FlightSize = 1;
+      WaitForWingmen = 1;
+    }
+
+    
+    MCU_CMD_AttackArea
+    {
+      Index = 63;
+      Name = "Engage Air";
+      Desc = "";
+      Targets = [];
+      Objects = [7];
+      XPos = 40000.000;
+      YPos = 0.000;
+      ZPos = 40000.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      AttackGround = 0;
+      AttackAir = 1;
+      AttackGTargets = 0;
+      AttackArea = 15000;
+      Time = 240;
+      Priority = 1;
+    }
+
+    
+  }
+
+  
+  Group
+  {
+    Index = 5;
+    Name = "Waypoints";
+    Desc = "";
+    MCU_Waypoint
+    {
+      Index = 43;
+      Name = "WP 1";
+      Desc = "";
+      Targets = [35];
+      Objects = [7];
+      XPos = 50000.000;
+      YPos = 1500.000;
+      ZPos = 34000.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Area = 1000;
+      Speed = 400;
+      Priority = 1;
+    }
+
+    
+    MCU_Waypoint
+    {
+      Index = 44;
+      Name = "WP 2";
+      Desc = "";
+      Targets = [42];
+      Objects = [7];
+      XPos = 80000.000;
+      YPos = 1500.000;
+      ZPos = 40000.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Area = 1000;
+      Speed = 400;
+      Priority = 2;
+    }
+
+    
+    MCU_Waypoint
+    {
+      Index = 45;
+      Name = "WP 3";
+      Desc = "";
+      Targets = [36,38];
+      Objects = [7];
+      XPos = 40000.000;
+      YPos = 1500.000;
+      ZPos = 40000.000;
+      XOri = 0;
+      YOri = 0;
+      ZOri = 0;
+      Area = 5000;
+      Speed = 400;
+      Priority = 1;
+    }
+
+    
+  }
+
+  
+}

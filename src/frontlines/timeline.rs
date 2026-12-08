@@ -10,7 +10,7 @@
 //! ## Public API
 //! * `struct TimelineMark` — date, season, title/note, front, pocket
 //! * `TIMELINE` — the dated sequence
-//! * `fn timeline_index` / `fn mark_for_battle`
+//! * `fn timeline_index` / `fn mark_for_battle` / `fn mark_on_or_before`
 //! * `fn front_xz` / `fn pocket_xz`
 //! * `fn preview_front_xz` / `fn preview_pocket_xz` — slider interpolation
 //!
@@ -591,6 +591,16 @@ pub fn timeline_index(year: u16, season: Season) -> usize {
         .unwrap_or(0)
 }
 
+/// The last dated mark on or before this day: the front as it stood then.
+/// A day before the first mark gives the first mark.
+pub fn mark_on_or_before(day: u8, month: u8, year: u16) -> usize {
+    let key = (year, month, day);
+    TIMELINE
+        .iter()
+        .rposition(|m| (m.year, m.month, m.day) <= key)
+        .unwrap_or(0)
+}
+
 pub fn mark_for_battle(id: &str) -> usize {
     let (y, mo, d) = match id {
         "seoul1" => (1950, 6, 28),
@@ -731,6 +741,28 @@ mod tests {
             .unwrap() as f32;
         assert!(preview_pocket_xz(hungnam_t).is_some());
         assert!(m.title.contains("Hungnam"));
+    }
+
+    #[test]
+    fn every_mark_has_the_season_of_its_date() {
+        for m in TIMELINE {
+            assert_eq!(
+                Season::for_date(m.month, m.day),
+                m.season,
+                "{}",
+                m.date_label()
+            );
+        }
+    }
+
+    #[test]
+    fn a_day_between_marks_finds_the_earlier_mark() {
+        let i = mark_on_or_before(8, 6, 1952);
+        assert_eq!(TIMELINE[i].date_label(), "1952-04-01");
+        let i = mark_on_or_before(1, 7, 1952);
+        assert_eq!(TIMELINE[i].date_label(), "1952-07-01");
+        assert_eq!(mark_on_or_before(1, 1, 1950), 0);
+        assert_eq!(mark_on_or_before(31, 12, 1953), TIMELINE.len() - 1);
     }
 
     #[test]

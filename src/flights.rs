@@ -61,6 +61,69 @@ pub struct FlightConfig {
     pub delete_orders: f32,
     pub altitude_min: f32,
     pub altitude_max: f32,
+    /// Changes made to single flights in the pack preview, by flight index.
+    /// Empty (or all `None`) builds exactly what the settings above give.
+    pub overrides: Vec<FlightOverride>,
+}
+
+/// A change to one flight of Group 1. `None` keeps the value the pack
+/// settings give.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FlightOverride {
+    /// Aircraft in the flight (1–8).
+    pub size: Option<usize>,
+    /// Altitude of the low element's lead, metres.
+    pub low_m: Option<f64>,
+    /// Altitude of the high pair's lead in a complete 4-ship, metres.
+    pub high_m: Option<f64>,
+}
+
+impl FlightOverride {
+    pub fn is_empty(&self) -> bool {
+        self.size.is_none() && self.low_m.is_none() && self.high_m.is_none()
+    }
+}
+
+/// Flight sizes after the per-flight overrides.
+pub fn effective_sizes(cfg: &FlightConfig) -> Vec<usize> {
+    let flight_count = cfg.flight_count.clamp(1, 10) as usize;
+    let max_in_flight = cfg.max_in_flight.clamp(1, 8) as usize;
+    let mut sizes = flight_sizes(flight_count, max_in_flight);
+    for (f, size) in sizes.iter_mut().enumerate() {
+        if let Some(n) = cfg.overrides.get(f).and_then(|o| o.size) {
+            *size = n.clamp(1, 8);
+        }
+    }
+    sizes
+}
+
+/// Whether a flight of `size` has a high pair (a complete finger-four).
+pub fn has_high_element(size: usize) -> bool {
+    (0..size).any(|seat| pair_is_high(seat, size))
+}
+
+/// Altitude of one seat after the per-flight overrides. A low or high
+/// override moves that element's lead and keeps the wingman's stack above it.
+fn seat_altitude(cfg: &FlightConfig, sizes: &[usize], flight: usize, seat: usize) -> f64 {
+    let alt_min = cfg.altitude_min.min(cfg.altitude_max) as f64;
+    let alt_max = cfg.altitude_max.max(cfg.altitude_min) as f64;
+    let size = sizes[flight];
+    let count = sizes.len();
+    let base = plane_altitude(alt_min, alt_max, flight, count, seat, size);
+    let Some(o) = cfg.overrides.get(flight) else {
+        return base;
+    };
+    let high = size > 2 && pair_is_high(seat, size);
+    let (want, element_lead) = if high {
+        let first_high = (0..size).find(|s| pair_is_high(*s, size)).unwrap_or(0);
+        (o.high_m, plane_altitude(alt_min, alt_max, flight, count, first_high, size))
+    } else {
+        (o.low_m, plane_altitude(alt_min, alt_max, flight, count, 0, size))
+    };
+    match want {
+        Some(alt) => (base - element_lead + alt).max(0.0),
+        None => base,
+    }
 }
 
 impl Default for FlightConfig {
@@ -76,6 +139,7 @@ impl Default for FlightConfig {
             delete_orders: 60.0,
             altitude_min: 1000.0,
             altitude_max: 5500.0,
+            overrides: Vec::new(),
         }
     }
 }
@@ -115,10 +179,8 @@ struct SeatPlan {
 /// Replace **Group 1** with template pair logic plus pack randomizer / hooks.
 /// Keeps **RTB - 1** and **NodeGates** from `root`.
 pub fn configure_aircraft(root: &mut Il2Entity, cfg: &FlightConfig) -> Result<(), String> {
-    let flight_count = cfg.flight_count.clamp(1, 10) as usize;
-    let max_in_flight = cfg.max_in_flight.clamp(1, 8) as usize;
     let types = resolve_types(&cfg.type_ids, &cfg.type_skills)?;
-    let sizes = flight_sizes(flight_count, max_in_flight);
+    let sizes = effective_sizes(cfg);
 
     require_named(root, "Group", "Group 1")?;
     let rtb_proto = require_named(root, "MCU_Waypoint", "RTB - 1")?.clone();
@@ -200,9 +262,6 @@ fn build_seats(
     cfg: &FlightConfig,
     catalog: &[CatalogUnit],
 ) -> Result<(Vec<TemplateSeat>, Vec<SeatPlan>), String> {
-    let alt_min = cfg.altitude_min.min(cfg.altitude_max) as f64;
-    let alt_max = cfg.altitude_max.max(cfg.altitude_min) as f64;
-    let flight_count = sizes.len();
     let mut seats = Vec::new();
     let mut plans = Vec::new();
     let mut global = 0usize;
@@ -221,7 +280,7 @@ fn build_seats(
             tpl.role = FlightRole::Independent;
             tpl.country = cfg.country;
             tpl.skill = ailevel;
-            tpl.altitude = plane_altitude(alt_min, alt_max, f, flight_count, seat, size) as f32;
+            tpl.altitude = seat_altitude(cfg, sizes, f, seat) as f32;
             tpl.ai_rtb = false;
             tpl.start_type = PlaneStart::Air.as_i32();
             tpl.orders = fighter_orders(seat, global);
@@ -312,24 +371,17 @@ pub struct FlightPreview {
 /// What `configure_aircraft` will build for Group 1, without building it:
 /// the same type cycling, seat roles and altitudes as `build_seats`.
 pub fn preview_flights(cfg: &FlightConfig) -> Vec<FlightPreview> {
-    let flight_count = cfg.flight_count.clamp(1, 10) as usize;
-    let max_in_flight = cfg.max_in_flight.clamp(1, 8) as usize;
     let Ok(types) = resolve_types(&cfg.type_ids, &cfg.type_skills) else {
         return Vec::new();
     };
-    let alt_min = cfg.altitude_min.min(cfg.altitude_max) as f64;
-    let alt_max = cfg.altitude_max.max(cfg.altitude_min) as f64;
-    let sizes = flight_sizes(flight_count, max_in_flight);
+    let sizes = effective_sizes(cfg);
     sizes
         .iter()
         .enumerate()
         .map(|(f, &size)| FlightPreview {
             type_label: types[f % types.len()].0.label,
             seats: (0..size)
-                .map(|seat| {
-                    let alt = plane_altitude(alt_min, alt_max, f, sizes.len(), seat, size);
-                    (alt, seat % 2 == 0)
-                })
+                .map(|seat| (seat_altitude(cfg, &sizes, f, seat), seat % 2 == 0))
                 .collect(),
         })
         .collect()
@@ -1182,6 +1234,50 @@ mod tests {
     use crate::pack::{builtin_template, generate_pack};
     use crate::parser::parse_group_file;
     use crate::serialize::serialize_group;
+
+    #[test]
+    fn empty_overrides_build_the_same_pack() {
+        let cfg = FlightConfig::default();
+        let mut with = cfg.clone();
+        with.overrides = vec![FlightOverride::default(); 4];
+        let a = crate::serialize::serialize_group(&configured(cfg));
+        let b = crate::serialize::serialize_group(&configured(with));
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn overrides_change_size_and_element_altitudes() {
+        let mut cfg = FlightConfig {
+            type_ids: vec!["mig15bis".into()],
+            type_skills: vec![3],
+            ..FlightConfig::default()
+        };
+        let before = preview_flights(&cfg);
+        assert_eq!(before[0].seats.len(), 4);
+        assert!(has_high_element(4) && !has_high_element(3));
+        cfg.overrides = vec![
+            FlightOverride {
+                low_m: Some(2000.0),
+                high_m: Some(4500.0),
+                ..FlightOverride::default()
+            },
+            FlightOverride {
+                size: Some(2),
+                ..FlightOverride::default()
+            },
+        ];
+        let after = preview_flights(&cfg);
+        assert_eq!(after[0].seats[0].0, 2000.0);
+        assert_eq!(after[0].seats[2].0, 4500.0);
+        // The wingman keeps its stack above the moved lead.
+        let stack = before[0].seats[1].0 - before[0].seats[0].0;
+        assert!((after[0].seats[1].0 - 2000.0 - stack).abs() < 1e-6);
+        assert_eq!(after[1].seats.len(), 2);
+        assert_eq!(after[2].seats.len(), before[2].seats.len());
+        let root = configured(cfg);
+        let g1 = root.find_by_name("Group 1").unwrap();
+        assert_eq!(g1.count_block_type("Plane"), 4 + 2 + 2 + 1);
+    }
 
     fn configured(cfg: FlightConfig) -> Il2Entity {
         let mut root = builtin_template().expect("builtin");
