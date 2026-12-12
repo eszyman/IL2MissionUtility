@@ -170,7 +170,8 @@ fn mode_slot(mode: AppMode) -> usize {
 }
 
 /// Top-level rail items, in order. Ctrl 1–4 follow this list. The app opens
-/// on Forces › Template.
+/// on the page that was up when it last closed (`view_key` in
+/// `settings.ini`), Forces › Template the first time.
 const MODES: [(AppMode, &str); 4] = [
     (AppMode::Map, "Map"),
     (AppMode::Forces, "Forces"),
@@ -427,10 +428,12 @@ fn air_how_it_plays() -> String {
 }
 
 struct FlightEstimate {
+    /// Index in the map missions.
+    index: usize,
     name: String,
     eastern: bool,
     secs: f64,
-    /// 1 in this many, where the flight estimates overlap.
+    /// Preference (1–10) when marks share a minute.
     chance: u32,
     runs: u32,
     spread: airtask::AirSpread,
@@ -478,8 +481,10 @@ fn mission_flight_secs(mission: &map::PlacedMission) -> f64 {
 fn flight_estimates(missions: &[map::PlacedMission]) -> Vec<FlightEstimate> {
     missions
         .iter()
-        .filter(|mission| mission.air_task && mission.air_enabled)
-        .map(|mission| FlightEstimate {
+        .enumerate()
+        .filter(|(_, mission)| mission.air_task && mission.air_enabled)
+        .map(|(index, mission)| FlightEstimate {
+            index,
             name: mission.name.clone(),
             eastern: mission.eastern,
             secs: mission_flight_secs(mission),
@@ -490,48 +495,123 @@ fn flight_estimates(missions: &[map::PlacedMission]) -> Vec<FlightEstimate> {
         .collect()
 }
 
-/// Where two route estimates overlap, and the 1 in Y label for the sorties there.
-fn route_overlap(intervals: &[(f64, f64, u32)]) -> Option<(f64, f64, String)> {
-    let mut best: Option<(f64, f64)> = None;
-    for (index, left) in intervals.iter().enumerate() {
-        for right in intervals.iter().skip(index + 1) {
-            let start = left.0.max(right.0);
-            let end = left.1.min(right.1);
-            if end <= start {
-                continue;
-            }
-            let wider = best.is_none_or(|(from, to)| end - start > to - from);
-            if wider {
-                best = Some((start, end));
+/// Skip a turn and Launch chance both roll at a mark; this is the chance
+/// that a mark launches anything, as one percent.
+fn overall_launch_pct(options: &AirOptions) -> u32 {
+    let skip = options.quiet_pct.min(100);
+    let launch = options.zone_chance_pct.min(100);
+    ((100 - skip) * launch + 50) / 100
+}
+
+fn launch_chance_note(pct: u32) -> String {
+    match pct {
+        0 => "No mark launches anything.".into(),
+        100 => "Every mark launches a sortie, if one is free.".into(),
+        p => format!(
+            "About {} marks in 10 launch a sortie.",
+            (p as f32 / 10.0).round() as u32
+        ),
+    }
+}
+
+/// Mission indices sharing each mark, the way Generate groups them: on a
+/// timer each sortie has its own marks and only marks on the same minute
+/// share a draw; with a check zone every mark is one draw among all of them.
+fn shared_marks(options: &AirOptions, missions: &[map::PlacedMission]) -> Vec<(f64, Vec<usize>)> {
+    let included: Vec<usize> = (0..missions.len())
+        .filter(|&i| missions[i].air_task && missions[i].air_enabled)
+        .collect();
+    let mut buckets: Vec<(f64, Vec<usize>)> = Vec::new();
+    if options.trigger == airtask::AirTrigger::Zone {
+        let mut spacing = options.clone();
+        spacing.launches = 0;
+        spacing.spread = airtask::AirSpread::Even;
+        for mark in airtask::schedule_secs(&spacing) {
+            buckets.push((mark, included.clone()));
+        }
+        return buckets;
+    }
+    for &i in &included {
+        let mission = &missions[i];
+        for mark in airtask::sortie_marks(options, mission.air_runs.max(1), mission.air_spread) {
+            if let Some((_, members)) = buckets.iter_mut().find(|(t, _)| (*t - mark).abs() < 0.5) {
+                if !members.contains(&i) {
+                    members.push(i);
+                }
+            } else {
+                buckets.push((mark, vec![i]));
             }
         }
     }
-    let (start, end) = best?;
-    let overlapping: Vec<u32> = intervals
-        .iter()
-        .filter(|(from, to, _)| *from < end && *to > start)
-        .map(|(_, _, chance)| *chance)
-        .collect();
-    let floor = overlapping.len() as u32;
-    let odds: Vec<String> = overlapping
-        .iter()
-        .map(|chance| format!("1 in {}", (*chance).max(floor)))
-        .collect();
-    if odds.len() < 2 {
-        return None;
-    }
-    Some((start, end, odds.join(" · ")))
+    buckets
 }
 
-/// The mission window. Gold bars are route time. Marks are the launch attempts.
-/// 1 in Y is drawn only on the overlap of those route times.
+/// What the preference of mission `i` actually does, in plain words.
+fn preference_note(options: &AirOptions, missions: &[map::PlacedMission], i: usize) -> String {
+    let Some(mission) = missions.get(i) else {
+        return String::new();
+    };
+    if !mission.air_enabled {
+        return "Left out of the mission, so it is never picked.".into();
+    }
+    let weight = |k: usize| missions[k].air_weight.clamp(1, 10) as u32;
+    let buckets = shared_marks(options, missions);
+    let mine: Vec<&Vec<usize>> = buckets
+        .iter()
+        .filter(|(_, members)| members.contains(&i))
+        .map(|(_, members)| members)
+        .collect();
+    let shared: Vec<u32> = mine
+        .iter()
+        .filter(|members| members.len() > 1)
+        .map(|members| {
+            let total: u32 = members.iter().map(|&k| weight(k)).sum();
+            (100 * weight(i) + total / 2) / total.max(1)
+        })
+        .collect();
+    if shared.is_empty() {
+        let which = if mine.len() == 1 {
+            "Its mark does not share a minute with another mission".to_string()
+        } else {
+            format!("None of its {} marks share a minute with another mission", mine.len())
+        };
+        return format!("{which}, so it never has to be picked. Preference changes nothing for it.");
+    }
+    let lo = shared.iter().copied().min().unwrap_or(0);
+    let hi = shared.iter().copied().max().unwrap_or(0);
+    let odds = if lo == hi {
+        format!("{lo}%")
+    } else {
+        format!("{lo}–{hi}%")
+    };
+    let which = if shared.len() == mine.len() {
+        if mine.len() == 1 {
+            "Its mark shares a minute with other missions.".to_string()
+        } else {
+            format!("All {} of its marks share a minute with other missions.", mine.len())
+        }
+    } else {
+        format!(
+            "{} of its {} marks share a minute with other missions.",
+            shared.len(),
+            mine.len()
+        )
+    };
+    format!("{which} Only one flies at a shared mark: this one {odds} of the time.")
+}
+
+/// The mission window. Gold bars are route time. Marks are the launch attempts;
+/// a mark several missions share reads "1 of N" (and the selected mission's
+/// odds there). The selected
+/// mission's bar and marks are highlighted; clicking a bar returns its
+/// mission index.
 fn task_timeline(
     ui: &mut egui::Ui,
     options: &AirOptions,
     _zone_plans: usize,
     missions: &[map::PlacedMission],
-    _selected: Option<usize>,
-) {
+    selected: Option<usize>,
+) -> Option<usize> {
     let check_zone = options.trigger == airtask::AirTrigger::Zone;
     let flights = flight_estimates(missions);
     let window_s = options.window_secs().max(60.0);
@@ -543,9 +623,13 @@ fn task_timeline(
     shell::section_title(ui, "Timeline", Some(&window_label));
     let rows = flights.len().max(1) as f32;
     let height = 28.0 + rows * 14.0 + if check_zone { 52.0 } else { 40.0 };
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
     let painter = ui.painter_at(rect);
     let label = FontId::new(12.0, FontFamily::Proportional);
+    let bold = FontId::new(12.0, theme::bold_family());
+    let hover = response.hover_pos();
+    let mut hovered_row: Option<usize> = None;
     let x0 = rect.left() + 8.0;
     let x1 = rect.right() - 8.0;
     let baseline = rect.top() + 16.0 + rows * 14.0;
@@ -583,7 +667,30 @@ fn task_timeline(
         }
         intervals.push((start, end, flight.chance));
         let bar = Rect::from_min_max(Pos2::new(at(start), y), Pos2::new(at(end), y + 10.0));
-        painter.rect_filled(bar, 2.0, gold);
+        // The whole row is the click target, so a short bar is easy to hit.
+        let row_band = Rect::from_min_max(Pos2::new(x0, y - 2.0), Pos2::new(x1, y + 12.0));
+        let is_selected = selected == Some(flight.index);
+        if hover.is_some_and(|pos| row_band.contains(pos)) {
+            hovered_row = Some(row);
+            painter.rect_filled(row_band, 2.0, c::ACCENT.linear_multiply(0.08));
+        }
+        if is_selected {
+            painter.rect_filled(row_band, 2.0, c::ACCENT.linear_multiply(0.18));
+        }
+        let fill = if is_selected {
+            Color32::from_rgba_unmultiplied(196, 148, 58, 230)
+        } else {
+            gold
+        };
+        painter.rect_filled(bar, 2.0, fill);
+        if is_selected {
+            painter.rect_stroke(
+                bar.expand(1.0),
+                2.0,
+                Stroke::new(1.5_f32, c::ACCENT),
+                egui::StrokeKind::Outside,
+            );
+        }
         let side = if flight.eastern { c::DPRK } else { c::NATO };
         painter.rect_filled(
             Rect::from_min_max(
@@ -598,26 +705,7 @@ fn task_timeline(
             Pos2::new(bar.left() + 6.0, y + 5.0),
             Align2::LEFT_CENTER,
             format!("{} {minutes} min", flight.name),
-            label.clone(),
-            c::TEXT,
-        );
-    }
-    if let Some((band_start, band_end, odds)) = route_overlap(&intervals) {
-        let band = Rect::from_min_max(
-            Pos2::new(at(band_start), baseline - 18.0),
-            Pos2::new(at(band_end), baseline - 4.0),
-        );
-        painter.rect_stroke(
-            band,
-            2.0,
-            Stroke::new(1.0_f32, c::TEXT),
-            egui::StrokeKind::Inside,
-        );
-        painter.text(
-            band.center(),
-            Align2::CENTER_CENTER,
-            odds,
-            label.clone(),
+            if is_selected { bold.clone() } else { label.clone() },
             c::TEXT,
         );
     }
@@ -653,11 +741,51 @@ fn task_timeline(
             cursor += 1;
         }
         airborne.retain(|(done, _)| *done > time);
+        if group.len() > 1 {
+            // A shared mark: only one of these flies, picked by preference.
+            let total: u32 = group
+                .iter()
+                .filter_map(|(_, index, _)| flights.get(*index))
+                .map(|flight| flight.chance.clamp(1, 10))
+                .sum();
+            let mine = group.iter().find_map(|(_, index, _)| {
+                flights
+                    .get(*index)
+                    .filter(|flight| selected == Some(flight.index))
+            });
+            let text = match mine {
+                Some(flight) => format!(
+                    "1 of {} · {}%",
+                    group.len(),
+                    (100 * flight.chance.clamp(1, 10) + total / 2) / total.max(1)
+                ),
+                None => format!("1 of {}", group.len()),
+            };
+            painter.text(
+                Pos2::new(at(time), baseline - 8.0),
+                Align2::CENTER_BOTTOM,
+                text,
+                label.clone(),
+                c::TEXT,
+            );
+        }
         let nato_out = airborne.iter().filter(|(_, eastern)| !eastern).count() as u32;
         let dprk_out = airborne.iter().filter(|(_, eastern)| *eastern).count() as u32;
         for (offset, (_, index, eastern)) in group.iter().enumerate() {
             let pos = Pos2::new(at(time), baseline);
             let side = if *eastern { c::DPRK } else { c::NATO };
+            let mine = flights
+                .get(*index)
+                .is_some_and(|flight| selected == Some(flight.index));
+            if mine {
+                // The selected mission's marks: a ring and a tick up to its row.
+                painter.circle_stroke(pos, 7.5, Stroke::new(2.0_f32, c::ACCENT));
+                let row_y = rect.top() + 4.0 + *index as f32 * 14.0 + 10.0;
+                painter.line_segment(
+                    [Pos2::new(pos.x, row_y), Pos2::new(pos.x, pos.y - 7.5)],
+                    Stroke::new(1.0_f32, c::ACCENT.linear_multiply(0.6)),
+                );
+            }
             let side_full = if !options.launch_while_active {
                 !airborne.is_empty()
             } else if *eastern {
@@ -700,6 +828,20 @@ fn task_timeline(
         label,
         c::NEUTRAL_700,
     );
+    let row_flight = hovered_row.and_then(|row| flights.get(row));
+    if let Some(flight) = row_flight {
+        let firings = flight.runs.max(1);
+        response.clone().on_hover_text(format!(
+            "{} · {} min route · {firings} firing{} · click to select",
+            flight.name,
+            (flight.secs / 60.0).round() as u32,
+            if firings == 1 { "" } else { "s" }
+        ));
+    }
+    if response.clicked() {
+        return row_flight.map(|flight| flight.index);
+    }
+    None
 }
 
 /// (label, what changes in the mission). No MCU names.
@@ -713,12 +855,8 @@ const AIR_CONTROLS: &[(&str, &str)] = &[
         "How long after one mark before the next. A sortie waits for the next mark instead of starting the moment the previous flight ends.",
     ),
     (
-        "Skip a turn, percent",
-        "The chance a mark passes with no sortie. 0 means nothing is skipped.",
-    ),
-    (
-        "Launch chance, percent",
-        "When a mark comes up, the chance a sortie actually launches. 100 means it always launches.",
+        "Overall launch chance, percent",
+        "At each mark, the chance that a sortie launches at all. 100 launches at every mark, 60 at about 3 marks in 5. This one number replaces the old Skip a turn and Launch chance, which multiplied each other.",
     ),
     (
         "Sorties per side",
@@ -729,8 +867,8 @@ const AIR_CONTROLS: &[(&str, &str)] = &[
         "Check zone mode. How long a sortie keeps the mission window from ending it early. 0 leaves the flight on its own plan.",
     ),
     (
-        "Draw chance",
-        "1 in this many, where the route times overlap. The smallest value is the number of sorties.",
+        "Preference",
+        "1 to 10. Only matters when this mission's mark falls on the same minute as another mission's: then only one of them flies, picked by preference. 10 against 5 is picked twice as often. The line under the slider shows the real odds.",
     ),
     (
         "Times in the order",
@@ -921,6 +1059,12 @@ struct GroupGeneratorApp {
     library_folder: String,
     /// `settings_text` as last written, so Settings saves only on a change.
     settings_saved: String,
+    /// `view_key` as last written to `settings.ini`. The app reopens on that
+    /// page; `None` until the file was read or written.
+    view_saved: Option<&'static str>,
+    /// `settings.ini` exists but could not be read: the page is not written
+    /// over it.
+    settings_unreadable: bool,
     /// Folder listings and when they were read.
     folder_cache: std::cell::RefCell<HashMap<PathBuf, (std::time::Instant, Vec<PathBuf>)>>,
     /// A file picked from the Templates folder list, waiting for Load.
@@ -1152,6 +1296,18 @@ struct GroupGeneratorApp {
     east_objectives: Vec<(f64, f64)>,
     nato_objectives: Vec<(f64, f64)>,
     objective_drag: Option<(bool, usize)>,
+    /// Warden icons the user dragged (`crate::warden`), for the AO they were
+    /// dragged on.
+    warden_pins: crate::warden::WardenPins,
+    /// Auto layout of the Warden icons with the key it was made for.
+    warden_auto: Option<(u64, crate::warden::WardenLayout)>,
+    warden_drag: Option<crate::warden::Mark>,
+    /// Settings › Map: draw the Warden marks on the map and write them into
+    /// the base map. Off leaves them out of both.
+    warden_marks: bool,
+    /// Layers › Show Bullseye: draw (and grab) both sides' Bullseyes on the
+    /// map. View only; the export is unchanged.
+    bullseye_shown: bool,
     map_ground_east: Option<MapGroundLayout>,
     map_ground_nato: Option<MapGroundLayout>,
     map_armies: Vec<MapArmySlot>,
@@ -1339,6 +1495,8 @@ impl Default for GroupGeneratorApp {
             army_folder: crate::provisions::DEFAULT_TEMPLATE_DIR.to_string(),
             library_folder: crate::provisions::DEFAULT_TEMPLATE_DIR.to_string(),
             settings_saved: String::new(),
+            view_saved: None,
+            settings_unreadable: false,
             folder_cache: Default::default(),
             tpl_pending_load: None,
             recon_submode: ReconSubmode::New,
@@ -1503,6 +1661,11 @@ impl Default for GroupGeneratorApp {
             east_objectives: Vec::new(),
             nato_objectives: Vec::new(),
             objective_drag: None,
+            warden_pins: Default::default(),
+            warden_auto: None,
+            warden_drag: None,
+            warden_marks: true,
+            bullseye_shown: true,
             map_ground_east: None,
             map_ground_nato: None,
             map_armies: Vec::new(),
@@ -1643,6 +1806,7 @@ impl GroupGeneratorApp {
         help::show_window(ctx, &mut self.help_open, &mut self.help_topic);
         self.settle_undo();
         self.settle_map_history(ctx);
+        self.save_view();
         self.age_status();
     }
 }
@@ -3916,9 +4080,15 @@ impl GroupGeneratorApp {
     fn reset_utility(&mut self) {
         let settings = self.settings_text();
         let saved = std::mem::take(&mut self.settings_saved);
+        let view = self.view_key();
+        let (view_saved, unreadable) = (self.view_saved, self.settings_unreadable);
         *self = Self::default();
         self.apply_settings_text(&settings);
         self.settings_saved = saved;
+        // A fresh launch reopens the page that was up, so the reset stays on it.
+        self.go_view_key(view);
+        self.view_saved = view_saved;
+        self.settings_unreadable = unreadable;
         self.mark_saved(AppMode::Template);
         self.mark_saved(AppMode::Map);
         self.status = Status::Info(
@@ -4052,10 +4222,10 @@ impl GroupGeneratorApp {
                         self.air_package_builder(ui);
                     } else if empty_state(
                         ui,
-                        "Choose a package on the left, or click a mission to change its sweep or strike. Set Activation Logic adds it to Forces and opens Activation.",
-                        "F-80C HVAR strike",
+                        "Choose a package from the folder on the left, or click a mission to change its sweep or strike. Set Activation Logic adds it to Forces and opens Activation.",
+                        "Load package…",
                     ) {
-                        self.stage_library_package(1);
+                        self.add_air_template();
                     }
                 });
             }
@@ -4080,29 +4250,10 @@ impl GroupGeneratorApp {
         }
     }
 
-    /// Air Support Library, left: the built-in packages and Load package….
+    /// Air Support Library, left: the strike packages in the library folder
+    /// and Load package…. The built-in packages are no longer listed here:
+    /// they did not fly as wanted in game.
     fn air_library_panel(&mut self, ui: &mut egui::Ui) {
-        shell::section_title(ui, "Air support library", Some("opens in the middle"));
-        for (index, def) in airtask::builtin_library().iter().enumerate() {
-            let selected = self
-                .air_draft
-                .as_ref()
-                .is_some_and(|draft| draft.library == Some(index));
-            if ui
-                .add_sized(
-                    [ui.available_width(), 28.0],
-                    egui::Button::selectable(selected, def.name),
-                )
-                .on_hover_text(format!(
-                    "Open this {} package in the middle. It is placed after the mission is set.",
-                    def.side
-                ))
-                .clicked()
-            {
-                self.stage_library_package(index);
-            }
-        }
-        ui.add_space(6.0);
         let files = self.folder_groups(&self.library_folder);
         shell::section_title(ui, "From the folder", Some(&files.len().to_string()));
         if files.is_empty() {
@@ -4178,7 +4329,14 @@ impl GroupGeneratorApp {
                     ""
                 }
             );
-            let selected = self.air_selected == Some(i) && self.air_draft.is_none();
+            // In the library the mission open in the middle is the selected one.
+            let editing = self.air_draft.as_ref().and_then(|draft| draft.editing);
+            let selected = match self.air_view {
+                AirView::Library => {
+                    editing == Some(i) || (self.air_draft.is_none() && self.air_selected == Some(i))
+                }
+                AirView::Timer | AirView::Scramble => self.air_selected == Some(i),
+            };
             let card = ui.scope(|ui| {
                 plan_card(ui, selected, false, |ui| {
                     ui.add(
@@ -4244,11 +4402,22 @@ impl GroupGeneratorApp {
             .response;
         response.on_hover_text(start_hint);
         ui.add_space(6.0);
-        air_control(ui, 8, &mut self.air_options.window_min, 5..=360);
+        air_control(ui, 7, &mut self.air_options.window_min, 5..=360);
         air_control(ui, 0, &mut self.air_options.first_delay_min, 0..=120);
         air_control(ui, 1, &mut self.air_options.period_min, 1..=60);
-        air_control(ui, 2, &mut self.air_options.quiet_pct, 0..=100);
-        air_control(ui, 3, &mut self.air_options.zone_chance_pct, 0..=100);
+        // Skip a turn and Launch chance multiply in the mission; one number here.
+        let before = overall_launch_pct(&self.air_options);
+        let mut overall = before;
+        air_control(ui, 2, &mut overall, 0..=100);
+        if overall != before {
+            self.air_options.quiet_pct = 0;
+            self.air_options.zone_chance_pct = overall;
+        }
+        ui.label(
+            RichText::new(launch_chance_note(overall))
+                .small()
+                .color(c::NEUTRAL_700),
+        );
         if self.air_options.trigger == airtask::AirTrigger::Clock {
             ui.checkbox(
                 &mut self.air_options.launch_while_active,
@@ -4273,14 +4442,14 @@ impl GroupGeneratorApp {
                 let dprk_max = side_runs(true) + self.scramble_requests(true);
                 self.air_options.nato_active = self.air_options.nato_active.clamp(1, nato_max);
                 self.air_options.dprk_active = self.air_options.dprk_active.clamp(1, dprk_max);
-                air_control(ui, 11, &mut self.air_options.nato_active, 1..=nato_max);
-                air_control(ui, 12, &mut self.air_options.dprk_active, 1..=dprk_max);
+                air_control(ui, 10, &mut self.air_options.nato_active, 1..=nato_max);
+                air_control(ui, 11, &mut self.air_options.dprk_active, 1..=dprk_max);
             }
         } else {
-            air_control(ui, 4, &mut self.air_options.budget, 1..=6);
-            air_control(ui, 5, &mut self.air_options.extension_min, 0..=30);
+            air_control(ui, 3, &mut self.air_options.budget, 1..=6);
+            air_control(ui, 4, &mut self.air_options.extension_min, 0..=30);
             let period = self.air_options.period_min.max(1);
-            air_control(ui, 9, &mut self.air_options.zone_open_min, 0..=period);
+            air_control(ui, 8, &mut self.air_options.zone_open_min, 0..=period);
         }
     }
 
@@ -4295,13 +4464,16 @@ impl GroupGeneratorApp {
             .filter(|mission| !mission.air_task)
             .count()
             + self.bomber_slots.len();
-        task_timeline(
+        if let Some(i) = task_timeline(
             ui,
             &self.air_options,
             zone_plans,
             &self.map_missions,
             self.air_selected,
-        );
+        ) {
+            self.drop_mission_edit();
+            self.air_selected = Some(i);
+        }
         ui.add_space(12.0);
         if self.map_missions.is_empty() {
             if empty_state(
@@ -4375,40 +4547,33 @@ impl GroupGeneratorApp {
         if air {
             ui.checkbox(&mut self.map_missions[i].air_enabled, "Include in the mission")
                 .on_hover_text("Turn this off to keep the sortie on the map but leave it out of the file Generate writes.");
-            let sortie_count = self
-                .map_missions
-                .iter()
-                .filter(|mission| mission.air_task && mission.air_enabled)
-                .count()
-                .max(1) as u32;
-            let mut weight = self.map_missions[i].air_weight.max(1) as u32;
-            if weight < sortie_count {
-                weight = sortie_count;
-            }
-            air_control(ui, 6, &mut weight, sortie_count..=24);
+            let mut weight = self.map_missions[i].air_weight.clamp(1, 10) as u32;
+            air_control(ui, 5, &mut weight, 1..=10);
             self.map_missions[i].air_weight = weight as i32;
+            ui.label(
+                RichText::new(preference_note(&self.air_options, &self.map_missions, i))
+                    .color(c::NEUTRAL_700),
+            );
             let cap = crate::template::is_cap_group(&self.map_missions[i].root);
             if cap {
                 let mut shift = self.map_missions[i].cap_minutes.clamp(1, 180);
-                air_control(ui, 13, &mut shift, 1..=180);
+                air_control(ui, 12, &mut shift, 1..=180);
                 self.map_missions[i].cap_minutes = shift;
                 let current = map::plane_altitude(&self.map_missions[i].root);
                 let mut altitude = current;
-                air_control(ui, 14, &mut altitude, 500..=8000);
+                air_control(ui, 13, &mut altitude, 500..=8000);
                 if altitude != current {
                     map::stamp_sweep_altitude(&mut self.map_missions[i].root, altitude);
                 }
                 ui.label(
-                    RichText::new(format!("1 in {weight}. The gold bar is this shift."))
+                    RichText::new("The gold bar on the timeline is this shift.")
                         .color(c::NEUTRAL_700),
                 );
             } else {
                 let minutes = (mission_flight_secs(&self.map_missions[i]) / 60.0).round() as u32;
                 ui.label(
-                    RichText::new(format!(
-                        "1 in {weight}. The route on the map is about {minutes} min."
-                    ))
-                    .color(c::NEUTRAL_700),
+                    RichText::new(format!("The route on the map is about {minutes} min."))
+                        .color(c::NEUTRAL_700),
                 );
             }
             if self.air_options.trigger == airtask::AirTrigger::Clock {
@@ -4434,7 +4599,7 @@ impl GroupGeneratorApp {
                 });
                 let cap = airtask::marks_that_fit(&self.air_options).max(1);
                 let mut times = self.map_missions[i].air_runs.clamp(1, cap);
-                air_control(ui, 7, &mut times, 1..=cap);
+                air_control(ui, 6, &mut times, 1..=cap);
                 self.map_missions[i].air_runs = times;
                 ui.label(
                     RichText::new(format!("Generate builds {times} flights on this path."))
@@ -4536,6 +4701,24 @@ impl GroupGeneratorApp {
             .and_then(|draft| draft.library)
             .and_then(|i| airtask::builtin_library().get(i))
             .is_some_and(|def| def.strike_only());
+        let ready = self
+            .air_draft
+            .as_ref()
+            .is_some_and(|draft| match draft.kind {
+                Some(map::PackageKind::Strike) => {
+                    draft.target.is_some() || !draft.targets.is_empty()
+                }
+                Some(map::PackageKind::Sweep) => {
+                    draft.editing.is_some() || !draft.targets.is_empty()
+                }
+                None => false,
+            });
+        let placed = self
+            .air_draft
+            .as_ref()
+            .is_some_and(|draft| draft.editing.is_some());
+        let mut commit = false;
+        let mut remove = false;
         ui.horizontal(|ui| {
             if !strike_only
                 && ui
@@ -4557,7 +4740,35 @@ impl GroupGeneratorApp {
                     draft.kind = Some(map::PackageKind::Strike);
                 }
             }
+            ui.add_space(24.0);
+            commit = ui
+                .add_enabled_ui(ready, |ui| {
+                    ui.add_sized([180.0, 28.0], egui::Button::new("Set Activation Logic"))
+                        .on_hover_text("Add this package to Forces and set when it may launch on Activation › Timer")
+                        .on_disabled_hover_text("Choose Fighter Sweep or Strike and pick a target first.")
+                })
+                .inner
+                .clicked();
+            remove = ui
+                .add_sized([100.0, 28.0], egui::Button::new("Remove"))
+                .on_hover_text(if placed {
+                    "Remove this mission from the map and Forces (Ctrl Z brings it back)"
+                } else {
+                    "Close this package without placing it"
+                })
+                .clicked();
         });
+        if remove {
+            self.remove_air_package();
+            return;
+        }
+        if commit {
+            self.commit_air_package();
+            if self.air_draft.is_none() {
+                self.go_activation(ActivationView::Timer);
+            }
+            return;
+        }
         let Some(kind) = self.air_draft.as_ref().and_then(|d| d.kind) else {
             shell::hint(ui, "Choose Fighter Sweep or Strike.", false);
             return;
@@ -4580,33 +4791,6 @@ impl GroupGeneratorApp {
                 self.air_home_base(ui);
             });
         });
-        ui.add_space(8.0);
-        let ready = self
-            .air_draft
-            .as_ref()
-            .is_some_and(|draft| match draft.kind {
-                Some(map::PackageKind::Strike) => {
-                    draft.target.is_some() || !draft.targets.is_empty()
-                }
-                Some(map::PackageKind::Sweep) => {
-                    draft.editing.is_some() || !draft.targets.is_empty()
-                }
-                None => false,
-            });
-        if ui
-            .add_enabled_ui(ready, |ui| {
-                ui.add_sized([180.0, 28.0], egui::Button::new("Set Activation Logic"))
-                    .on_hover_text("Add this package to Forces and set when it may launch on Activation › Timer")
-                    .on_disabled_hover_text("Pick a target first.")
-            })
-            .inner
-            .clicked()
-        {
-            self.commit_air_package();
-            if self.air_draft.is_none() {
-                self.go_activation(ActivationView::Timer);
-            }
-        }
     }
 
     fn air_strike_parameters(&mut self, ui: &mut egui::Ui) {
@@ -4621,7 +4805,57 @@ impl GroupGeneratorApp {
             "The map shows the area, the front, blocks, cities, airfields, and the ground forces. Click enemy ground to attack ground. Hold Shift to snap to a target, the same as on the map. Select more than one unit below and the attack circle grows to cover them.",
             false,
         );
+        self.air_picked_targets(ui, "Target");
         self.air_unit_list(ui);
+    }
+
+    /// The target(s) picked for the open package, each with ×, and a small
+    /// map of where they are.
+    fn air_picked_targets(&mut self, ui: &mut egui::Ui, title: &str) {
+        let points = self.package_target_points();
+        if points.is_empty() {
+            return;
+        }
+        ui.add_space(6.0);
+        ui.label(title);
+        let mut drop = None;
+        let can_drop = self
+            .air_draft
+            .as_ref()
+            .is_some_and(|draft| !draft.targets.is_empty() || draft.target.is_some());
+        for (i, target) in points.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {:.1}, {:.1} km",
+                        target.label,
+                        target.x / 1000.0,
+                        target.z / 1000.0
+                    ))
+                    .color(c::NEUTRAL_800),
+                );
+                if can_drop
+                    && ui
+                        .add_sized([28.0, 28.0], egui::Button::new("×"))
+                        .on_hover_text("Take this target off the package")
+                        .clicked()
+                {
+                    drop = Some(i);
+                }
+            });
+        }
+        if let Some(i) = drop {
+            if let Some(draft) = self.air_draft.as_mut() {
+                if draft.targets.is_empty() {
+                    draft.target = None;
+                } else if i < draft.targets.len() {
+                    draft.targets.remove(i);
+                }
+            }
+        }
+        ui.add_space(4.0);
+        let w = ui.available_width().clamp(200.0, 360.0);
+        self.paint_package_inset(ui, Vec2::new(w, w * 0.62));
     }
 
     fn air_unit_list(&mut self, ui: &mut egui::Ui) {
@@ -4703,22 +4937,7 @@ impl GroupGeneratorApp {
             "A CAP sits over friendly ground. The map shows the front and the ground forces. Click that ground and you come back here. Shift and altitude can both be changed on the sortie after it is added. The shift is the gold bar on the timeline.",
             false,
         );
-        if let Some(names) = self.air_draft.as_ref().and_then(|draft| {
-            if draft.targets.is_empty() {
-                None
-            } else {
-                Some(
-                    draft
-                        .targets
-                        .iter()
-                        .map(|hit| hit.label.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                )
-            }
-        }) {
-            ui.label(names);
-        }
+        self.air_picked_targets(ui, "CAP point");
     }
 
     fn air_home_base(&mut self, ui: &mut egui::Ui) {
@@ -4729,20 +4948,34 @@ impl GroupGeneratorApp {
             (draft.eastern, draft.home.clone())
         };
         let mut choices = vec![map::PackageHome::Rear];
+        if matches!(home, map::PackageHome::Point { .. }) {
+            choices.push(home.clone());
+        }
         choices.extend(self.friendly_homes(eastern));
         let mut next = home.clone();
+        let mut pick = false;
         ui.vertical(|ui| {
             ui.set_width(220.0);
             ui.label(RichText::new("Home base").small().color(c::NEUTRAL_700));
+            pick = ui
+                .add_sized([ui.available_width(), 28.0], egui::Button::new("Pick on the map"))
+                .on_hover_text("Click anywhere on the map for where the flight starts and returns")
+                .clicked();
+            shell::hint(
+                ui,
+                if eastern {
+                    "Rear of the area is the north-west corner of the area."
+                } else {
+                    "Rear of the area is the south-east corner of the area."
+                },
+                false,
+            );
             egui::ScrollArea::vertical()
                 .id_salt("package_home")
                 .max_height(220.0)
                 .show(ui, |ui| {
                     for choice in &choices {
-                        let label = match choice {
-                            map::PackageHome::Rear => "Rear of the area".to_string(),
-                            map::PackageHome::Field { label, .. } => label.clone(),
-                        };
+                        let label = choice.label();
                         if ui
                             .add_sized(
                                 [ui.available_width(), 28.0],
@@ -4756,9 +4989,10 @@ impl GroupGeneratorApp {
                 });
         });
         if next != home {
-            if let Some(draft) = self.air_draft.as_mut() {
-                draft.home = next;
-            }
+            self.set_package_home(next);
+        }
+        if pick {
+            self.begin_home_pick();
         }
     }
 

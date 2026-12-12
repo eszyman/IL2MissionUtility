@@ -1865,9 +1865,33 @@ impl super::GroupGeneratorApp {
         }
     }
 
+    /// A loaded base map or mission replaces the airfield setup: its air
+    /// starts become the placed list and the bank, and every airbase loses
+    /// the aircraft, scramble and side it had for the previous mission before
+    /// the file's own are put back. Airbases loaded by hand go too.
     pub(super) fn adopt_imported_air(&mut self, read: crate::airstart::MissionAir) {
         self.placed_air_starts = read.air_starts.clone();
+        self.air_starts.clear();
         crate::airstart::merge_bank(&mut self.air_starts, &read.air_starts);
+        self.air_start_edit = 0;
+        self.air_start_placed = None;
+        self.airbases.retain(|slot| slot.from_folder);
+        for slot in &mut self.airbases {
+            slot.planes.clear();
+            slot.side_override = None;
+            slot.scramble =
+                read_scramble(&slot.root).unwrap_or_else(|| field_scramble_default(&slot.root));
+        }
+        if self
+            .airfield_path
+            .as_ref()
+            .is_some_and(|path| self.airbases.iter().all(|slot| &slot.path != path))
+        {
+            self.airfield_path = None;
+            self.airfield_root = None;
+            self.airfield_info = None;
+        }
+        self.field_planes.clear();
         self.air_start_drag = None;
         self.air_start_heading_drag = None;
         self.air_start_place = None;

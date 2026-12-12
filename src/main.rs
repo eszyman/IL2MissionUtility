@@ -51,6 +51,7 @@ mod terrain;
 mod terrain_apply;
 mod theme;
 mod ui;
+mod warden;
 mod watermap;
 mod weapon_range;
 

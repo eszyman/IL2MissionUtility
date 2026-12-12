@@ -342,11 +342,23 @@ pub(super) struct AirPackageDraft {
     pub editing: Option<usize>,
 }
 
-/// Where the flight starts. The rear of the area, or a friendly field inside it.
+/// Where the flight starts. The rear of the area (NATO's south-east corner,
+/// DPRK's north-west), a friendly field inside it, or a point picked on the map.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum PackageHome {
     Rear,
     Field { label: String, x: f64, z: f64 },
+    Point { x: f64, z: f64 },
+}
+
+impl PackageHome {
+    pub fn label(&self) -> String {
+        match self {
+            PackageHome::Rear => "Rear of the area".into(),
+            PackageHome::Field { label, .. } => label.clone(),
+            PackageHome::Point { x, z } => format!("Map point · {:.0}, {:.0} km", x / 1000.0, z / 1000.0),
+        }
+    }
 }
 
 /// Last static-target and imported-unit lists for the package builder.
@@ -494,6 +506,7 @@ pub(super) struct MapForces {
     missions: Vec<PlacedMission>,
     lines: MapLines,
     ao: WorldAabb,
+    warden: crate::warden::WardenPins,
 }
 
 /// The drawn front, salients and arrows in a map snapshot.
@@ -521,6 +534,7 @@ pub(super) struct MapParts {
     refs: u64,
     lines: u64,
     ao: u64,
+    warden: u64,
 }
 
 impl MapParts {
@@ -548,6 +562,9 @@ impl MapParts {
         }
         if self.ao != now.ao {
             what.push("Changed the AO");
+        }
+        if self.warden != now.warden {
+            what.push("Moved a Warden icon");
         }
         match what.len() {
             0 => None,
@@ -706,6 +723,8 @@ pub(super) struct FighterCard {
 /// forces, then one click returns to tasking. Layer flags are put back.
 pub(super) struct TargetPick {
     sweep: bool,
+    /// The click sets the package's home base instead of its target.
+    home: bool,
     fighters_shown: bool,
     units_shown: bool,
     ground_east_shown: bool,
@@ -2789,6 +2808,16 @@ fn draw_nav_arrow(painter: &egui::Painter, from: Pos2, to: Pos2, color: Color32)
     ));
 }
 
+/// Rear of the area for a package: NATO comes from the south-east corner
+/// (`x_min`, `z_max`), DPRK from the north-west (`x_max`, `z_min`).
+fn rear_home(eastern: bool, aabb: WorldAabb) -> (f64, f64) {
+    if eastern {
+        (aabb.x_max, aabb.z_min)
+    } else {
+        (aabb.x_min, aabb.z_max)
+    }
+}
+
 fn world_to_pos(rect: Rect, x: f64, z: f64) -> Pos2 {
     let uv = world_to_uv(x, z);
     Pos2::new(
@@ -3482,6 +3511,27 @@ fn army_mix_label(copies: &[ArmyCopyInfo]) -> String {
     }
 }
 
+/// The card name for a unit group read back from a base map: "{stem}-{group}".
+/// Export writes the card as "{side} {name}", so a group that was loaded and
+/// saved before reads "NATO ThePush-NATO Armor Push"; each "{side} {stem}-"
+/// layer is taken off first, or every load and save added another one.
+fn loaded_army_name(stem: &str, group_name: &str) -> String {
+    let mut name = group_name.trim();
+    'peel: loop {
+        for side in ["NATO ", "Eastern ", "DPRK "] {
+            let layer = format!("{side}{stem}-");
+            if let Some(rest) = name.strip_prefix(layer.as_str())
+                && !rest.trim().is_empty()
+            {
+                name = rest.trim_start();
+                continue 'peel;
+            }
+        }
+        break;
+    }
+    format!("{stem}-{name}")
+}
+
 const OBJECTIVE_REACH_M: f64 = 500.0;
 
 fn collect_reference_blocks(
@@ -3682,6 +3732,7 @@ impl super::GroupGeneratorApp {
                 &self.cleared_base,
             )),
             ao: hash_debug(&(a.x_min, a.x_max, a.z_min, a.z_max)),
+            warden: hash_debug(&self.warden_pins),
         }
     }
 
@@ -3711,6 +3762,7 @@ impl super::GroupGeneratorApp {
             missions: self.map_missions.clone(),
             lines: self.line_snapshot(),
             ao: self.front_aabb,
+            warden: self.warden_pins.clone(),
         }
     }
 
@@ -3756,6 +3808,8 @@ impl super::GroupGeneratorApp {
         self.route_focus = None;
         self.fighter_drag = None;
         self.objective_drag = None;
+        self.warden_pins = f.warden;
+        self.warden_drag = None;
         self.mission_place = self
             .mission_place
             .filter(|&i| i < self.map_mission_bank.len());
@@ -4503,6 +4557,7 @@ impl super::GroupGeneratorApp {
             }
             self.ensure_airbase_list();
             self.reconcile_airbase_sides();
+            self.refresh_warden();
             self.ensure_map_assets(ctx);
         }
         self.map_painted = true;
@@ -4988,7 +5043,9 @@ impl super::GroupGeneratorApp {
             true,
         ) {
             self.open_help(HelpTopic::Front);
-        }
+        }        ui.add_space(10.0);
+        ui.separator();
+        self.warden_section(ui);
     }
 
     fn side_has_fighters(&self, eastern: bool) -> bool {
@@ -5194,7 +5251,9 @@ impl super::GroupGeneratorApp {
         true
     }
 
-    /// Show a library package in the center. It is not placed yet.
+    /// Show a built-in library package in the center. It is not placed yet.
+    /// The library page no longer lists these; tests still stage one.
+    #[cfg(test)]
     pub(super) fn stage_library_package(&mut self, library_index: usize) {
         let Some(def) = crate::airtask::builtin_library().get(library_index) else {
             return;
@@ -5292,7 +5351,13 @@ impl super::GroupGeneratorApp {
             })
         };
         let altitude = plane_altitude(&mission.root);
-        let home = self.home_near(mission.eastern, mission.start_x, mission.start_z);
+        // A CAP's home is its RTB point (WP 5), not where the flight spawns.
+        let (home_x, home_z) = if sweep {
+            waypoint_xz(&mission.root, 5).unwrap_or((mission.start_x, mission.start_z))
+        } else {
+            (mission.start_x, mission.start_z)
+        };
+        let home = self.home_near(mission.eastern, home_x, home_z);
         self.air_selected = None;
         self.air_draft = Some(AirPackageDraft {
             name: mission.name,
@@ -5342,11 +5407,25 @@ impl super::GroupGeneratorApp {
                 }
             }
         }
-        PackageHome::Rear
+        let (rx, rz) = self.home_point(eastern, &PackageHome::Rear);
+        if (rx - x).hypot(rz - z) < 800.0 {
+            PackageHome::Rear
+        } else {
+            PackageHome::Point { x, z }
+        }
     }
 
     /// Open the map with only the front and the ground forces, and wait for a click.
     pub(super) fn begin_target_pick(&mut self, sweep: bool) {
+        self.begin_pick(sweep, false);
+    }
+
+    /// Open the map and wait for a click that sets the package's home base.
+    pub(super) fn begin_home_pick(&mut self) {
+        self.begin_pick(false, true);
+    }
+
+    fn begin_pick(&mut self, sweep: bool, home: bool) {
         if self.air_draft.is_none() {
             return;
         }
@@ -5355,6 +5434,7 @@ impl super::GroupGeneratorApp {
         }
         let pick = TargetPick {
             sweep,
+            home,
             fighters_shown: self.fighters_shown,
             units_shown: self.units_shown,
             ground_east_shown: self.ground_east_shown,
@@ -5382,7 +5462,9 @@ impl super::GroupGeneratorApp {
         self.target_pick = Some(pick);
         self.objective_pick = None;
         self.set_mode(super::AppMode::Map);
-        self.status = Status::Info(if sweep {
+        self.status = Status::Info(if home {
+            "Click where the flight starts and returns. Esc returns to tasking.".into()
+        } else if sweep {
             "Click friendly ground for the CAP. Esc returns to tasking.".into()
         } else {
             "Click enemy ground to attack ground. Hold Shift to snap to a target. Esc returns to tasking.".into()
@@ -5515,7 +5597,17 @@ impl super::GroupGeneratorApp {
                 .unwrap_or("Airfield");
             collect_reference_blocks(&slot.root, name, x, z, &mut found);
         }
-        found
+        // Two copies of one object (same spot) are listed once.
+        let mut unique: Vec<(String, f64, f64)> = Vec::new();
+        for piece in found {
+            if !unique
+                .iter()
+                .any(|kept| kept.0 == piece.0 && (kept.1 - piece.1).hypot(kept.2 - piece.2) <= 5.0)
+            {
+                unique.push(piece);
+            }
+        }
+        unique
     }
 
     /// Esc, or leaving the map: restore the layers and go back to tasking.
@@ -5589,9 +5681,21 @@ impl super::GroupGeneratorApp {
     /// One click while a target pick is open. Shift snaps a strike the same way
     /// a Shift-drag snaps a target already on the map. A plain click attacks ground.
     fn take_map_target(&mut self, map_rect: Rect, pos: Pos2, x: f64, z: f64, shift: bool) {
-        let Some(sweep) = self.target_pick.as_ref().map(|pick| pick.sweep) else {
+        let Some((sweep, home)) = self.target_pick.as_ref().map(|pick| (pick.sweep, pick.home)) else {
             return;
         };
+        if home {
+            self.set_package_home(PackageHome::Point {
+                x: x.clamp(MAP_MIN, MAP_MAX),
+                z: z.clamp(MAP_MIN, MAP_MAX),
+            });
+            self.drop_target_pick();
+            self.set_mode(super::AppMode::AirTasking);
+            self.status = Status::Info(
+                "Home base set. The flight starts there and returns there.".into(),
+            );
+            return;
+        }
         let eastern = self
             .air_draft
             .as_ref()
@@ -5686,6 +5790,194 @@ impl super::GroupGeneratorApp {
         } else {
             "Target added. Select more units here if the attack circle should cover them.".into()
         });
+    }
+
+    /// Set the open package's home base. When the package is a mission
+    /// already on the map, the mission moves with it at once (a CAP's RTB
+    /// point, a strike's start), so leaving without Set Activation Logic
+    /// keeps the change.
+    pub(super) fn set_package_home(&mut self, home: PackageHome) {
+        let Some(draft) = self.air_draft.as_mut() else {
+            return;
+        };
+        draft.home = home.clone();
+        let eastern = draft.eastern;
+        let Some(index) = draft.editing.filter(|i| *i < self.map_missions.len()) else {
+            return;
+        };
+        let (hx, hz) = self.home_point(eastern, &home);
+        let name = self.map_missions[index].name.clone();
+        self.record_map_undo(format!("Moved the home of {name}"));
+        if is_cap_group(&self.map_missions[index].root) {
+            set_waypoint_xz(&mut self.map_missions[index].root, 5, hx, hz);
+        } else {
+            self.retarget_home(index, hx, hz);
+        }
+    }
+
+    /// Remove the package open in the center. A mission already on the map
+    /// (opened from the Missions list) is removed from the map and Forces;
+    /// a package not placed yet is only closed.
+    pub(super) fn remove_air_package(&mut self) {
+        let Some(draft) = self.air_draft.take() else {
+            return;
+        };
+        if let Some(i) = draft.editing.filter(|i| *i < self.map_missions.len()) {
+            let name = self.map_missions[i].name.clone();
+            self.record_map_undo(format!("Removed {name}"));
+            self.map_missions.remove(i);
+            self.air_selected = None;
+            self.status = Status::Info(format!("{name} was removed from the map and Forces."));
+        } else {
+            self.status = Status::Info(format!("{} was closed. It was not placed.", draft.name));
+        }
+    }
+
+    /// The points the open package aims at: picked targets, else the one
+    /// target, else the target of the mission being changed.
+    pub(super) fn package_target_points(&self) -> Vec<StrikeObjective> {
+        let Some(draft) = self.air_draft.as_ref() else {
+            return Vec::new();
+        };
+        if !draft.targets.is_empty() {
+            return draft.targets.clone();
+        }
+        if let Some(target) = &draft.target {
+            return vec![target.clone()];
+        }
+        draft
+            .editing
+            .and_then(|i| self.map_missions.get(i))
+            .map(|mission| {
+                vec![StrikeObjective {
+                    label: mission.target_label.clone(),
+                    class: mission.target_class.unwrap_or(StrikeTargetClass::Tanks),
+                    x: mission.target_x,
+                    z: mission.target_z,
+                    may_not_spawn: false,
+                }]
+            })
+            .unwrap_or_default()
+    }
+
+    /// Small map of the open package: map picture, area, front, home base,
+    /// and its target(s). Nothing is drawn until a target is picked.
+    pub(super) fn paint_package_inset(&mut self, ui: &mut egui::Ui, size: Vec2) {
+        let Some(eastern) = self.air_draft.as_ref().map(|draft| draft.eastern) else {
+            return;
+        };
+        let targets = self.package_target_points();
+        if targets.is_empty() {
+            return;
+        }
+        let home_choice = self
+            .air_draft
+            .as_ref()
+            .map(|draft| draft.home.clone())
+            .unwrap_or(PackageHome::Rear);
+        let home = self.home_point(eastern, &home_choice);
+        self.ensure_overview_map();
+        self.pump_overview_extents(ui.ctx());
+
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, Color32::from_rgb(214, 208, 192));
+
+        // A window round the targets and home, same metres per pixel both ways.
+        let mut xs: Vec<f64> = targets.iter().map(|t| t.x).collect();
+        let mut zs: Vec<f64> = targets.iter().map(|t| t.z).collect();
+        xs.push(home.0);
+        zs.push(home.1);
+        let (x0, x1) = xs.iter().fold((f64::MAX, f64::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
+        let (z0, z1) = zs.iter().fold((f64::MAX, f64::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
+        let span_x = ((x1 - x0) * 1.25).max(20_000.0);
+        let span_z = ((z1 - z0) * 1.25).max(20_000.0);
+        let mpp = (span_z / rect.width() as f64).max(span_x / rect.height() as f64);
+        let (cx, cz) = ((x0 + x1) * 0.5, (z0 + z1) * 0.5);
+        let half_x = mpp * rect.height() as f64 * 0.5;
+        let half_z = mpp * rect.width() as f64 * 0.5;
+        let view = Rect::from_min_max(
+            world_to_uv(cx + half_x, cz - half_z),
+            world_to_uv(cx - half_x, cz + half_z),
+        );
+        let full = map_screen_rect(rect, view);
+
+        if let (Some(image), Some(tex)) = (&self.overview_extents, &self.overview_extents_tex) {
+            let top_left = world_to_pos(full, image.x_top, image.z_left);
+            let bottom_right = world_to_pos(full, image.x_bottom, image.z_right);
+            painter.image(
+                tex.id(),
+                Rect::from_two_pos(top_left, bottom_right),
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        if !self.ao_covers_the_whole_map() {
+            let a = world_to_pos(full, self.front_aabb.x_max, self.front_aabb.z_min);
+            let b = world_to_pos(full, self.front_aabb.x_min, self.front_aabb.z_max);
+            painter.rect_stroke(
+                Rect::from_two_pos(a, b),
+                0.0,
+                Stroke::new(1.5_f32, c::ACCENT_700),
+                egui::StrokeKind::Middle,
+            );
+        }
+        let front = self.front_line_xz();
+        if front.len() >= 2 {
+            draw_world_line(&painter, full, &front, Stroke::new(2.0_f32, c::FRONT));
+        }
+
+        let side = faction_map_color(eastern);
+        let home_pos = world_to_pos(full, home.0, home.1);
+        let gold = Color32::from_rgb(255, 200, 40);
+        for target in &targets {
+            let pos = world_to_pos(full, target.x, target.z);
+            painter.add(egui::Shape::dashed_line(
+                &[home_pos, pos],
+                Stroke::new(1.5_f32, side),
+                6.0,
+                4.0,
+            ));
+        }
+        for target in &targets {
+            let pos = world_to_pos(full, target.x, target.z);
+            painter.circle_filled(pos, 7.0, Color32::from_black_alpha(90));
+            painter.circle_stroke(pos, 7.0, Stroke::new(2.0_f32, side));
+            painter.circle_filled(pos, 3.0, gold);
+        }
+        painter.circle_filled(home_pos, 5.0, side);
+        painter.circle_stroke(home_pos, 5.0, Stroke::new(1.5_f32, Color32::WHITE));
+        let font = egui::FontId::proportional(12.0);
+        painter.text(
+            home_pos + Vec2::new(8.0, 0.0),
+            Align2::LEFT_CENTER,
+            "Home",
+            font.clone(),
+            c::TEXT,
+        );
+        if let Some(first) = targets.first() {
+            let pos = world_to_pos(full, first.x, first.z);
+            painter.text(
+                pos + Vec2::new(10.0, 0.0),
+                Align2::LEFT_CENTER,
+                if targets.len() > 1 {
+                    format!("{} + {}", first.label, targets.len() - 1)
+                } else {
+                    first.label.clone()
+                },
+                font.clone(),
+                c::TEXT,
+            );
+        }
+        // Scale: width of the window in km.
+        painter.text(
+            rect.left_bottom() + Vec2::new(6.0, -4.0),
+            Align2::LEFT_BOTTOM,
+            format!("{:.0} km across", mpp * rect.width() as f64 / 1000.0),
+            font,
+            c::TEXT,
+        );
+        painter.rect_stroke(rect, 0.0, Stroke::new(1.0_f32, c::DIVIDER), egui::StrokeKind::Inside);
     }
 
     /// Place the package that is open in the center, using the parameters set there.
@@ -5786,12 +6078,20 @@ impl super::GroupGeneratorApp {
         };
         let mut root = root;
         let cap = kind == PackageKind::Sweep;
+        // A strike package from the folder flies the CAP with its own aircraft.
+        let mut built_cap = false;
         if cap {
             if draft.library.is_none() && !is_cap_group(&root) {
-                self.status = Status::Error(
-                    "This file is not a CAP patrol. Choose Strike, or load a CAP group.".into(),
-                );
-                return false;
+                match crate::airtask::build_cap_like(&root, &name, (target.x, target.z)) {
+                    Ok(cap_root) => {
+                        root = cap_root;
+                        built_cap = true;
+                    }
+                    Err(err) => {
+                        self.status = Status::Error(err);
+                        return false;
+                    }
+                }
             }
             stamp_sweep_altitude(&mut root, draft.altitude_m);
             if !draft.targets.is_empty() && !center_cap_on_targets(&mut root, &draft.targets) {
@@ -5813,7 +6113,8 @@ impl super::GroupGeneratorApp {
             mission.air_weight = 5;
             mission.air_runs = 1;
             mission.air_enabled = true;
-            mission.air_path = draft.path.clone();
+            // A CAP built from a strike file does not use that file's text.
+            mission.air_path = if built_cap { None } else { draft.path.clone() };
             if kind == PackageKind::Sweep {
                 mission.target_class = None;
                 mission.target_label = "Patrol".into();
@@ -5829,11 +6130,11 @@ impl super::GroupGeneratorApp {
             }
         }
         let (hx, hz) = self.home_point(draft.eastern, &draft.home);
-        if cap && draft.editing.is_none() {
+        if cap {
             if let Some(mission) = self.map_missions.get_mut(index) {
                 set_waypoint_xz(&mut mission.root, 5, hx, hz);
             }
-        } else if !cap {
+        } else {
             self.retarget_home(index, hx, hz);
         }
         if let Some(old) = draft.editing {
@@ -5893,13 +6194,13 @@ impl super::GroupGeneratorApp {
         !self.recon_strip_randomizer && self.recon_percent < 100 && !self.recon_slots.is_empty()
     }
 
-    fn home_point(&self, eastern: bool, home: &PackageHome) -> (f64, f64) {
-        if let PackageHome::Field { x, z, .. } = home {
-            return (*x, *z);
+    /// Where a package starts and returns. Rear of the area is NATO's
+    /// south-east corner of the AO and DPRK's north-west corner.
+    pub(super) fn home_point(&self, eastern: bool, home: &PackageHome) -> (f64, f64) {
+        match home {
+            PackageHome::Field { x, z, .. } | PackageHome::Point { x, z } => (*x, *z),
+            PackageHome::Rear => rear_home(eastern, self.front_aabb),
         }
-        let cx = (self.front_aabb.x_min + self.front_aabb.x_max) * 0.5;
-        let cz = (self.front_aabb.z_min + self.front_aabb.z_max) * 0.5;
-        crate::mapfighters::rtb_ao_point(eastern, cx, cz, self.front_aabb)
     }
 
     /// Friendly airfields inside the area, named the way the map names them.
@@ -6309,6 +6610,18 @@ impl super::GroupGeneratorApp {
             self.units_shown = show_units;
         }
         self.map_unit_toggles(ui);
+        if self.warden_marks {
+            let mut show_bullseye = self.bullseye_shown;
+            if ui
+                .checkbox(&mut show_bullseye, "Show Bullseye")
+                .on_hover_text(
+                    "Hide both sides' Bullseye and range rings on the map. Generate Base Map still writes them.",
+                )
+                .changed()
+            {
+                self.bullseye_shown = show_bullseye;
+            }
+        }
         ui.add_space(6.0);
         ui.separator();
 
@@ -9444,6 +9757,7 @@ impl super::GroupGeneratorApp {
                     if response.drag_started_by(egui::PointerButton::Primary) {
                         self.air_start_drag = None;
                         self.mission_drag = None;
+                        self.warden_drag = None;
                         if let Some((idx, handle)) = self.hit_mission(map_rect, pos) {
                             self.mission_drag = Some((idx, handle));
                             self.mission_snap.clear();
@@ -9518,6 +9832,21 @@ impl super::GroupGeneratorApp {
                             self.wp_drag = None;
                             self.wp_selected = None;
                             self.route_focus = None;
+                            self.map_drag_uv = None;
+                        } else if let Some(mark) = self.hit_warden(
+                            map_rect,
+                            // Where the button went down: a drag is only
+                            // reported a few pixels later.
+                            response.ctx.input(|i| i.pointer.press_origin()).unwrap_or(pos),
+                        ) {
+                            self.warden_drag = Some(mark);
+                            self.fighter_drag = None;
+                            self.ship_drag = None;
+                            self.ground_drag = None;
+                            self.wp_drag = None;
+                            self.wp_selected = None;
+                            self.route_focus = None;
+                            self.objective_drag = None;
                             self.map_drag_uv = None;
                         } else if let Some(sel) = self.wp_selected {
                             self.wp_drag = Some(sel);
@@ -9708,6 +10037,13 @@ impl super::GroupGeneratorApp {
                                 *p = (x.clamp(MAP_MIN, MAP_MAX), z.clamp(MAP_MIN, MAP_MAX));
                             }
                             self.reaim_map_ground();
+                        } else if let Some(mark) = self.warden_drag {
+                            self.warden_pins.pin(
+                                self.front_aabb,
+                                mark,
+                                x.clamp(MAP_MIN, MAP_MAX),
+                                z.clamp(MAP_MIN, MAP_MAX),
+                            );
                         } else if let Some(origin) = self.map_drag_uv.filter(|_| !self.ao_locked) {
                             self.front_aabb = aabb_from_uv(origin, uv);
                         }
@@ -9746,6 +10082,7 @@ impl super::GroupGeneratorApp {
                         self.ground_drag = None;
                         self.wp_drag = None;
                         self.objective_drag = None;
+                        self.warden_drag = None;
                         self.air_start_drag = None;
                         self.mission_drag = None;
                         self.mission_snap.clear();
@@ -9962,6 +10299,7 @@ impl super::GroupGeneratorApp {
         self.draw_map_ground(&painter, map_rect);
         if !picking {
             self.draw_map_objectives(&painter, map_rect);
+            self.draw_warden(&painter, map_rect);
             self.draw_air_starts(&painter, map_rect);
             self.draw_missions(&painter, map_rect);
         }
@@ -10006,7 +10344,12 @@ impl super::GroupGeneratorApp {
                     .to_string(),
             ))
         } else if let Some(pick) = &self.target_pick {
-            if pick.sweep {
+            if pick.home {
+                Some((
+                    "Home base".to_string(),
+                    "Click where the flight starts and returns · Esc returns to tasking".to_string(),
+                ))
+            } else if pick.sweep {
                 Some((
                     "CAP".to_string(),
                     "Click friendly ground · Esc returns to tasking".to_string(),
@@ -13617,6 +13960,7 @@ impl super::GroupGeneratorApp {
         pack.notes.extend(objective_notes);
         let recce_lc = pack.locale.max_id().unwrap_or(0).max(lc) + 1;
         crate::recce::assign_text(&mut pack.root, &mut pack.locale, &recce_text, recce_lc);
+        pack.notes.extend(self.stamp_warden(&mut pack.root, &mut pack.locale, recce_lc));
         let text = serialize_group(&pack.root);
         for ext in LANG_EXTS {
             tables
@@ -13807,6 +14151,11 @@ impl super::GroupGeneratorApp {
         if let Some(aabb) = imported.aabb {
             self.front_aabb = aabb;
         }
+        // Saved Warden icons stay where they were written, on this AO.
+        self.warden_pins = crate::warden::recall_warden(&entity)
+            .map(|at| crate::warden::WardenPins::for_ao(self.front_aabb, at))
+            .unwrap_or_default();
+        self.warden_drag = None;
         self.custom_front_xz = imported.front;
         self.front_locked = false;
         self.locked_front_t = None;
@@ -13888,10 +14237,10 @@ impl super::GroupGeneratorApp {
             if copies.is_empty() {
                 continue;
             }
-            let slot_path = path.with_file_name(format!("{stem}-{name}.Group"));
+            let slot_path = path.with_file_name(format!("{}.Group", loaded_army_name(stem, &name)));
             let (recce, choke) = MapArmySlot::overlay_flags(&entity);
             self.map_armies.push(MapArmySlot {
-                name: format!("{stem}-{name}"),
+                name: loaded_army_name(stem, &name),
                 path: slot_path,
                 entity: entity.into(),
                 eastern,
@@ -14556,6 +14905,327 @@ fn stagger_sibling_starts(root: &mut crate::ast::Il2Entity) {
     }
 }
 
+/// How close (px) the pointer must come to a Warden icon to grab it.
+const WARDEN_HIT_PX: f32 = 16.0;
+
+/// Warden icons on the Map: Bullseye and Home Plate per side (`crate::warden`).
+impl super::GroupGeneratorApp {
+    /// Fields in play inside the AO with their longest runway, by the side
+    /// they are listed under (the side they are exported for).
+    fn warden_fields(&self) -> Vec<crate::warden::RunwayField> {
+        self.airbases
+            .iter()
+            .filter(|slot| self.airbase_in_play(slot))
+            .filter_map(|slot| {
+                Some(crate::warden::RunwayField {
+                    name: slot.info.name.clone(),
+                    nato: self.airbase_listed_nato(slot),
+                    runway: crate::warden::longest_runway(&slot.root)?,
+                })
+            })
+            .collect()
+    }
+
+    fn warden_key(&self) -> u64 {
+        let a = self.front_aabb;
+        hash_debug(&(
+            (a.x_min, a.x_max, a.z_min, a.z_max),
+            self.airbase_side_stamp,
+            self.airbases
+                .iter()
+                .map(|slot| (&slot.path, slot.side_override))
+                .collect::<Vec<_>>(),
+        ))
+    }
+
+    /// Lay the Warden icons out again when the AO or the fields in it changed.
+    /// Icons the user dragged on this AO stay where they were put.
+    pub(super) fn refresh_warden(&mut self) {
+        let key = self.warden_key();
+        if self.warden_auto.as_ref().is_some_and(|(k, _)| *k == key) {
+            return;
+        }
+        let layout = crate::warden::auto_layout(self.front_aabb, &self.warden_fields());
+        self.warden_auto = Some((key, layout));
+    }
+
+    /// The layout for the current AO (refreshed if it is stale).
+    fn warden_layout(&mut self) -> crate::warden::WardenLayout {
+        self.refresh_warden();
+        match &self.warden_auto {
+            Some((_, layout)) => layout.clone(),
+            None => crate::warden::auto_layout(self.front_aabb, &[]),
+        }
+    }
+
+    /// Where the four icons are drawn: the cached layout with the user's pins.
+    /// Before the first layout (no frame yet) the bare AO layout is used.
+    pub(super) fn warden_spots(&self) -> [(crate::warden::Mark, (f64, f64)); 4] {
+        let fallback;
+        let layout = match &self.warden_auto {
+            Some((_, layout)) if layout.ao == self.front_aabb => layout,
+            _ => {
+                fallback = crate::warden::auto_layout(self.front_aabb, &[]);
+                &fallback
+            }
+        };
+        let at = self.warden_pins.resolve(layout);
+        std::array::from_fn(|i| (crate::warden::MARKS[i], at[i]))
+    }
+
+    /// The icon under the pointer. When a side's icon sits on the other
+    /// side's (both Bullseyes start at the AO centre), the left half of the
+    /// marker grabs DPRK and the right half NATO.
+    pub(super) fn hit_warden(&self, map_rect: Rect, pointer: Pos2) -> Option<crate::warden::Mark> {
+        if !self.warden_marks {
+            return None;
+        }
+        let spots = self.warden_spots();
+        let mut best: Option<(crate::warden::Mark, Pos2, f32)> = None;
+        for (mark, (x, z)) in spots {
+            if mark.kind == crate::warden::Kind::Bullseye && !self.bullseye_shown {
+                continue;
+            }
+            let pos = world_to_pos(map_rect, x, z);
+            let d = pos.distance(pointer);
+            if d > WARDEN_HIT_PX {
+                continue;
+            }
+            match best {
+                Some((_, bpos, bd)) if bpos.distance(pos) < 2.0 => {
+                    // Stacked: pick by the half of the marker.
+                    if (pointer.x >= pos.x) == mark.nato {
+                        best = Some((mark, pos, d.min(bd)));
+                    }
+                }
+                Some((_, _, bd)) if bd <= d => {}
+                _ => best = Some((mark, pos, d)),
+            }
+        }
+        best.map(|(mark, _, _)| mark)
+    }
+
+    fn draw_warden(&self, painter: &egui::Painter, map_rect: Rect) {
+        use crate::warden::Kind;
+        if !self.warden_marks {
+            return;
+        }
+        let spots = self.warden_spots();
+        let halo = Stroke::new(4.0_f32, Color32::from_white_alpha(200));
+        for (i, (mark, (x, z))) in spots.iter().enumerate() {
+            if mark.kind == Kind::Bullseye && !self.bullseye_shown {
+                continue;
+            }
+            let pos = world_to_pos(map_rect, *x, *z);
+            let color = faction_map_color(!mark.nato);
+            // The other side's icon of the same kind on top of this one.
+            let stacked = spots.iter().enumerate().any(|(j, (m, (ox, oz)))| {
+                j != i
+                    && m.kind == mark.kind
+                    && world_to_pos(map_rect, *ox, *oz).distance(pos) < 2.0
+            });
+            // Stacked pairs: DPRK draws the left half, NATO the right.
+            let (from, to) = match (stacked, mark.nato) {
+                (false, _) => (0.0, std::f32::consts::TAU),
+                (true, false) => (std::f32::consts::FRAC_PI_2, 1.5 * std::f32::consts::PI),
+                (true, true) => (-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2),
+            };
+            let arc = |r: f32| -> Vec<Pos2> {
+                (0..=24)
+                    .map(|k| {
+                        let a = from + (to - from) * k as f32 / 24.0;
+                        pos + Vec2::new(a.cos() * r, a.sin() * r)
+                    })
+                    .collect()
+            };
+            match mark.kind {
+                Kind::Bullseye => {
+                    self.draw_warden_rings(painter, map_rect, *mark, (*x, *z));
+                    for r in [10.0, 5.0] {
+                        painter.add(egui::Shape::line(arc(r), halo));
+                        painter.add(egui::Shape::line(arc(r), Stroke::new(2.0_f32, color)));
+                    }
+                    painter.circle_filled(pos, 1.8, color);
+                }
+                Kind::HomePlate => {
+                    // A home plate: flat top, point down.
+                    let pts: Vec<Pos2> = [
+                        (-8.0, -8.0),
+                        (8.0, -8.0),
+                        (8.0, 1.0),
+                        (0.0, 9.0),
+                        (-8.0, 1.0),
+                    ]
+                    .iter()
+                    .map(|&(dx, dy)| pos + Vec2::new(dx, dy))
+                    .collect();
+                    let mut ring = pts.clone();
+                    ring.push(pts[0]);
+                    painter.add(egui::Shape::line(ring.clone(), halo));
+                    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+                    painter.add(egui::Shape::line(
+                        ring,
+                        Stroke::new(1.0_f32, Color32::WHITE),
+                    ));
+                }
+            }
+            // One label for a stacked pair, in plain text colour.
+            if stacked && mark.nato {
+                continue;
+            }
+            let (text, text_color) = if stacked {
+                (mark.kind.label().to_string(), c::TEXT)
+            } else {
+                (format!("{} {}", mark.side(), mark.kind.label()), color)
+            };
+            let at = pos + Vec2::new(13.0, 0.0);
+            for d in [
+                Vec2::new(-1.0, 0.0),
+                Vec2::new(1.0, 0.0),
+                Vec2::new(0.0, -1.0),
+                Vec2::new(0.0, 1.0),
+            ] {
+                painter.text(
+                    at + d,
+                    Align2::LEFT_CENTER,
+                    &text,
+                    FontId::new(12.0, theme::bold_family()),
+                    Color32::from_white_alpha(220),
+                );
+            }
+            painter.text(
+                at,
+                Align2::LEFT_CENTER,
+                text,
+                FontId::new(12.0, theme::bold_family()),
+                text_color,
+            );
+        }
+    }
+
+    /// A Bullseye's range rings to scale, as they are written to the mission
+    /// (NATO in nautical miles, DPRK in km), with each range at the top of its
+    /// ring. Labels are left off while the rings are too small to read.
+    fn draw_warden_rings(
+        &self,
+        painter: &egui::Painter,
+        map_rect: Rect,
+        mark: crate::warden::Mark,
+        (x, z): (f64, f64),
+    ) {
+        let color = faction_map_color(!mark.nato);
+        let faint = color.gamma_multiply(0.6);
+        for &(r, label) in mark.rings() {
+            let mut pts: Vec<Pos2> = crate::warden::ring(x, z, r)
+                .into_iter()
+                .map(|(px, pz)| world_to_pos(map_rect, px, pz))
+                .collect();
+            pts.push(pts[0]);
+            let top = pts[0];
+            if top.distance(world_to_pos(map_rect, x, z)) < 24.0 {
+                continue;
+            }
+            painter.add(egui::Shape::line(pts, Stroke::new(1.0_f32, faint)));
+            painter.text(
+                top,
+                Align2::CENTER_BOTTOM,
+                label,
+                FontId::new(12.0, theme::bold_family()),
+                color,
+            );
+        }
+    }
+
+    /// Period tab: where the four icons are and why.
+    fn warden_section(&mut self, ui: &mut egui::Ui) {
+        use crate::warden::{HomeSource, Kind, MARKS};
+        let layout = self.warden_layout();
+        let ao = self.front_aabb;
+        if !self.warden_marks {
+            shell::section_title(ui, "Warden", None);
+            shell::hint(
+                ui,
+                "Turned off in Settings: the marks are not shown or exported.",
+                false,
+            );
+            return;
+        }
+        shell::section_title(ui, "Warden", Some("drag on the map"));
+        for mark in MARKS {
+            let moved = self.warden_pins.pinned(ao, mark).is_some();
+            let source = match (mark.kind, moved) {
+                (_, true) => "moved".to_string(),
+                (Kind::Bullseye, false) => "AO centre".to_string(),
+                (Kind::HomePlate, false) => match layout.home_source(mark.nato) {
+                    HomeSource::Field(name, len) => {
+                        format!("{name}, {:.1} km runway", len / 1000.0)
+                    }
+                    HomeSource::AoEdge => "no runway in the AO, AO edge".to_string(),
+                },
+            };
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{} {}", mark.side(), mark.kind.label()))
+                        .color(faction_map_color(!mark.nato))
+                        .strong(),
+                );
+                ui.label(source);
+            });
+        }
+        let any = self.warden_pins.any_pinned(ao);
+        if ui
+            .add_enabled(any, egui::Button::new("Reset Warden icons"))
+            .on_hover_text("Put the moved icons back: Bullseye at the AO centre, Home Plate on the longest runway. Ctrl Z brings them back.")
+            .clicked()
+        {
+            self.record_map_undo("Reset Warden icons".into());
+            self.warden_pins = crate::warden::WardenPins::default();
+        }
+        shell::hint(
+            ui,
+            "Each side sees only its own Bullseye and Home Plate in game. Setting the AO lays all four out again.",
+            false,
+        );
+    }
+
+    /// Write the four icons into the base map. Returns export notes.
+    fn stamp_warden(
+        &mut self,
+        root: &mut crate::ast::Il2Entity,
+        locale: &mut crate::locale::LocaleTable,
+        lc_floor: i32,
+    ) -> Vec<String> {
+        if !self.warden_marks {
+            return vec![
+                "Warden marks are turned off in Settings, so they are not in this file.".into(),
+            ];
+        }
+        self.ensure_airbase_list();
+        self.reconcile_airbase_sides();
+        let layout = self.warden_layout();
+        let at = self.warden_pins.resolve(&layout);
+        let lc = locale.max_id().unwrap_or(0).max(lc_floor) + 1;
+        crate::warden::apply_warden(root, locale, &at, lc);
+        let mut notes = Vec::new();
+        for nato in [false, true] {
+            let mark = crate::warden::Mark {
+                nato,
+                kind: crate::warden::Kind::HomePlate,
+            };
+            if self.warden_pins.pinned(self.front_aabb, mark).is_none()
+                && *layout.home_source(nato) == crate::warden::HomeSource::AoEdge
+            {
+                notes.push(format!(
+                    "Warden: no {} field with a runway in the AO, so {} Home Plate is on the AO edge. Drag it on the map to place it.",
+                    mark.side(),
+                    mark.side()
+                ));
+            }
+        }
+        notes
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -14565,6 +15235,26 @@ mod tests {
     use crate::ast::Il2Entity;
     use crate::mapclip::WorldAabb;
     use crate::template::StrikeTargetClass;
+
+    /// Each load and save used to put "{stem}-" and the side in front again.
+    #[test]
+    fn a_reloaded_unit_name_does_not_grow() {
+        use super::loaded_army_name;
+        assert_eq!(loaded_army_name("ThePush", "NATO Armor Push"), "ThePush-NATO Armor Push");
+        assert_eq!(
+            loaded_army_name("ThePush", "NATO ThePush-NATO ThePush-NATO ThePush-NATO Armor Push"),
+            "ThePush-NATO Armor Push"
+        );
+        assert_eq!(
+            loaded_army_name("ThePush", "Eastern ThePush-Eastern Trucking"),
+            "ThePush-Eastern Trucking"
+        );
+        // Another file's stem stays part of the name.
+        assert_eq!(
+            loaded_army_name("Other", "NATO ThePush-NATO Trucking"),
+            "Other-NATO ThePush-NATO Trucking"
+        );
+    }
 
     fn node(block: &str, pairs: &[(&str, &str)]) -> Il2Entity {
         let mut entity = Il2Entity::new(block);
@@ -15754,11 +16444,10 @@ mod tests {
         for need in [
             "First wait, minutes",
             "Minutes between tries",
-            "Skip a turn, percent",
-            "Launch chance, percent",
+            "Overall launch chance, percent",
             "Sorties per side",
             "Extra minutes on target",
-            "Draw chance",
+            "Preference",
             "Times in the order",
             "Mission length, minutes",
             "Zone stays open, minutes",
@@ -15791,6 +16480,49 @@ mod tests {
                 .iter()
                 .any(|(label, _)| label.contains("Players"))
         );
+    }
+
+    #[test]
+    fn package_rear_is_se_for_nato_and_nw_for_dprk_and_home_can_be_picked() {
+        use super::{AirPackageDraft, PackageHome, PackageKind, StaticTargetKind};
+        use eframe::egui::{Pos2, Rect, Vec2};
+        let mut app = super::super::GroupGeneratorApp::default();
+        app.front_aabb =
+            crate::mapclip::WorldAabb::from_corners(100_000.0, 110_000.0, 200_000.0, 210_000.0);
+        // X is north, Z is east: NATO from the south-east, DPRK from the north-west.
+        assert_eq!(app.home_point(false, &PackageHome::Rear), (100_000.0, 210_000.0));
+        assert_eq!(app.home_point(true, &PackageHome::Rear), (200_000.0, 110_000.0));
+        app.air_draft = Some(AirPackageDraft {
+            name: "Test".into(),
+            eastern: false,
+            library: None,
+            roots: Vec::new(),
+            path: None,
+            kind: Some(PackageKind::Strike),
+            static_kind: StaticTargetKind::Airfields,
+            target: None,
+            home: PackageHome::Rear,
+            altitude_m: 3000,
+            duration_min: 20,
+            targets: Vec::new(),
+            editing: None,
+        });
+        app.begin_home_pick();
+        assert!(app.target_pick.as_ref().is_some_and(|pick| pick.home));
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
+        app.take_map_target(rect, Pos2::ZERO, 150_000.0, 160_000.0, false);
+        assert!(app.target_pick.is_none());
+        assert_eq!(
+            app.air_draft.as_ref().unwrap().home,
+            PackageHome::Point { x: 150_000.0, z: 160_000.0 }
+        );
+        assert!(app.air_draft.as_ref().unwrap().targets.is_empty(), "no target was set");
+        // Reopening a mission keeps a picked home; one at the corner is Rear again.
+        assert_eq!(
+            app.home_near(false, 150_000.0, 160_000.0),
+            PackageHome::Point { x: 150_000.0, z: 160_000.0 }
+        );
+        assert_eq!(app.home_near(false, 100_100.0, 209_900.0), PackageHome::Rear);
     }
 
     #[test]

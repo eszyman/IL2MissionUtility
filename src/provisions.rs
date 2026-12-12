@@ -15,7 +15,7 @@
 //! ## Used by
 //! * ui (Map, Airfield) — template folder, airbase list, base-map export
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::aircraft::{country_is_nato, country_nation};
@@ -372,21 +372,157 @@ pub fn same_loaded_ref(a: &MapRefGroup, b: &MapRefGroup) -> bool {
 }
 
 /// `manual` with provision copies and repeated names removed. Order is kept.
+/// Scenery that already sits on the map (same model at the same spot in a
+/// provision or an earlier group) is taken out of the rest, with its entity,
+/// and a group left with nothing placed goes. A base map can carry a second
+/// copy of the landscape under another name (ThePush held every bridge, city
+/// and mine twice: once under its own name and again in an "Airfield" group);
+/// kept, that copy is written again and an objective pick hooks both objects.
 pub fn without_duplicates(
     manual: Vec<MapRefGroup>,
     provisions: &[MapRefGroup],
 ) -> Vec<MapRefGroup> {
-    let mut out = Vec::new();
-    for group in manual {
-        let seen = provisions
+    let mut seen = SeenScenery::default();
+    for group in provisions {
+        scenery_spots(&group.entity, &mut seen);
+    }
+    let mut out: Vec<MapRefGroup> = Vec::new();
+    for mut group in manual {
+        let named = provisions
             .iter()
             .chain(out.iter())
             .any(|kept| same_loaded_ref(kept, &group));
-        if !seen {
-            out.push(group);
+        if named {
+            continue;
         }
+        if !group_has_airfield(&group.entity) {
+            let mut gone = HashSet::new();
+            strip_seen_scenery(&mut group.entity, &seen, &mut gone);
+            if !gone.is_empty() {
+                strip_entities_of(&mut group.entity, &gone);
+                prune_empty_groups(&mut group.entity);
+                if !has_placed_object(&group.entity) {
+                    continue;
+                }
+            }
+        }
+        scenery_spots(&group.entity, &mut seen);
+        out.push(group);
     }
     out
+}
+
+/// Landscape pieces already on the map, by model, on a grid of
+/// `SAME_PIECE_M` cells. A copy is the same model within that distance: the
+/// second set in ThePush sat up to a couple of metres off the first.
+#[derive(Default)]
+struct SeenScenery {
+    cells: HashMap<(String, i64, i64), Vec<(f64, f64)>>,
+}
+
+const SAME_PIECE_M: f64 = 5.0;
+
+impl SeenScenery {
+    fn cell(v: f64) -> i64 {
+        (v / SAME_PIECE_M).floor() as i64
+    }
+
+    fn insert(&mut self, (model, x, z): (String, f64, f64)) {
+        self.cells
+            .entry((model, Self::cell(x), Self::cell(z)))
+            .or_default()
+            .push((x, z));
+    }
+
+    fn contains(&self, (model, x, z): &(String, f64, f64)) -> bool {
+        let (cx, cz) = (Self::cell(*x), Self::cell(*z));
+        (cx - 1..=cx + 1).any(|i| {
+            (cz - 1..=cz + 1).any(|j| {
+                self.cells
+                    .get(&(model.clone(), i, j))
+                    .is_some_and(|spots| {
+                        spots
+                            .iter()
+                            .any(|(sx, sz)| (sx - x).hypot(sz - z) <= SAME_PIECE_M)
+                    })
+            })
+        })
+    }
+}
+
+fn is_scenery(block_type: &str) -> bool {
+    matches!(block_type, "Block" | "Bridge" | "Ground")
+}
+
+fn scenery_key(entity: &Il2Entity) -> Option<(String, f64, f64)> {
+    if !is_scenery(&entity.block_type) {
+        return None;
+    }
+    let model = entity.property("Model")?.trim().trim_matches('"').to_ascii_lowercase();
+    let (x, z) = entity.pos_xz()?;
+    Some((model, x, z))
+}
+
+fn scenery_spots(root: &Il2Entity, out: &mut SeenScenery) {
+    root.for_each(&mut |entity| {
+        if let Some(key) = scenery_key(entity) {
+            out.insert(key);
+        }
+    });
+}
+
+/// Remove scenery already in `seen`; `gone` collects the removed indexes.
+fn strip_seen_scenery(node: &mut Il2Entity, seen: &SeenScenery, gone: &mut HashSet<i32>) {
+    node.children.retain(|child| {
+        let dup = scenery_key(child).is_some_and(|key| seen.contains(&key));
+        if dup && let Some(index) = child.index {
+            gone.insert(index);
+        }
+        !dup
+    });
+    for child in &mut node.children {
+        strip_seen_scenery(child, seen, gone);
+    }
+}
+
+/// Remove the `MCU_TR_Entity` of each removed object.
+fn strip_entities_of(node: &mut Il2Entity, gone: &HashSet<i32>) {
+    node.children.retain(|child| {
+        !(child.block_type == "MCU_TR_Entity"
+            && child
+                .property("MisObjID")
+                .and_then(|raw| raw.trim().parse::<i32>().ok())
+                .is_some_and(|id| gone.contains(&id)))
+    });
+    for child in &mut node.children {
+        strip_entities_of(child, gone);
+    }
+}
+
+fn has_placed_object(root: &Il2Entity) -> bool {
+    let mut found = false;
+    root.for_each(&mut |entity| {
+        if is_scenery(&entity.block_type)
+            || matches!(
+                entity.block_type.as_str(),
+                "Vehicle" | "Ship" | "Train" | "Plane" | "Airfield" | "Flag" | "Balloon"
+            )
+        {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Drop subgroups that hold no placed object any more.
+fn prune_empty_groups(node: &mut Il2Entity) {
+    for child in &mut node.children {
+        if child.block_type == "Group" {
+            prune_empty_groups(child);
+        }
+    }
+    node.children
+        .retain(|child| child.block_type != "Group" || has_placed_object(child));
 }
 
 pub fn group_has_airfield(root: &Il2Entity) -> bool {
@@ -498,6 +634,85 @@ mod tests {
             landscape_label("landscape_Korea_Industry_Ports.Group"),
             "Industry_Ports"
         );
+    }
+
+    fn scenery(kind: &str, index: i32, model: &str, x: f64, z: f64) -> Il2Entity {
+        let mut block = Il2Entity::new(kind);
+        block.index = Some(index);
+        block.set_property("Index", index.to_string());
+        block.set_property("XPos", format!("{x:.3}"));
+        block.set_property("ZPos", format!("{z:.3}"));
+        block.set_property("Model", format!("\"graphics\\{model}.mgm\""));
+        block
+    }
+
+    fn entity_for(index: i32, of: i32) -> Il2Entity {
+        let mut entity = Il2Entity::new("MCU_TR_Entity");
+        entity.index = Some(index);
+        entity.set_property("Index", index.to_string());
+        entity.set_property("MisObjID", of.to_string());
+        entity
+    }
+
+    fn named(name: &str, children: Vec<Il2Entity>) -> Il2Entity {
+        let mut group = Il2Entity::new("Group");
+        group.set_name(name);
+        group.children = children;
+        group
+    }
+
+    #[test]
+    fn a_second_copy_of_the_landscape_is_dropped_on_load() {
+        let provision = MapRefGroup {
+            path: PathBuf::from("landscape_Korea_BridgesRoad.Group"),
+            entity: named(
+                "BRIDGES_HH",
+                vec![
+                    scenery("Bridge", 1, "bridge_rd_050", 132_983.756, 268_948.443),
+                    scenery("Bridge", 2, "bridge_rd_025", 129_594.862, 291_139.315),
+                ],
+            ),
+        };
+        // ThePush's "Airfield" reference group: the same bridges (one a couple
+        // of metres off), a tunnel already on the map, and one block of its own.
+        let wrapper = MapRefGroup {
+            path: PathBuf::from("Airfield.Group"),
+            entity: named(
+                "Airfield",
+                vec![
+                    named(
+                        "BRIDGES_HH",
+                        vec![
+                            scenery("Bridge", 11, "bridge_rd_050", 132_983.756, 268_948.443),
+                            entity_for(12, 11),
+                            scenery("Bridge", 13, "bridge_rd_025", 129_596.6, 291_138.0),
+                            entity_for(14, 13),
+                        ],
+                    ),
+                    named("CITIES", vec![scenery("Block", 15, "kor_gate", 106_323.0, 285_290.0)]),
+                ],
+            ),
+        };
+        let kept = without_duplicates(vec![wrapper.clone()], std::slice::from_ref(&provision));
+        assert_eq!(kept.len(), 1, "a block of its own keeps the group");
+        let rest = &kept[0].entity;
+        assert_eq!(rest.count_block_type("Bridge"), 0, "both bridge copies go");
+        assert_eq!(rest.count_block_type("MCU_TR_Entity"), 0, "with their entities");
+        assert_eq!(rest.count_block_type("Block"), 1);
+        assert!(rest.find_by_name("BRIDGES_HH").is_none(), "the emptied group goes");
+
+        // With nothing of its own the whole copy goes, also against an
+        // earlier reference group rather than a provision.
+        let mut copy = wrapper;
+        copy.entity.children.pop();
+        assert!(without_duplicates(vec![copy.clone()], std::slice::from_ref(&provision)).is_empty());
+        let first = MapRefGroup {
+            path: PathBuf::from("BRIDGES_HH.Group"),
+            entity: provision.entity.clone(),
+        };
+        let both = without_duplicates(vec![first, copy], &[]);
+        assert_eq!(both.len(), 1);
+        assert_eq!(both[0].entity.name(), Some("BRIDGES_HH"));
     }
 
     #[test]

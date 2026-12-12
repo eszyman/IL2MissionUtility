@@ -800,26 +800,95 @@ pub fn build_cap(def: &SortieDef, center: (f64, f64)) -> Result<Il2Entity, Strin
         return Err(format!("{} flies strikes only.", def.name));
     }
     let unit = catalog_plane(def.script_part)?;
-    let ships = def.ships.max(1);
+    build_cap_with(def.name, unit, def.ships, def.country, def.skill, def.nato, center)
+}
+
+/// Most planes a CAP built from a package file gets.
+pub const CAP_MAX_SHIPS: u32 = 8;
+
+/// A CAP flown by the aircraft of a package file (a strike package from the
+/// library folder): the lead's type, country and skill, and as many planes as
+/// fly that type in the file (at most [`CAP_MAX_SHIPS`]). The file itself is
+/// not changed.
+pub fn build_cap_like(
+    package: &Il2Entity,
+    name: &str,
+    center: (f64, f64),
+) -> Result<Il2Entity, String> {
+    let mut lead: Option<(String, i32, i32)> = None;
+    let mut ships = 0u32;
+    package.for_each(&mut |e| {
+        if e.block_type != "Plane" {
+            return;
+        }
+        let script = crate::model_spec::script_id(e.property("Script").unwrap_or(""));
+        if script.is_empty() {
+            return;
+        }
+        match &lead {
+            None => {
+                let country = e.property("Country").and_then(|v| v.parse().ok()).unwrap_or(501);
+                let skill = e.property("AILevel").and_then(|v| v.parse().ok()).unwrap_or(2);
+                lead = Some((script, country, skill));
+                ships = 1;
+            }
+            Some((lead_script, ..)) if *lead_script == script => ships += 1,
+            Some(_) => {}
+        }
+    });
+    let Some((script, country, skill)) = lead else {
+        return Err(format!("{name} has no aircraft to fly the CAP."));
+    };
+    if crate::template::is_heavy_bomber(&script) {
+        return Err(format!("{name} flies strikes only."));
+    }
+    let cat = CATALOG.get_or_init(bundled_catalog);
+    let unit = cat
+        .iter()
+        .find(|u| crate::model_spec::script_id(&u.script) == script)
+        .cloned()
+        .ok_or_else(|| format!("no aircraft matching {script} in the catalog"))?;
+    let skill = if skill <= 0 { 2 } else { skill };
+    build_cap_with(
+        name,
+        unit,
+        ships.clamp(1, CAP_MAX_SHIPS),
+        country,
+        skill,
+        country / 100 == 6,
+        center,
+    )
+}
+
+fn build_cap_with(
+    name: &str,
+    unit: crate::template::CatalogUnit,
+    ships: u32,
+    country: i32,
+    skill: i32,
+    nato: bool,
+    center: (f64, f64),
+) -> Result<Il2Entity, String> {
+    let ships = ships.max(1);
     let mut seats = Vec::new();
     append_seat(&mut seats, unit.clone(), ships);
     seats[0].role = FlightRole::Lead;
-    seats[0].country = def.country;
-    seats[0].skill = def.skill;
+    seats[0].country = country;
+    seats[0].skill = skill;
     for _ in 1..ships {
         append_seat(&mut seats, unit.clone(), ships);
     }
     for seat in &mut seats {
-        seat.country = def.country;
-        seat.skill = def.skill;
+        seat.country = country;
+        seat.skill = skill;
     }
     apply_mission_package(&mut seats, 0, MissionPackage::Cap, 8_000.0)?;
     let mut opts = TemplateOptions::default();
-    opts.name = def.name.to_string();
+    opts.name = name.to_string();
     opts.seats = seats;
     opts.per_group = ships;
     opts.waypoint_speed = library_speed(&unit);
-    opts.zone_coalition = if def.nato {
+    opts.zone_coalition = if nato {
         ZoneCoalition::Eastern
     } else {
         ZoneCoalition::Western
@@ -3618,6 +3687,34 @@ mod tests {
             }
         });
         assert_eq!(lost_hooks, 64);
+    }
+
+    #[test]
+    fn a_strike_package_file_can_fly_a_cap() {
+        let f51 = builtin_library().iter().find(|d| d.id == "f51_cas").unwrap();
+        let strike = build_sortie(f51, (150_000.0, 150_000.0)).unwrap();
+        let cap = build_cap_like(&strike, "Folder F51", (120_000.0, 140_000.0)).unwrap();
+        assert!(crate::template::is_cap_group(&cap));
+        let mut planes = Vec::new();
+        cap.for_each(&mut |e| {
+            if e.block_type == "Plane" {
+                planes.push((
+                    crate::model_spec::script_id(e.property("Script").unwrap_or("")),
+                    e.property("Country").unwrap_or("").to_string(),
+                ));
+            }
+        });
+        assert_eq!(planes.len(), 4);
+        for (script, country) in &planes {
+            assert_eq!(script, "f51d");
+            assert_eq!(country, "601");
+        }
+        let zone = cap.find_by_name("Zone IN").and_then(|z| z.pos_xz()).unwrap();
+        assert!((zone.0 - 120_000.0).abs() < 1.0 && (zone.1 - 140_000.0).abs() < 1.0);
+        let raid = builtin_library().iter().find(|d| d.id == "b29_raid").unwrap();
+        let bombers = build_sortie(raid, (150_000.0, 150_000.0)).unwrap();
+        let err = build_cap_like(&bombers, "Raid", (120_000.0, 140_000.0)).unwrap_err();
+        assert!(err.contains("strikes only"), "{err}");
     }
 
     #[test]

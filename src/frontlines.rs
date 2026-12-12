@@ -1546,6 +1546,7 @@ const MAP_LAYER_NAMES: &[&str] = &[
     "Areas to attack",
     "Naval routes",
     "Objectives",
+    crate::warden::GROUP_NAME,
 ];
 
 /// True when `root` looks like a file written by [`generate_front`].

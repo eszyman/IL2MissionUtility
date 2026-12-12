@@ -9,7 +9,13 @@
 //! The chain matches `Objective_demo.Group`: each object's `MCU_TR_Entity`
 //! fires OnKilled into the counter, the counter pulses a 5 s delay, and that
 //! delay pulses the success and failure Mission Objectives, a subtitle, and
-//! a 65 s timer that pulses Translator Mission End.
+//! the shared mission end countdown.
+//!
+//! The countdown (`Mission End Countdown`) runs once, whichever side finishes
+//! first: a `Mission End Once` counter starts it, a subtitle warns that the
+//! mission ends in 10 minutes, a countdown runs from 5 minutes (each minute,
+//! then 30 s, 10 s and the last five seconds), and Translator Mission End
+//! fires at 10 minutes.
 
 use crate::ast::Il2Entity;
 use crate::locale::LocaleTable;
@@ -298,7 +304,7 @@ pub fn apply_objectives(
     let mut next = root.max_index().saturating_add(1);
     let mut lc = lc_start.max(1);
     let mut logic = Vec::new();
-    let mut mission_end = None;
+    let mut end_once = None;
     for side in [ObjectiveSide::Nato, ObjectiveSide::Dprk] {
         let objects = match side {
             ObjectiveSide::Nato => &nato,
@@ -353,17 +359,15 @@ pub fn apply_objectives(
             mission_ids.as_slice()
         };
         let (x, z) = object_anchor(root, anchor_ids);
-        let end = *mission_end.get_or_insert_with(|| {
+        // The countdown is built after both sides, so their text keeps its ids.
+        let (end, _, _) = *end_once.get_or_insert_with(|| {
             let id = next;
             next += 1;
-            logic.push(mission_end_mcu(id, x, z + 80.0));
-            id
+            (id, x, z + 100.0)
         });
         let delay = next;
         next += 1;
         let subtitle = next;
-        next += 1;
-        let next_mission = next;
         next += 1;
         let success = next;
         next += 1;
@@ -433,12 +437,11 @@ pub fn apply_objectives(
             delay,
             x,
             z + 20.0,
-            &[subtitle, next_mission, success, failure],
+            &[subtitle, end, success, failure],
         ));
         let (name_id, desc_id, text_id) =
             push_success_text(locale, &mut lc, side, need, text_pct);
         logic.push(subtitle_mcu(side, subtitle, x, z + 40.0, text_id));
-        logic.push(later_timer(next_mission, x, z + 60.0, end));
         logic.push(mission_objective(
             success,
             x - 40.0,
@@ -459,6 +462,9 @@ pub fn apply_objectives(
             fail_desc,
         ));
     }
+    if let Some((once, x, z)) = end_once {
+        logic.push(end_countdown(locale, &mut lc, &mut next, once, x, z));
+    }
     if !logic.is_empty() {
         let mut group = named_group("Objectives", &mut next);
         group.children = logic;
@@ -472,7 +478,7 @@ pub fn recall_objectives(root: &Il2Entity) -> Option<RecalledObjectives> {
     let group = root.find_by_name("Objectives")?;
     let mut counters = Vec::new();
     group.for_each(&mut |entity| {
-        if entity.block_type == "MCU_Counter" {
+        if entity.block_type == "MCU_Counter" && entity.name() != Some(END_ONCE) {
             if let Some(id) = entity.index {
                 counters.push(id);
             }
@@ -546,14 +552,23 @@ pub fn recall_objectives(root: &Il2Entity) -> Option<RecalledObjectives> {
             (ObjectiveSide::Dprk, false) => recalled.dprk_pct = pct,
         }
         let mut units = Vec::new();
-        let mut refs: Vec<(f64, f64, String)> = Vec::new();
+        let mut refs: Vec<(f64, f64, String, String)> = Vec::new();
         for object_id in objects_for_counter(root, counter_id) {
             let mut path = Vec::new();
             let Some((x, z)) = find_located(root, object_id, &mut path) else {
                 continue;
             };
             if let Some(name) = reference_name(&path) {
-                refs.push((x, z, name));
+                let model = find_by_index(root, object_id)
+                    .map(|object| {
+                        format!(
+                            "{} {}",
+                            object.block_type,
+                            object.property("Model").unwrap_or("").to_ascii_lowercase()
+                        )
+                    })
+                    .unwrap_or_default();
+                refs.push((x, z, name, model));
             } else if let Some(name) = unit_group_name(root.name(), &path) {
                 units.push(name);
             }
@@ -563,7 +578,20 @@ pub fn recall_objectives(root: &Il2Entity) -> Option<RecalledObjectives> {
                 recalled.groups.push(name);
             }
         }
-        let picks: Vec<ObjectivePick> = refs
+        // A second copy of an object (same model on the same spot, as in a
+        // base map that carried the landscape twice) is one target.
+        let mut unique: Vec<(f64, f64, String)> = Vec::new();
+        let mut kept: Vec<(f64, f64, String)> = Vec::new();
+        for (x, z, name, model) in refs {
+            let copy = kept.iter().any(|(kx, kz, km)| {
+                km == &model && (x - kx).hypot(z - kz) <= POSITION_MATCH_M
+            });
+            if !copy {
+                kept.push((x, z, model));
+                unique.push((x, z, name));
+            }
+        }
+        let picks: Vec<ObjectivePick> = unique
             .into_iter()
             .map(|(x, z, name)| ObjectivePick {
                 label: name,
@@ -1261,11 +1289,101 @@ fn delay_timer(id: i32, x: f64, z: f64, targets: &[i32]) -> Il2Entity {
     entity
 }
 
-fn later_timer(id: i32, x: f64, z: f64, target: i32) -> Il2Entity {
-    let mut entity = mcu("MCU_Timer", "Next Mission", id, x, z);
-    entity.set_property("Time", "65");
+/// Seconds from the end trigger to Translator Mission End.
+pub const MISSION_END_DELAY_S: u32 = 600;
+const END_ONCE: &str = "Mission End Once";
+const END_GROUP: &str = "Mission End Countdown";
+
+/// (seconds after the end trigger, subtitle, seconds on screen).
+const END_COUNTDOWN: &[(u32, &str, u32)] = &[
+    (0, "Mission ends in 10 minutes", 15),
+    (300, "Mission ends in 5 minutes", 10),
+    (360, "Mission ends in 4 minutes", 10),
+    (420, "Mission ends in 3 minutes", 10),
+    (480, "Mission ends in 2 minutes", 10),
+    (540, "Mission ends in 1 minute", 10),
+    (570, "Mission ends in 30 seconds", 8),
+    (590, "Mission ends in 10 seconds", 4),
+    (595, "5", 1),
+    (596, "4", 1),
+    (597, "3", 1),
+    (598, "2", 1),
+    (599, "1", 1),
+];
+
+/// The shared end of the mission: `Mission End Once` (a counter of 1, so a
+/// second side finishing does not start it again) pulses one timer per
+/// warning and the timer that pulses Translator Mission End. Every timer
+/// counts from the same pulse, so the times do not drift. `once` is the
+/// counter's id, already pulsed by each side's delay.
+fn end_countdown(
+    locale: &mut LocaleTable,
+    lc: &mut i32,
+    next: &mut i32,
+    once: i32,
+    x: f64,
+    z: f64,
+) -> Il2Entity {
+    let mut group = named_group(END_GROUP, next);
+    let mut starts = Vec::new();
+    let mut children = Vec::new();
+    for (i, (at, text, shown)) in END_COUNTDOWN.iter().enumerate() {
+        let timer = *next;
+        let subtitle = *next + 1;
+        *next += 2;
+        let text_id = *lc;
+        *lc += 1;
+        locale.insert(text_id, (*text).to_string());
+        let cx = x + 40.0 * i as f64;
+        children.push(timed(&format!("End warning {at} s"), timer, cx, z + 40.0, *at, subtitle));
+        children.push(countdown_subtitle(subtitle, cx, z + 80.0, text_id, *shown));
+        starts.push(timer);
+    }
+    let end_timer = *next;
+    let end = *next + 1;
+    *next += 2;
+    let ex = x + 40.0 * END_COUNTDOWN.len() as f64;
+    children.push(timed(
+        "Mission End",
+        end_timer,
+        ex,
+        z + 40.0,
+        MISSION_END_DELAY_S,
+        end,
+    ));
+    children.push(mission_end_mcu(end, ex, z + 80.0));
+    starts.push(end_timer);
+    let mut gate = counter_mcu(END_ONCE, once, 1, x - 40.0, z, end_timer);
+    gate.set_targets(starts);
+    children.insert(0, gate);
+    group.children = children;
+    group
+}
+
+fn timed(name: &str, id: i32, x: f64, z: f64, seconds: u32, target: i32) -> Il2Entity {
+    let mut entity = mcu("MCU_Timer", name, id, x, z);
+    entity.set_property("Time", seconds.to_string());
     entity.set_property("Random", "100");
     entity.set_targets(vec![target]);
+    entity
+}
+
+/// White, top centre, so it does not cover the side's "Objective Completed!"
+/// line in the middle of the screen.
+fn countdown_subtitle(id: i32, x: f64, z: f64, text: i32, shown: u32) -> Il2Entity {
+    let mut entity = mcu("MCU_TR_Subtitle", "Subtitle: Mission End Countdown", id, x, z);
+    entity.set_property("Enabled", "1");
+    let mut info = Il2Entity::new("SubtitleInfo");
+    info.set_property("Duration", shown.to_string());
+    info.set_property("FontSize", "24");
+    info.set_property("HAlign", "1");
+    info.set_property("VAlign", "0");
+    info.set_property("RColor", "255");
+    info.set_property("GColor", "255");
+    info.set_property("BColor", "255");
+    info.set_property("LCText", text.to_string());
+    entity.children.push(info);
+    entity.set_property("Coalitions", "[0, 1, 2]");
     entity
 }
 
@@ -1464,14 +1582,25 @@ mod tests {
         assert_eq!(success.property("Coalition"), Some("2"));
         assert_eq!(success.property("Enabled"), Some("1"));
         assert!(success.property("Name").is_none());
-        let end = delay
+        let once = delay
+            .targets
+            .iter()
+            .find_map(|id| {
+                let node = find_by_index(&root, *id)?;
+                (node.name() == Some(END_ONCE)).then_some(node)
+            })
+            .expect("delay starts the mission end countdown");
+        assert_eq!(once.block_type, "MCU_Counter");
+        assert_eq!(once.property("Counter"), Some("1"));
+        let end = once
             .targets
             .iter()
             .find_map(|id| {
                 let timer = find_by_index(&root, *id)?;
-                (timer.name() == Some("Next Mission")).then_some(timer)
+                (timer.name() == Some("Mission End")).then_some(timer)
             })
             .unwrap();
+        assert_eq!(end.property("Time"), Some("600"));
         let mission_end = find_by_index(&root, end.targets[0]).unwrap();
         assert_eq!(mission_end.block_type, "MCU_TR_MissionEnd");
         assert!(locale.get(10).unwrap().contains("NATO"));
@@ -1598,6 +1727,47 @@ mod tests {
         let recalled = recall_objectives(&root).unwrap();
         assert_eq!(recalled.dprk_picks.len(), 2);
         assert!(recalled.groups.iter().all(|name| name != "Airfields"));
+    }
+
+    /// ThePush carried every bridge twice (its own group and an "Airfield"
+    /// copy), so 3 picked bridges came back as 6 targets, 3 named "Airfield".
+    #[test]
+    fn a_copied_object_comes_back_as_one_target() {
+        let bridge = |id: i32, x: f64| {
+            let mut b = block(id, x, 2000.0, "0");
+            b.block_type = "Bridge".into();
+            b.set_property("Model", "\"graphics\\bridges\\bridge_rd_050.mgm\"");
+            b
+        };
+        let own = group("BRIDGES_HH", 3, vec![bridge(5, 1000.0)]);
+        let copy = group("Airfield", 4, vec![bridge(6, 1000.0)]);
+        let refs = group("Reference groups", 2, vec![own, copy]);
+        let mut root = Il2Entity::new("Group");
+        root.index = Some(1);
+        root.set_name("Korea Base Map");
+        root.children = vec![refs];
+        let plan = ObjectivePlan {
+            groups: Vec::new(),
+            clusters: vec![ObjectiveCluster {
+                x: 1000.0,
+                z: 2000.0,
+                score_for: ObjectiveSide::Dprk,
+                positions: vec![(1000.0, 2000.0)],
+            }],
+            nato_pct: 33,
+            dprk_pct: 70,
+            nato_unit_pct: 33,
+            dprk_unit_pct: 33,
+            nato_aircraft: 0,
+            dprk_aircraft: 0,
+            nato_mission: 0,
+            dprk_mission: 0,
+            flights: Vec::new(),
+        };
+        apply_objectives(&mut root, &mut LocaleTable::default(), &plan, 20);
+        let recalled = recall_objectives(&root).unwrap();
+        let labels: Vec<&str> = recalled.dprk_picks.iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(labels, ["BRIDGES_HH"]);
     }
 
     #[test]
@@ -1872,6 +2042,90 @@ mod tests {
         let recalled = recall_objectives(&root).unwrap();
         assert_eq!((recalled.nato_pct, recalled.nato_unit_pct), (40, 75));
         assert!(!recalled.nato_picks.is_empty(), "the map target comes back");
+    }
+
+    #[test]
+    fn both_sides_share_one_ten_minute_countdown() {
+        let tanks = group("Eastern Tanks", 2, vec![vehicle(3, 5000.0, 2000.0, "501")]);
+        let trucks = group("NATO Trucks", 5, vec![vehicle(6, 9000.0, 2000.0, "601")]);
+        let mut root = Il2Entity::new("Group");
+        root.index = Some(1);
+        root.children = vec![tanks, trucks];
+        let plan = ObjectivePlan {
+            groups: vec![
+                ObjectiveGroup {
+                    name: "Eastern Tanks".into(),
+                    score_for: ObjectiveSide::Nato,
+                },
+                ObjectiveGroup {
+                    name: "NATO Trucks".into(),
+                    score_for: ObjectiveSide::Dprk,
+                },
+            ],
+            clusters: Vec::new(),
+            nato_pct: 33,
+            dprk_pct: 33,
+            nato_unit_pct: 100,
+            dprk_unit_pct: 100,
+            nato_aircraft: 0,
+            dprk_aircraft: 0,
+            nato_mission: 0,
+            dprk_mission: 0,
+            flights: Vec::new(),
+        };
+        let mut locale = LocaleTable::default();
+        apply_objectives(&mut root, &mut locale, &plan, 10);
+        let objectives = root.find_by_name("Objectives").unwrap();
+        let mut ends = 0;
+        let mut onces = Vec::new();
+        objectives.for_each(&mut |e| {
+            if e.block_type == "MCU_TR_MissionEnd" {
+                ends += 1;
+            }
+            if e.name() == Some(END_ONCE) {
+                onces.push(e.index.unwrap());
+            }
+        });
+        assert_eq!(ends, 1, "one Translator Mission End");
+        assert_eq!(onces.len(), 1, "one gate");
+        // Each side's delay pulses that same gate.
+        let mut delays = 0;
+        objectives.for_each(&mut |e| {
+            if e.name() == Some("delay timer") {
+                delays += 1;
+                assert!(e.targets.contains(&onces[0]));
+            }
+        });
+        assert_eq!(delays, 2);
+        // A warning at 0 s, the countdown from 5 minutes, the end at 10.
+        let once = find_by_index(&root, onces[0]).unwrap();
+        let mut times: Vec<(u32, String)> = once
+            .targets
+            .iter()
+            .map(|id| {
+                let timer = find_by_index(&root, *id).unwrap();
+                let at: u32 = timer.property("Time").unwrap().parse().unwrap();
+                let target = find_by_index(&root, timer.targets[0]).unwrap();
+                let text = if target.block_type == "MCU_TR_MissionEnd" {
+                    "END".to_string()
+                } else {
+                    let info = &target.children[0];
+                    let lc: i32 = info.property("LCText").unwrap().parse().unwrap();
+                    locale.get(lc).unwrap().to_string()
+                };
+                (at, text)
+            })
+            .collect();
+        times.sort();
+        assert_eq!(times.first().unwrap(), &(0, "Mission ends in 10 minutes".to_string()));
+        assert_eq!(times[1], (300, "Mission ends in 5 minutes".to_string()));
+        assert!(times.contains(&(540, "Mission ends in 1 minute".to_string())));
+        assert!(times.contains(&(599, "1".to_string())));
+        assert_eq!(times.last().unwrap(), &(600, "END".to_string()));
+        // Recall still sees two objective counters, not the gate.
+        let recalled = recall_objectives(&root).unwrap();
+        assert_eq!(recalled.counter_ids.len(), 2);
+        assert!(!recalled.counter_ids.contains(&onces[0]));
     }
 
     #[test]

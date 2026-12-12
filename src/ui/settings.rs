@@ -1,10 +1,11 @@
 //! # settings.rs — Settings page
 //!
-//! The four folders the utility reads and exports to, and the harvester's
-//! options. Each folder's page lists the `.Group` files at the top of it
+//! The four folders the utility reads and exports to, the harvester's
+//! options, and whether the map draws and exports the Warden marks. Each folder's page lists the `.Group` files at the top of it
 //! (Template, Army Generator, Air Support Library) or loads them
 //! (Airfields), and Export / Generate opens its save dialog there.
-//! Settings are kept in `%APPDATA%\IL2MissionUtility\settings.ini`.
+//! Settings are kept in `%APPDATA%\IL2MissionUtility\settings.ini`. The
+//! same file keeps the page that was up (`page=`), so the app reopens there.
 //!
 //! Hooks `ui.rs` calls: `settings_page`, `settings_text`,
 //! `save_settings_now`, `load_settings`, `folder_groups`, `in_folder`.
@@ -17,7 +18,27 @@ use eframe::egui::{self, RichText};
 use crate::shell;
 use crate::theme::c;
 
-use super::{Status, dialog, group_files_in_dir};
+use super::{ActivationView, AirView, AppMode, Page, Status, dialog, group_files_in_dir};
+
+/// `page=` values in `settings.ini`, one per rail item. Activation keeps its
+/// sub-mode, since Timer, Scramble and Exclusive are different pages.
+const VIEW_KEYS: [(&str, Page); 15] = [
+    ("map", Page::Map),
+    ("airfields", Page::Airfields),
+    ("forces", Page::Forces),
+    ("template", Page::Template),
+    ("army", Page::Army),
+    ("library", Page::Library),
+    ("activation", Page::Activation),
+    ("activation-scramble", Page::Activation),
+    ("activation-exclusive", Page::Activation),
+    ("fighters", Page::Fighters),
+    ("mission", Page::Mission),
+    ("objectives", Page::Objectives),
+    ("weather", Page::Weather),
+    ("briefing", Page::Briefing),
+    ("settings", Page::Settings),
+];
 
 /// Where the settings file lives (next to the exe when `APPDATA` is unset).
 fn settings_path() -> PathBuf {
@@ -66,7 +87,7 @@ impl super::GroupGeneratorApp {
     /// Everything Settings keeps, one `key=value` line each.
     pub(super) fn settings_text(&self) -> String {
         format!(
-            "templates={}\narmy={}\nlibrary={}\nairfields={}\nmissions={}\nradius={}\nkeep_ai={}\n",
+            "templates={}\narmy={}\nlibrary={}\nairfields={}\nmissions={}\nradius={}\nkeep_ai={}\nwarden={}\n",
             self.tpl_folder.trim(),
             self.army_folder.trim(),
             self.library_folder.trim(),
@@ -74,16 +95,96 @@ impl super::GroupGeneratorApp {
             self.harvest_missions_dir.trim(),
             self.harvest_cfg.radius_m,
             self.harvest_cfg.keep_ai_planes,
+            self.warden_marks,
         )
     }
 
-    /// Read the settings file, if there is one. Unknown keys are ignored.
+    /// Read the settings file, if there is one, and open the page that was
+    /// up last time. Unknown keys are ignored.
     pub(super) fn load_settings(&mut self) {
-        let Ok(text) = std::fs::read_to_string(settings_path()) else {
-            return;
+        let text = match std::fs::read_to_string(settings_path()) {
+            Ok(text) => text,
+            Err(err) => {
+                self.settings_unreadable = err.kind() != std::io::ErrorKind::NotFound;
+                return;
+            }
         };
         self.apply_settings_text(&text);
         self.settings_saved = self.settings_text();
+        let page = text.lines().find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            (key.trim() == "page").then(|| value.trim())
+        });
+        if let Some(page) = page {
+            self.go_view_key(page);
+        }
+        self.view_saved = Some(self.view_key());
+    }
+
+    /// The page on screen as a `page=` value.
+    pub(super) fn view_key(&self) -> &'static str {
+        let page = self.page();
+        if page != Page::Activation {
+            return VIEW_KEYS
+                .iter()
+                .find(|(_, p)| *p == page)
+                .map_or("template", |(key, _)| key);
+        }
+        if self.mode == AppMode::Exclusive {
+            "activation-exclusive"
+        } else if self.air_view == AirView::Scramble {
+            "activation-scramble"
+        } else {
+            "activation"
+        }
+    }
+
+    /// Open the page a `page=` value names. An unknown value changes nothing.
+    pub(super) fn go_view_key(&mut self, key: &str) {
+        let Some(&(key, page)) = VIEW_KEYS.iter().find(|(k, _)| *k == key) else {
+            return;
+        };
+        match key {
+            "activation" => self.go_activation(ActivationView::Timer),
+            "activation-scramble" => self.go_activation(ActivationView::Scramble),
+            "activation-exclusive" => self.go_activation(ActivationView::Exclusive),
+            _ => self.go_page(page),
+        }
+    }
+
+    /// End of each frame: write the file when the page changed, so the next
+    /// launch opens on it. Quiet; only a failed write shows in the status.
+    pub(super) fn save_view(&mut self) {
+        if self.settings_unreadable {
+            return;
+        }
+        let view = self.view_key();
+        if self.view_saved == Some(view) {
+            return;
+        }
+        if let Err(err) = self.write_settings_file() {
+            self.status = Status::Error(format!("Could not save the open page: {err}"));
+        }
+    }
+
+    /// The file's text: everything Settings keeps, then the open page.
+    pub(super) fn settings_file_text(&self) -> String {
+        format!("{}page={}\n", self.settings_text(), self.view_key())
+    }
+
+    /// Write `settings.ini` (not in tests) and note what it now holds.
+    fn write_settings_file(&mut self) -> std::io::Result<PathBuf> {
+        let text = self.settings_file_text();
+        self.settings_saved = self.settings_text();
+        self.view_saved = Some(self.view_key());
+        let path = settings_path();
+        if cfg!(test) {
+            return Ok(path);
+        }
+        path.parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, text))
+            .map(|()| path)
     }
 
     pub(super) fn apply_settings_text(&mut self, text: &str) {
@@ -104,6 +205,7 @@ impl super::GroupGeneratorApp {
                     }
                 }
                 "keep_ai" => self.harvest_cfg.keep_ai_planes = value == "true",
+                "warden" => self.warden_marks = value != "false",
                 _ => {}
             }
         }
@@ -111,20 +213,18 @@ impl super::GroupGeneratorApp {
 
     /// Write the settings file now. Tests never write it.
     pub(super) fn save_settings_now(&mut self) {
-        let text = self.settings_text();
-        self.settings_saved = text.clone();
         if cfg!(test) {
+            let _ = self.write_settings_file();
             self.status = Status::Info("Settings saved.".into());
             return;
         }
-        let path = settings_path();
-        let result = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&path, text));
-        self.status = match result {
-            Ok(()) => Status::Info(format!("Settings saved to {}.", path.display())),
-            Err(err) => Status::Error(format!("Could not save {}: {err}", path.display())),
+        self.settings_unreadable = false;
+        self.status = match self.write_settings_file() {
+            Ok(path) => Status::Info(format!("Settings saved to {}.", path.display())),
+            Err(err) => Status::Error(format!(
+                "Could not save {}: {err}",
+                settings_path().display()
+            )),
         };
     }
 
@@ -208,6 +308,19 @@ impl super::GroupGeneratorApp {
         shell::hint(
             ui,
             "The harvester watches the Missions folder for a new _gen.mission and files each airfield in the Airfields folder.",
+            false,
+        );
+        ui.add_space(12.0);
+        ui.separator();
+        shell::section_title(ui, "Map", None);
+        ui.checkbox(
+            &mut self.warden_marks,
+            "Warden marks (Bullseye and Home Plate)",
+        )
+        .on_hover_text("Each side's Bullseye range rings and Home Plate outline, for Warden.");
+        shell::hint(
+            ui,
+            "Off: the map does not show them and Generate Base Map leaves them out of the file.",
             false,
         );
         ui.add_space(12.0);

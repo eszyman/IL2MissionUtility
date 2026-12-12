@@ -3828,12 +3828,26 @@ fn tasking_library_opens_in_the_center() {
     let aircraft = h.find("AIRCRAFT").rect;
     let build = h.find("BUILD FORCES").rect;
     assert!(ground.left() < aircraft.left() && aircraft.left() < build.left(), "ground, aircraft, build");
+    // The library lists the packages in its folder; the built-in packages
+    // are gone.
+    let folder = h.out("library_folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    let package = crate::airtask::build_sortie(
+        &crate::airtask::builtin_library()[0],
+        (150_000.0, 150_000.0),
+    )
+    .expect("strike package");
+    std::fs::write(folder.join("Folder Alert.Group"), serialize_group(&package)).unwrap();
+    h.app.library_folder = folder.display().to_string();
     h.tab("Air Support Library");
-    assert!(h.has("AIR SUPPORT LIBRARY"));
     assert!(h.has("MISSIONS"), "the library lists the missions it set up");
     assert!(h.has("FROM THE FOLDER"));
     assert!(h.has("Load package…"));
-    h.click("F-80C air alert");
+    for def in crate::airtask::builtin_library() {
+        assert!(!h.has(def.name), "{} is not listed", def.name);
+    }
+    assert!(!h.has("F-80C HVAR strike"), "no built-in package in the middle");
+    h.click("Folder Alert");
     assert!(
         h.app.map_missions.is_empty(),
         "a package is not placed until the mission is set"
@@ -3846,6 +3860,212 @@ fn tasking_library_opens_in_the_center() {
     assert!(h.has("Imported units"));
     assert!(h.has("Home base"));
     assert!(h.has("Set Activation Logic"));
+}
+
+#[test]
+fn library_folder_strike_package_flies_a_cap_and_can_be_removed() {
+    let mut h = Harness::new("foldercap");
+    h.app.terrain_apply = false;
+    h.app.front_aabb =
+        crate::mapclip::WorldAabb::from_corners(100_000.0, 100_000.0, 200_000.0, 200_000.0);
+    let folder = h.out("library_cap");
+    std::fs::create_dir_all(&folder).unwrap();
+    let f51 = crate::airtask::builtin_library()
+        .iter()
+        .find(|def| def.id == "f51_cas")
+        .unwrap();
+    let package = crate::airtask::build_sortie(f51, (150_000.0, 150_000.0)).expect("strike");
+    assert!(!crate::template::is_cap_group(&package), "the file is a strike package");
+    std::fs::write(folder.join("Folder F51.Group"), serialize_group(&package)).unwrap();
+    h.app.library_folder = folder.display().to_string();
+    h.tab("Air Support Library");
+    h.click("Folder F51");
+    assert!(h.app.air_draft.is_some(), "{}", h.status());
+    h.click("Fighter Sweep");
+    // Set Activation Logic and Remove sit on the mission row, right of Strike.
+    let strike = h.find("Strike").rect;
+    let set = h.find("Set Activation Logic");
+    let remove = h.find("Remove").rect;
+    assert!((set.rect.center().y - strike.center().y).abs() < 4.0, "same row");
+    assert!(set.rect.left() > strike.right() && remove.left() > set.rect.right());
+    assert!(set.disabled, "waits for a CAP point");
+    // A CAP point over friendly ground, as the map pick sets it.
+    h.app.air_draft.as_mut().unwrap().targets = vec![map::StrikeObjective {
+        label: "Friendly ground".into(),
+        class: crate::template::StrikeTargetClass::Tanks,
+        x: 120_000.0,
+        z: 150_000.0,
+        may_not_spawn: false,
+    }];
+    h.settle();
+    assert!(h.has("CAP point"), "the picked point is listed");
+    assert!(h.has("Friendly ground · 120.0, 150.0 km"), "{:?}", h.labels());
+    h.click("Set Activation Logic");
+    assert_eq!(h.app.map_missions.len(), 1, "{}", h.status());
+    let mission = &h.app.map_missions[0];
+    assert!(crate::template::is_cap_group(&mission.root), "built as a CAP");
+    assert!(mission.air_path.is_none(), "the strike file's text is not used");
+    let mut planes = 0;
+    mission.root.for_each(&mut |e| {
+        if e.block_type == "Plane" {
+            planes += 1;
+        }
+    });
+    assert_eq!(planes, 4, "the file's four F-51Ds fly the CAP");
+    // Open it again in the library; Remove takes it off the map, Ctrl Z brings it back.
+    h.tab("Air Support Library");
+    let title = format!("1 · {}", h.app.map_missions[0].name);
+    let card = h.find(&title).rect;
+    h.click_at(card.center());
+    assert_eq!(h.app.air_draft.as_ref().and_then(|d| d.editing), Some(0));
+    h.click("Remove");
+    assert!(h.app.map_missions.is_empty(), "{}", h.status());
+    assert!(h.app.air_draft.is_none());
+    h.key_with(Key::Z, CTRL);
+    assert_eq!(h.app.map_missions.len(), 1, "Ctrl Z brings the mission back");
+}
+
+/// Two NATO CAPs from a folder strike package, set up through the library.
+fn two_folder_caps(h: &mut Harness) {
+    h.app.terrain_apply = false;
+    h.app.front_aabb =
+        crate::mapclip::WorldAabb::from_corners(100_000.0, 100_000.0, 200_000.0, 200_000.0);
+    let folder = h.out("library_caps");
+    std::fs::create_dir_all(&folder).unwrap();
+    let f51 = crate::airtask::builtin_library()
+        .iter()
+        .find(|def| def.id == "f51_cas")
+        .unwrap();
+    let package = crate::airtask::build_sortie(f51, (150_000.0, 150_000.0)).expect("strike");
+    std::fs::write(folder.join("Folder F51.Group"), serialize_group(&package)).unwrap();
+    h.app.library_folder = folder.display().to_string();
+    for z in [140_000.0, 160_000.0] {
+        h.tab("Air Support Library");
+        h.click("Folder F51");
+        h.click("Fighter Sweep");
+        h.app.air_draft.as_mut().unwrap().targets = vec![map::StrikeObjective {
+            label: "Friendly ground".into(),
+            class: crate::template::StrikeTargetClass::Tanks,
+            x: 120_000.0,
+            z,
+            may_not_spawn: false,
+        }];
+        h.settle();
+        h.click("Set Activation Logic");
+    }
+    assert_eq!(h.app.map_missions.len(), 2, "{}", h.status());
+}
+
+#[test]
+fn a_cap_home_change_sticks_when_you_click_off_the_mission() {
+    let mut h = Harness::new("caphome");
+    two_folder_caps(&mut h);
+    // Rear of the area: NATO's south-east corner.
+    let wp5 = crate::template::waypoint_xz(&h.app.map_missions[0].root, 5).unwrap();
+    assert_eq!(wp5, (100_000.0, 200_000.0), "NATO RTB starts at the south-east corner");
+    h.tab("Air Support Library");
+    let title = format!("1 · {}", h.app.map_missions[0].name);
+    let card = h.find(&title).rect;
+    h.click_at(card.center());
+    assert_eq!(h.app.air_draft.as_ref().and_then(|d| d.editing), Some(0));
+    assert_eq!(h.app.air_draft.as_ref().unwrap().home, map::PackageHome::Rear);
+    h.app
+        .set_package_home(map::PackageHome::Point { x: 130_000.0, z: 120_000.0 });
+    // Click off: the other mission, then another page. No Set Activation Logic.
+    let other = format!("2 · {}", h.app.map_missions[1].name);
+    let card = h.find(&other).rect;
+    h.click_at(card.center());
+    h.tab("Forces");
+    let wp5 = crate::template::waypoint_xz(&h.app.map_missions[0].root, 5).unwrap();
+    assert_eq!(wp5, (130_000.0, 120_000.0), "the RTB point kept the change");
+    // Reopened, the home is the picked point again.
+    h.tab("Air Support Library");
+    let card = h.find(&title).rect;
+    h.click_at(card.center());
+    assert_eq!(
+        h.app.air_draft.as_ref().unwrap().home,
+        map::PackageHome::Point { x: 130_000.0, z: 120_000.0 }
+    );
+    h.key_with(Key::Z, CTRL);
+    let wp5 = crate::template::waypoint_xz(&h.app.map_missions[0].root, 5).unwrap();
+    assert_eq!(wp5, (100_000.0, 200_000.0), "Ctrl Z puts the RTB point back");
+}
+
+#[test]
+fn clicking_a_timeline_bar_selects_its_mission() {
+    let mut h = Harness::new("timelinepick");
+    two_folder_caps(&mut h);
+    h.tab("Activation");
+    h.app.air_selected = Some(0);
+    h.settle();
+    let title = h.find("TIMELINE").rect;
+    // Rows are 14 px apart, 4 px under the top of the timeline.
+    let mut picked = None;
+    for dy in 0..30 {
+        let y = title.bottom() + dy as f32;
+        h.click_at(Pos2::new(title.left() + 60.0, y + 14.0));
+        if h.app.air_selected == Some(1) {
+            picked = Some(y);
+            break;
+        }
+    }
+    assert!(picked.is_some(), "a click on the second bar selects mission 2");
+}
+
+#[test]
+fn activation_shows_one_launch_chance_and_real_preference_odds() {
+    let mut h = Harness::new("prefodds");
+    two_folder_caps(&mut h);
+    // An older file: 20% skip and 80% launch is 64% overall.
+    h.app.air_options.quiet_pct = 20;
+    h.app.air_options.zone_chance_pct = 80;
+    h.tab("Activation");
+    h.app.air_selected = Some(0);
+    h.settle();
+    assert!(h.has("Overall launch chance, percent"));
+    assert!(!h.has("Skip a turn, percent") && !h.has("Launch chance, percent"));
+    assert!(h.has("Preference") && !h.has("Draw chance"));
+    assert_eq!(overall_launch_pct(&h.app.air_options), 64);
+    // One firing each, Even: both marks sit at minute 0, so they share it.
+    assert!(
+        h.has("Its mark shares a minute with other missions. Only one flies at a shared mark: this one 50% of the time."),
+        "{:?}",
+        h.labels()
+    );
+    h.app.map_missions[0].air_weight = 10;
+    h.settle();
+    assert!(h.has(
+        "Its mark shares a minute with other missions. Only one flies at a shared mark: this one 67% of the time."
+    ));
+    // Out of the mission, the other one has its mark to itself.
+    h.app.map_missions[1].air_enabled = false;
+    h.settle();
+    assert!(
+        h.has("Its mark does not share a minute with another mission, so it never has to be picked. Preference changes nothing for it."),
+        "{:?}",
+        h.labels()
+    );
+    assert!(!h.has("1 in 5"));
+}
+
+#[test]
+fn remove_closes_a_package_that_is_not_placed() {
+    let mut h = Harness::new("closepackage");
+    let folder = h.out("library_close");
+    std::fs::create_dir_all(&folder).unwrap();
+    let package = crate::airtask::build_sortie(
+        &crate::airtask::builtin_library()[1],
+        (150_000.0, 150_000.0),
+    )
+    .expect("strike");
+    std::fs::write(folder.join("Folder Strike.Group"), serialize_group(&package)).unwrap();
+    h.app.library_folder = folder.display().to_string();
+    h.tab("Air Support Library");
+    h.click("Folder Strike");
+    assert!(h.app.air_draft.is_some());
+    h.click("Remove");
+    assert!(h.app.air_draft.is_none());
+    assert!(h.status().contains("not placed"), "{}", h.status());
 }
 
 #[test]
@@ -4772,6 +4992,52 @@ fn in_airbase_list(node: &Node) -> bool {
 }
 
 // ── Mission Tasking sections and Send to ──────────────────────────────────
+
+/// The app reopens on the page that was up when it closed: each page
+/// change is written as `page=` with the settings, and reading that value
+/// back opens the same page (Activation keeps its sub-mode). Reset all
+/// stays on the page.
+#[test]
+fn the_app_reopens_on_the_last_page() {
+    let mut h = Harness::new("lastpage");
+    assert_eq!(h.app.view_key(), "template", "first launch");
+    assert_eq!(h.app.view_saved, Some("template"), "written after the first frame");
+    let mut keys = Vec::new();
+    for (page, label, _) in NAV {
+        h.tab(label);
+        let key = h.app.view_key();
+        assert_eq!(h.app.view_saved, Some(key), "{label} saved on the change");
+        assert!(h.app.settings_file_text().ends_with(&format!("page={key}\n")));
+        keys.push((key, page));
+    }
+    h.tab("Activation");
+    h.click("Scramble");
+    keys.push((h.app.view_key(), Page::Activation));
+    h.tab("Exclusive");
+    keys.push((h.app.view_key(), Page::Activation));
+    assert_eq!(h.app.view_key(), "activation-exclusive");
+    for (key, page) in keys {
+        let mut fresh = Harness::new("lastpage_reopen");
+        fresh.app.go_view_key(key);
+        fresh.settle();
+        assert!(fresh.app.page() == page, "{key}");
+        assert_eq!(fresh.app.view_key(), key);
+    }
+    let mut fresh = Harness::new("lastpage_unknown");
+    fresh.app.go_view_key("no such page");
+    assert_eq!(fresh.app.view_key(), "template", "unknown value keeps Template");
+
+    h.tab("Weather");
+    h.click("Reset all");
+    let clear = h
+        .all("Clear")
+        .into_iter()
+        .max_by(|a, b| a.rect.top().total_cmp(&b.rect.top()))
+        .expect("confirm Clear");
+    h.click_at(clear.rect.center());
+    assert!(h.app.page() == Page::Weather, "Reset all stays on the page");
+    assert_eq!(h.app.view_saved, Some("weather"));
+}
 
 #[test]
 fn rail_tree_opens_every_page() {
@@ -5715,4 +5981,293 @@ fn map_eraser_and_palette_clears_undo() {
     let redo = h.find("Redo: Cleared the front").rect;
     let undo = h.find("Undo: Erased an objective").rect;
     assert!(clear.bottom() <= redo.top().min(undo.top()), "{clear:?} runs into {redo:?}");
+}
+
+/// Layers › Show Bullseye off hides both Bullseyes on the map (they cannot be
+/// grabbed), keeps the Home Plates, and still exports every mark.
+#[test]
+fn map_layers_can_hide_the_bullseye() {
+    use crate::warden::Kind;
+    let mut h = Harness::new("hidebull");
+    h.app.terrain_apply = false;
+    let template = PathBuf::from(&h.app.map_template_dir);
+    std::fs::create_dir_all(&template).unwrap();
+    std::fs::create_dir_all(&h.app.harvest_db_dir).unwrap();
+    std::fs::write(
+        template.join("landscape_Korea_Cities.Group"),
+        tiny_named_group("CitiesProvision"),
+    )
+    .unwrap();
+    h.app.front_aabb =
+        crate::mapclip::WorldAabb::from_corners(40_000.0, 250_000.0, 120_000.0, 330_000.0);
+    h.app.custom_front_xz = vec![(100_000.0, 0.0), (100_000.0, 499_200.0)];
+    h.tab("Map");
+    h.wait_for_map();
+    h.settle();
+    let map = h.find("Korea map").rect;
+    let centre = h.app.map_screen_pos(map, 80_000.0, 290_000.0);
+    assert_eq!(
+        h.app.hit_warden(map, centre + Vec2::new(4.0, 0.0)).map(|m| m.kind),
+        Some(Kind::Bullseye)
+    );
+
+    h.click("Layers");
+    h.settle();
+    h.click("Show Bullseye");
+    h.settle();
+    assert!(!h.app.bullseye_shown);
+    assert_eq!(h.app.hit_warden(map, centre + Vec2::new(4.0, 0.0)), None);
+    // A Home Plate is still on the map and can still be grabbed.
+    let spots = h.app.warden_spots();
+    let (home, (hx, hz)) = spots[3];
+    assert_eq!(home.kind, Kind::HomePlate);
+    let at = h.app.map_screen_pos(map, hx, hz);
+    assert_eq!(h.app.hit_warden(map, at), Some(home));
+
+    let out = h.out("hidebull.Group");
+    dialog::answer(vec![out.clone()]);
+    h.click("Generate Base Map");
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert!(text.contains("NATO Bullseye") && text.contains("DPRK Bullseye"));
+}
+
+/// Settings › Map › Warden marks off: the map neither draws nor grabs them,
+/// Generate Base Map leaves the Warden group out, and the choice is kept.
+#[test]
+fn settings_can_leave_the_warden_marks_out() {
+    let mut h = Harness::new("wardenoff");
+    h.app.terrain_apply = false;
+    let template = PathBuf::from(&h.app.map_template_dir);
+    std::fs::create_dir_all(&template).unwrap();
+    std::fs::create_dir_all(&h.app.harvest_db_dir).unwrap();
+    std::fs::write(
+        template.join("landscape_Korea_Cities.Group"),
+        tiny_named_group("CitiesProvision"),
+    )
+    .unwrap();
+    h.app.front_aabb =
+        crate::mapclip::WorldAabb::from_corners(40_000.0, 250_000.0, 120_000.0, 330_000.0);
+    h.app.custom_front_xz = vec![(100_000.0, 0.0), (100_000.0, 499_200.0)];
+    assert!(h.app.warden_marks, "on by default");
+    assert!(h.app.settings_text().contains("warden=true"));
+
+    h.tab("Settings");
+    h.click("Warden marks (Bullseye and Home Plate)");
+    h.settle();
+    assert!(!h.app.warden_marks);
+    assert!(h.app.settings_text().contains("warden=false"));
+    assert_eq!(h.app.settings_saved, h.app.settings_text(), "saved at once");
+
+    h.tab("Map");
+    h.wait_for_map();
+    h.settle();
+    let map = h.find("Korea map").rect;
+    let centre = h.app.map_screen_pos(map, 80_000.0, 290_000.0);
+    assert_eq!(h.app.hit_warden(map, centre), None, "nothing to grab");
+
+    let out = h.out("wardenoff.Group");
+    dialog::answer(vec![out.clone()]);
+    h.click("Generate Base Map");
+    let text = std::fs::read_to_string(&out).unwrap();
+    let root = crate::parser::parse_group_file(&text).unwrap();
+    assert!(root.find_by_name("Warden").is_none(), "no Warden group");
+    assert!(!text.contains("NATO Bullseye"));
+
+    // Back on: the marks are grabbable again, and the file keeps the choice.
+    h.app.apply_settings_text("warden=true\n");
+    assert!(h.app.warden_marks);
+    h.settle();
+    assert!(h.app.hit_warden(map, centre + Vec2::new(4.0, 0.0)).is_some());
+    h.app.apply_settings_text("warden=false\n");
+    assert!(!h.app.warden_marks);
+}
+
+/// Warden icons: Bullseye at the AO centre and Home Plate on each side's
+/// longest runway when the AO is set; any icon drags (one undo step), a new
+/// AO lays them out again, and the base map writes the drawn marks (Bullseye
+/// range rings, Home Plate outline), each for its own coalition, that load
+/// back where they were.
+#[test]
+fn map_warden_icons_follow_the_ao_drag_and_export() {
+    use crate::warden::{HomeSource, Kind, MARKS};
+    let mut h = Harness::new("warden");
+    h.app.terrain_apply = false;
+    let template = PathBuf::from(&h.app.map_template_dir);
+    let db = PathBuf::from(&h.app.harvest_db_dir);
+    std::fs::create_dir_all(&template).unwrap();
+    std::fs::create_dir_all(&db).unwrap();
+    std::fs::write(
+        template.join("landscape_Korea_Cities.Group"),
+        tiny_named_group("CitiesProvision"),
+    )
+    .unwrap();
+    // Suwon (K-13, 601) sits at about X 70.9 km, Z 288.6 km: NATO side of a
+    // front at X 100 km.
+    std::fs::copy(
+        repo("assets/airfields/K-13_Suwon_AF_601.Group"),
+        db.join("K-13_Suwon_AF_601.Group"),
+    )
+    .unwrap();
+    let ao = crate::mapclip::WorldAabb::from_corners(40_000.0, 250_000.0, 120_000.0, 330_000.0);
+    h.app.front_aabb = ao;
+    h.app.custom_front_xz = vec![(100_000.0, 0.0), (100_000.0, 499_200.0)];
+    h.tab("Map");
+    h.wait_for_map();
+    h.settle();
+
+    let spots = h.app.warden_spots();
+    let at = |mark: crate::warden::Mark| spots.iter().find(|(m, _)| *m == mark).unwrap().1;
+    let (dprk_bull, dprk_home, nato_bull, nato_home) = (MARKS[0], MARKS[1], MARKS[2], MARKS[3]);
+    assert_eq!(at(dprk_bull), (80_000.0, 290_000.0), "AO centre");
+    assert_eq!(at(nato_bull), (80_000.0, 290_000.0), "AO centre");
+    let home = at(nato_home);
+    assert!(
+        (home.0 - 70_869.0).hypot(home.1 - 288_613.0) < 2_000.0,
+        "NATO Home Plate on Suwon's runway: {home:?}"
+    );
+    assert!(matches!(
+        h.app.warden_auto.as_ref().unwrap().1.home_source(true),
+        HomeSource::Field(_, len) if *len > 2_000.0
+    ));
+    assert_eq!(
+        at(dprk_home),
+        (120_000.0, 290_000.0),
+        "no DPRK field: north edge"
+    );
+
+    // The two Bullseyes share the centre: the right half grabs NATO's.
+    let map = h.find("Korea map").rect;
+    let centre = h.app.map_screen_pos(map, 80_000.0, 290_000.0);
+    h.drag(centre + Vec2::new(4.0, 0.0), centre + Vec2::new(40.0, 30.0));
+    let spots = h.app.warden_spots();
+    let moved = spots[2].1;
+    assert_eq!(spots[2].0.kind, Kind::Bullseye);
+    assert!(moved != (80_000.0, 290_000.0), "NATO Bullseye moved");
+    assert_eq!(spots[0].1, (80_000.0, 290_000.0), "DPRK Bullseye stayed");
+    assert_eq!(
+        h.app.front_aabb, ao,
+        "dragging an icon does not redraw the AO"
+    );
+    assert_eq!(h.app.undo_label().as_deref(), Some("Moved a Warden icon"));
+    h.key_with(Key::Z, CTRL);
+    assert_eq!(
+        h.app.warden_spots()[2].1,
+        (80_000.0, 290_000.0),
+        "Ctrl Z puts it back"
+    );
+    h.key_with(Key::Y, CTRL);
+    assert_eq!(h.app.warden_spots()[2].1, moved, "Ctrl Y moves it again");
+
+    // Export, then load back: the moved icon stays where it was put.
+    let out = h.out("warden.Group");
+    dialog::answer(vec![out.clone()]);
+    h.click("Generate Base Map");
+    let text = std::fs::read_to_string(&out).unwrap();
+    let root = crate::parser::parse_group_file(&text).unwrap();
+    let group = root.find_by_name("Warden").expect("Warden group");
+    for mark in MARKS {
+        let sub = group.find_by_name(&mark.group_name()).expect("subgroup");
+        let icons: Vec<_> = sub
+            .children
+            .iter()
+            .filter(|c| c.block_type == "MCU_Icon")
+            .collect();
+        // Bullseye: centre cross (3 + 2 corners) and the range rings;
+        // Home Plate: one five-corner outline.
+        let expect = match mark.kind {
+            Kind::Bullseye => 5 + mark.rings().len() * crate::warden::RING_SIDES,
+            Kind::HomePlate => 5,
+        };
+        assert_eq!(icons.len(), expect, "{}", mark.group_name());
+        assert!(
+            icons
+                .iter()
+                .all(|i| i.property("Coalitions") == Some(mark.coalitions())
+                    && i.property("IconId") == Some("0")),
+            "{}",
+            mark.group_name()
+        );
+        let line = match mark.kind {
+            Kind::Bullseye => crate::warden::BULLSEYE_LINE,
+            Kind::HomePlate => crate::warden::HOME_PLATE_LINE,
+        };
+        assert!(icons.iter().any(|i| i.property("LineType") == Some(line)));
+    }
+    let eng =
+        crate::locale::decode_locale_bytes(&std::fs::read(out.with_extension("eng")).unwrap())
+            .unwrap();
+    for text in ["Bullseye", "Home Plate", "10 nm", "40 nm", "15 km", "75 km"] {
+        assert!(eng.contains(text), "{text} missing from {eng}");
+    }
+
+    dialog::answer(vec![out]);
+    h.click("Load base map…");
+    h.settle();
+    let back = h.app.warden_spots()[2].1;
+    assert!(
+        (back.0 - moved.0).abs() < 0.01 && (back.1 - moved.1).abs() < 0.01,
+        "{back:?} vs {moved:?}"
+    );
+
+    // A new AO lays all four out again.
+    h.click("Reset AO");
+    h.settle();
+    let full = crate::mapclip::WorldAabb::full_map();
+    let centre = (
+        (full.x_min + full.x_max) * 0.5,
+        (full.z_min + full.z_max) * 0.5,
+    );
+    assert_eq!(h.app.warden_spots()[2].1, centre);
+}
+
+
+/// Loading a mission replaces the airfield setup of the one before it: the
+/// old air starts leave the bank and airbases lose the aircraft, scramble
+/// and side they had.
+#[test]
+fn loading_a_mission_clears_the_previous_airfield_setup() {
+    let mut h = Harness::new("load_clears_airfields");
+    h.app.harvest_db_dir = repo("assets/airfields").display().to_string();
+    h.app.front_aabb =
+        crate::mapclip::WorldAabb::from_corners(100_000.0, 250_000.0, 160_000.0, 300_000.0);
+    let place = |name: &str, nato: bool, x: f64| crate::airstart::PlacedAirStart {
+        field: crate::airstart::default_field(name, nato),
+        x,
+        z: 270_000.0,
+    };
+    h.app.placed_air_starts = vec![place("Old CAP", false, 120_000.0)];
+    h.app.air_starts = vec![h.app.placed_air_starts[0].field.clone()];
+    let old = h.app.build_base_map().expect("old base map");
+    h.app.placed_air_starts = vec![place("New CAP", true, 130_000.0)];
+    h.app.air_starts = vec![h.app.placed_air_starts[0].field.clone()];
+    let new = h.app.build_base_map().expect("new base map");
+
+    let file = h.out("Old.Group");
+    h.app
+        .install_base_map(crate::parser::parse_group_file(&old.text).unwrap(), &file)
+        .expect("load old");
+    assert!(!h.app.airbases.is_empty(), "the database was scanned");
+    h.app.airbases[0].planes = vec![crate::airstart::default_plane("f51d")];
+    h.app.airbases[0].side_override = Some(!h.app.airbases[0].nato);
+    h.app.airbases[0].scramble.enabled = true;
+    let mut by_hand = h.app.airbases[0].clone();
+    by_hand.from_folder = false;
+    by_hand.path = h.out("By hand.Group");
+    h.app.airbases.push(by_hand);
+
+    h.app
+        .install_base_map(crate::parser::parse_group_file(&new.text).unwrap(), &h.out("New.Group"))
+        .expect("load new");
+    let names = |list: &[crate::airstart::AirStartField]| {
+        list.iter().map(|f| f.name.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(names(&h.app.air_starts), ["New CAP"]);
+    let placed: Vec<_> = h.app.placed_air_starts.iter().map(|p| p.field.clone()).collect();
+    assert_eq!(names(&placed), ["New CAP"]);
+    let slot = &h.app.airbases[0];
+    assert!(slot.planes.is_empty() && slot.side_override.is_none() && !slot.scramble.enabled);
+    assert!(h.app.airbases.iter().all(|slot| slot.from_folder), "hand-loaded airbase gone");
+    let again = h.app.build_base_map().expect("again");
+    assert!(again.text.contains("\"New CAP\""));
+    assert!(!again.text.contains("Old CAP"));
 }

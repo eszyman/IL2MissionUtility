@@ -60,10 +60,17 @@ without a file through a per-process temp "Session library"
 
 ### `ui/settings.rs` — Settings page
 The four folders (Templates, Army Generator, Air Support Library,
-Airfields) and the harvester options, saved to
+Airfields), the harvester options and Map › Warden marks (`warden_marks`,
+key `warden`; off = `draw_warden` / `hit_warden` / `stamp_warden` skip the
+marks), saved to
 `%APPDATA%\IL2MissionUtility\settings.ini`. `folder_groups` lists a
 folder's top-level `.Group` files (cached a few seconds) for the page lists;
-`in_folder` points a file dialog at a folder. **Settings.**
+`in_folder` points a file dialog at a folder. The same file keeps the open
+page as `page=` (`view_key` / `go_view_key`, `VIEW_KEYS`; Activation keeps
+Timer / Scramble / Exclusive): `save_view` (end of every frame) writes the
+file when the page changed, `load_settings` reopens it, and a file that
+exists but could not be read is never written over by a page change
+(`settings_unreadable`). Reset all stays on the page. **Settings.**
 
 ### `ui/builder.rs` — Template Builder tab
 The Template page: sub-modes Formation (models, formation view, settings)
@@ -286,7 +293,10 @@ other country's copy is left on disk. `guess_nato` reads an `Airfield`
 Country, then a `_601` / `_502` / `_503` file suffix.
 A base map places landscape groups from the template folder. It places an
 airfield only when that airfield is on the Airfield tab list, inside the
-area. Reference groups loaded with a base map do not add a second airfield.
+area. Reference groups loaded with a base map do not add a second airfield,
+and `without_duplicates` takes out scenery a provision or earlier reference
+group already places (same model within 5 m, with its entity), so a
+landscape copy carried in a file is not written or hooked twice.
 Each placed airfield, whatever its country, is moved to the hold-short on its own
 taxi graph (`place_ramp_start`: `fakefield_rnwspawn` model and script, nose
 toward the strip). A field with no taxi graph, or without two runway ends,
@@ -323,7 +333,7 @@ chosen `StartType` and `SnapTo`. An air start always passes `StartType` 0,
 out of a base map (position, facing, aircraft) and, separately, the aircraft
 lists on defined airfields (taxi graph or runway-spawn model). Map load
 skips an air-start group so it is not treated as a ground unit, places the
-fakefields, and adds both lists to the Airfield tab. On that tab the air
+fakefields, and adds both lists to the Airfield tab (`adopt_imported_air` replaces the bank and clears every airbase's aircraft, scramble and side first, so nothing from the previous mission stays). On that tab the air
 starts are listed with the airbases; selecting one edits it in the center.
 A base map writes them into `Airfields` under DPRK or NATO. **Single player start:** `AirStartPlane::single_player` marks one list entry; `player_blocks` writes one extra standalone `Plane` + `MCU_TR_Entity` (`AILevel` 0, entity `Enabled` 1, name `Single player start`), in the air on an air start (`append_field`, only the first field in `combined_group`) and at the field-spawn spot on an airbase (`add_player_on_field`, StartType 1 running / 2 parking, from `airfields_for_export`). `strip_player` removes standalone `AILevel` 0 planes (never airfield list entries); `read_mission` ticks the matching entry and strips the plane from imported field groups. The UI keeps one per mission (`claim_single_player` in `ui/airfield.rs`); `stamp_air_starts` skips an air start's player when an airbase in play has one. **Airfield mode, Map mode, harvest.rs.**
 
@@ -419,6 +429,39 @@ by `##` heading (`section_for`), and opens a decorated native viewport
 (`show_window`) with a topic combo. `HelpTopic` covers every mode plus
 Language / Import / Troubleshooting. Does not touch the AST.
 **All modes.**
+
+### `warden.rs` — Warden Bullseye / Home Plate icons
+Four drawn marks that Warden reads: a Bullseye and a Home Plate per side, each
+made of linked `MCU_Icon`s (`IconId` 0) with `Coalitions` of its own side only
+(`Mark::coalitions`: DPRK `[1]`, NATO `[2]`), text through the sidecars.
+Bullseye = range rings (`ring`, `RING_SIDES` corners, `BULLSEYE_LINE` 19 =
+Position type 6; `Mark::rings`: `NATO_RINGS` 10–40 nm, `DPRK_RINGS` 15–75 km)
+with the range on each ring's north corner, plus a centre cross
+(`CROSS_HALF_M`) whose middle point carries "Bullseye". Home Plate = closed
+five-corner outline (`home_plate`, point south, `HOME_PLATE_WIDTH_M`,
+`HOME_PLATE_LINE` 22 = Position type 9), name on its first corner, corners
+averaging to the runway point. Only labelled icons carry an LC id (the game
+draws text at the icon). Exported colours: Bullseye `BULLSEYE_RGB` (100, 90,
+80) for both sides, Home Plate the side colour; the map page keeps side
+colours. Layers › Show Bullseye (`bullseye_shown`, view only) hides and
+un-grabs both Bullseyes on the map. `Writer::chain` writes one polyline.
+`auto_layout(ao, fields)` puts both Bullseyes at the AO centre and each Home
+Plate at the midpoint of the side's longest runway (`RunwayField`), or on the
+side's AO edge (DPRK north = `x_max`, NATO south = `x_min`) when it has none.
+`longest_runway` reads a harvested field's `MCU_TR_TaxiGraph` (nodes under
+`Shape`; thresholds are `Runway = 0` + `RunwayEnd = 0`, paired through linked
+runway nodes). `WardenPins` holds the user's drags for the AO they were made on;
+a pin on another AO is ignored, so a new AO lays everything out again.
+`apply_warden` writes the top-level `Warden` group (one subgroup per icon,
+e.g. `DPRK Bullseye`); `recall_warden` reads it back (`mark_centre`: average
+of the ring or outline corners; an older one-icon subgroup gives that icon). `Warden` is in
+`frontlines::MAP_LAYER_NAMES`. In `ui/map.rs`: `refresh_warden` (cached by AO,
+airbase side stamp and airbase list, run from `map_page`), `warden_spots`,
+`hit_warden` (stacked Bullseyes: left half DPRK, right half NATO; grabbed at the
+press origin), `draw_warden` (+ `draw_warden_rings`: the rings to scale),
+`warden_section` (Period tab), `stamp_warden`
+(from `build_base_map`, after recce text). Pins are part of `MapForces` /
+`MapParts` (`warden`), so drags undo. **Map.**
 
 ### `locale.rs` — translation sidecars
 MCU_Icon / MCU_TR_Subtitle store numeric LC indexes; the strings live
@@ -794,6 +837,8 @@ leads follow the Layout from home). Library packages set `waypoint_speed` from
 validates the cleanup graph).**
 
 ### `airtask.rs` — Air Tasking and the built-in Air Support Library
+(Since 2026-12-11 the library page lists only the folder packages; the
+built-in list is kept for tests and generator code, not shown in the UI.)
 `builtin_library` (`SortieDef`: aircraft, side, `ships` per flight,
 `boxes` flights) and `build_sortie` / `build_cap` build each package with
 the current template. `boxes > 1` goes through `build_box_raid`: one lead
