@@ -70,7 +70,22 @@ page as `page=` (`view_key` / `go_view_key`, `VIEW_KEYS`; Activation keeps
 Timer / Scramble / Exclusive): `save_view` (end of every frame) writes the
 file when the page changed, `load_settings` reopens it, and a file that
 exists but could not be read is never written over by a page change
-(`settings_unreadable`). Reset all stays on the page. **Settings.**
+(`settings_unreadable`). Reset all stays on the page. `version_section`
+shows `release::ReleaseCheck` (this copy vs the latest GitHub release),
+the release link and Check again. **Settings.**
+
+### `release.rs` — latest GitHub release (same check as Callsign)
+`ReleaseCheck` (`GroupGeneratorApp::release`, kept through Reset all):
+`start` GETs `api.github.com/repos/eszyman/il2missionutility/releases/latest`
+on a worker (8 s timeout, reqwest blocking + rustls) and repaints when the
+answer is in; `run()` starts it once, Settings › Version › Check again
+starts it again. `compare_versions` reads `CARGO_PKG_VERSION` and the tag by
+their numbers (`v1.0-Beta` = 1.0.0; text after `-`/`+` ignored). `newer()`
+feeds the rail's **Newer release: <tag> ›** link (`shell::nav_tree`'s
+`newer`), which opens Settings like the **Version x.y.z** line above Reset
+all. Nothing is downloaded or replaced. Never reaches the network under
+`cfg(test)`; `set_for_test` sets an answer. Bump `version` in `Cargo.toml`
+before tagging a release. **Rail, Settings.**
 
 ### `ui/builder.rs` — Template Builder tab
 The Template page: sub-modes Formation (models, formation view, settings)
@@ -560,6 +575,25 @@ to restore an already-exported column (including a curved road).
 (used by `chokepoint`).
 Unit-tested against `TemplateExamples/` fixtures. **Map mode, Army Generator.**
 
+### `marks.rs` — random flight names (2026-12-14)
+Runs on the finished base map in `ui/map.rs` `build_base_map`, after the
+Warden stamp, just before serialising. `repair_repeated_slots` (always):
+any flight with a repeated NumberInFormation is numbered 0, 1, 2 … in file
+order, generated names following (lead's colour, its flight digit).
+`shuffle_flight_marks(root, seed)` (when `random_marks`, Settings › Map,
+saved as `random_marks=` in settings.ini, default on): a flight is a lead
+Plane plus the Planes whose entity targets the lead's entity
+(`collect_flights`); only flights whose every plane has a generated name
+(`<Red|Blue|Yellow|Green|White|Black> <n>`) and CoopStart 0 are touched.
+Each draws a colour and flight digit 1–9 (SplitMix64 `Mix`) so that no
+(colour, number) repeats in the file, preferring a colour+digit no other
+flight has; number = digit × 10 + slot + 1; Name, TCode and TCodeColor are
+rewritten (`aircraft::encode_tcode`, `encode_tcode_color`). Callsign is
+left alone. Seed: `marks_seed` or the clock (`placement_seed`); the UI test
+harness pins `marks_seed = Some(1)` so two builds match. Only the written
+file changes: the app's own sortie roots keep their names (map aim labels
+read those). Tests in `marks.rs` (5) and UI `settings_keep_random_flight_names`.
+
 ### `mapshipping.rs` — ship placement
 `place_ships` parks ship groups on coalition water inside the AO
 (leftovers go to the nearest friendly water outside the box).
@@ -836,6 +870,20 @@ leads follow the Layout from home). Library packages set `waypoint_speed` from
 **Template mode. Consumed by Exclusive (bombers.rs `inspect_plan`
 validates the cleanup graph).**
 
+**Flight numbers (2026-12-14).** `renumber_flights` sets each lead (or any seat
+that others follow) to 0 and its followers to 1, 2, 3 … in seat order.
+`generate_template` runs it first (name, TCode and NumberInFormation come
+from `number_in_formation` in `apply_plane_marks`, while `seat_place_offset`
+places by seat index, so the two now agree). The builder calls it after
+Follows, Duplicate and Remove. `load_template` calls it only when
+`flights_repeat_a_slot` (a file written with a repeated slot did not fit its
+own Combat Box and loaded as Non-standard placement). Fixture
+`TemplateExamples/BomberMissions/B29_RepeatedSlot.Group` (Erik's
+B29_VirginGroup: 16th B-29 a second "Red 19" in slot 8). Tests
+`a_repeated_slot_in_a_sixteen_ship_box_is_renumbered`,
+`a_file_with_a_repeated_slot_loads_as_its_combat_box`,
+`renumbering_follows_seat_order_for_each_lead`.
+
 ### `airtask.rs` — Air Tasking and the built-in Air Support Library
 (Since 2026-12-11 the library page lists only the folder packages; the
 built-in list is kept for tests and generator code, not shown in the UI.)
@@ -856,6 +904,31 @@ every box IP clears 10 km. Home (WP 2) and bomb run are shared.
 Fighter Sweep button and makes `build_cap` refuse. Library entry
 **B-29 heavy raid** (`b29_raid`): 4 × 16 Simple B-29, USA 601, skill 2.
 Tests `b29_raid_*`, `placing_the_b29_raid_moves_every_box_route`.
+
+**Timer launches (2026-12-14).** `AirTaskInput::start_min` (map:
+`PlacedMission::air_start_min`, default `DEFAULT_START_MIN` = 1) replaces
+the first wait for that sortie (`sortie_marks_from`, `starting_at`).
+`link_timer_only` runs every sortie's marks through `stagger_marks` before
+it builds copies: marks in time order (ties in sortie order), any mark
+within `LAUNCH_GAP_S` (30 s) of the previous one moves to previous + 30 s,
+so no two flights spawn together and `mark_buckets` never sees a shared
+mark on a timer (no `Draw`; `wire_draw` now only runs if the gap is 0).
+The UI uses the same staggered marks (`ui::timer_schedules`, timeline,
+`start_note`). Each `Plan N Start` carries `Desc "start=N"`;
+`recall_sortie_start` reads it back on load (older files: the first wait).
+`AirOptions::default().first_delay_min` is 1. **Reload hygiene:**
+`detach_from_pack` (called in `install_base_map` for every sortie taken
+out of an Air Tasking pack, with `objectives::strip_counter_events`) drops
+Targets / Objects / OnEvents that point into the rest of the pack, or at a
+non-MCU block in the sortie. Before this, a reloaded sortie kept its links
+into the old logic; after the next Generate those Indexes belonged to
+something else (TheNightShift: the B-29 end timer fired the F-86's MISSION
+END and targeted Plane Red 13; every B-29's OnKilled activated the F-86's
+Zone Out ReActivate). Tests `stagger_pushes_only_marks_that_are_too_close`,
+`two_sorties_on_the_same_minute_launch_a_gap_apart`,
+`each_sortie_keeps_its_own_start_and_the_file_remembers_it`,
+`a_sortie_read_out_of_a_package_drops_links_into_it`, UI
+`two_missions_on_the_same_minute_launch_thirty_seconds_apart`.
 
 ### `weapon_range.rs` — weapon range data
 Range tables keyed by script type-id (artillery max, armor / MG max

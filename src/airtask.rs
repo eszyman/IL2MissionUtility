@@ -52,6 +52,13 @@ pub const FORCE_HOT: &str = "Force Hot";
 pub const COLD_HOLD: &str = "Cold Hold";
 pub const EXTEND_WORD: &str = "Extend";
 pub const TRACE_NAME: &str = "Trace";
+/// Seconds between two timer launches. Marks that would spawn closer than
+/// this are pushed back so the game loads one flight before the next.
+pub const LAUNCH_GAP_S: f64 = 30.0;
+/// Minutes before a new sortie's first mark.
+pub const DEFAULT_START_MIN: u32 = 1;
+/// Desc on a timer-mode `Plan N Start`: the start minute asked for that sortie.
+const START_DESC_KEY: &str = "start=";
 const STOP_NAME: &str = "Stop Advances";
 const DISARM_START: &str = "Disarm At Start";
 /// Name stem of the proxy plans airbase scrambles take credits through.
@@ -59,7 +66,7 @@ const SCRAMBLE_PROXY: &str = "Scramble";
 const SCRAMBLE_GROUP: &str = "Scramble Activation";
 
 /// What has to be true for the first sortie to spawn on a fresh scenario.
-pub const FIRING_HINT: &str = "On a timer only, each sortie keeps its own marks and its own number of firings. Generate builds that many flights on that path, and each mark spawns one of them with no check zone. A mark that arrives while that sortie is still out is missed, not moved later, until the sortie finishes or is destroyed. Launch while a sortie is out lets each side keep its own number up. Active at once starts at one NATO and one DPRK. On a timer with a check zone, the mark opens the area and a player there starts the sortie. The gold bar is how long the route on the map takes at the set speed. 180 minutes is 3 hours. With these settings left as they are, the first mark can start immediately and one sortie is out at a time.";
+pub const FIRING_HINT: &str = "On a timer only, each sortie keeps its own marks and its own number of firings. Generate builds that many flights on that path, and each mark spawns one of them with no check zone. A mark that arrives while that sortie is still out is missed, not moved later, until the sortie finishes or is destroyed. Launch while a sortie is out lets each side keep its own number up. Active at once starts at one NATO and one DPRK. On a timer with a check zone, the mark opens the area and a player there starts the sortie. The gold bar is how long the route on the map takes at the set speed. 180 minutes is 3 hours. Each sortie has its own start, 1 minute in unless you change it. Two sorties never spawn in the same moment: a mark that lands within 30 s of another one waits until 30 s have passed, so the game loads one flight before the next. With these settings left as they are, one sortie is out at a time.";
 
 /// How a pool entry is allowed to start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,7 +260,7 @@ impl Default for AirOptions {
     fn default() -> Self {
         Self {
             trigger: AirTrigger::Clock,
-            first_delay_min: 0,
+            first_delay_min: DEFAULT_START_MIN,
             period_min: 20,
             quiet_pct: 0,
             zone_chance_pct: 100,
@@ -919,14 +926,173 @@ pub struct AirTaskInput {
     pub runs: u32,
     /// Where those firings sit in the mission window.
     pub spread: AirSpread,
+    /// Timer mode: minutes before this sortie's first mark. None uses the
+    /// first wait in the options.
+    pub start_min: Option<u32>,
 }
 
-/// Marks for one sortie. `runs` is how many times that path fires.
-pub fn sortie_marks(options: &AirOptions, runs: u32, spread: AirSpread) -> Vec<f64> {
+/// The options with this sortie's own start in place of the first wait.
+pub fn starting_at(options: &AirOptions, start_min: Option<u32>) -> AirOptions {
     let mut local = options.clone();
+    if let Some(start) = start_min {
+        local.first_delay_min = start;
+    }
+    local
+}
+
+/// Marks for one sortie that starts at `start_min` (None: the first wait).
+/// `runs` is how many times that path fires.
+pub fn sortie_marks_from(
+    options: &AirOptions,
+    start_min: Option<u32>,
+    runs: u32,
+    spread: AirSpread,
+) -> Vec<f64> {
+    let mut local = starting_at(options, start_min);
     local.launches = runs.max(1);
     local.spread = spread;
     schedule_secs(&local)
+}
+
+/// Push marks apart so no two launches are closer than `LAUNCH_GAP_S`.
+///
+/// The game stalls, and can crash, when several flights spawn in the same
+/// moment. Marks are taken in time order (ties in sortie order) and a mark
+/// that comes too soon after the one before waits until the gap has passed.
+/// Marks already far enough apart do not move.
+pub fn stagger_marks(schedules: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let mut order: Vec<(f64, usize, usize)> = Vec::new();
+    for (plan, marks) in schedules.iter().enumerate() {
+        for (k, mark) in marks.iter().enumerate() {
+            order.push((*mark, plan, k));
+        }
+    }
+    order.sort_by(|a, b| {
+        a.0.partial_cmp(&b.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.1.cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+    });
+    let mut out: Vec<Vec<f64>> = schedules.to_vec();
+    let mut last: Option<f64> = None;
+    for (mark, plan, k) in order {
+        let at = match last {
+            Some(prev) if mark < prev + LAUNCH_GAP_S => prev + LAUNCH_GAP_S,
+            _ => mark,
+        };
+        out[plan][k] = at;
+        last = Some(at);
+    }
+    out
+}
+
+/// Every Index under `root`.
+pub fn index_set(root: &Il2Entity) -> std::collections::HashSet<i32> {
+    let mut ids = std::collections::HashSet::new();
+    root.for_each(&mut |entity| {
+        if let Some(index) = entity.index {
+            ids.insert(index);
+        }
+    });
+    ids
+}
+
+/// Cut a sortie loose from the package it was read out of.
+///
+/// A generated sortie is wired into Air Tasking Logic (its end timer hands
+/// back a launch credit) and into its sibling sorties. Generate rebuilds all
+/// of that with new Indexes. Links left over from the old file keep their old
+/// numbers, and once the mission is written again those numbers belong to
+/// something else: a B-29 end timer that fires another sortie's MISSION END,
+/// or targets a Plane. Links to anything in `pack` that is not in `group`
+/// are dropped (Targets, Objects and OnEvents), and so are Targets and
+/// Objects that land on something in the group that is not an MCU: logic
+/// reaches a plane or vehicle through its entity, never the object itself.
+/// Returns how many links were dropped.
+pub fn detach_from_pack(group: &mut Il2Entity, pack: &std::collections::HashSet<i32>) -> usize {
+    let own = index_set(group);
+    let mut not_logic = std::collections::HashSet::new();
+    group.for_each(&mut |entity| {
+        if let Some(index) = entity.index {
+            if !entity.block_type.starts_with("MCU_") && entity.block_type != "Group" {
+                not_logic.insert(index);
+            }
+        }
+    });
+    let foreign = |id: &i32| (pack.contains(id) && !own.contains(id)) || not_logic.contains(id);
+    let mut dropped = 0usize;
+    group.for_each_mut(&mut |entity| {
+        if entity.targets.iter().any(foreign) {
+            let keep: Vec<i32> = entity
+                .targets
+                .iter()
+                .copied()
+                .filter(|id| !foreign(id))
+                .collect();
+            dropped += entity.targets.len() - keep.len();
+            entity.set_targets(keep);
+        }
+        if entity.objects.iter().any(foreign) {
+            let keep: Vec<i32> = entity
+                .objects
+                .iter()
+                .copied()
+                .filter(|id| !foreign(id))
+                .collect();
+            dropped += entity.objects.len() - keep.len();
+            entity.set_objects(keep);
+        }
+        for events in entity
+            .children
+            .iter_mut()
+            .filter(|child| child.block_type == "OnEvents")
+        {
+            let before = events.children.len();
+            events.children.retain(|event| {
+                !(event.block_type == "OnEvent"
+                    && event
+                        .property("TarId")
+                        .and_then(|raw| raw.trim().parse::<i32>().ok())
+                        .is_some_and(|id| foreign(&id)))
+            });
+            dropped += before - events.children.len();
+        }
+    });
+    group.for_each_mut(&mut |entity| {
+        entity
+            .children
+            .retain(|child| !(child.block_type == "OnEvents" && child.children.is_empty()));
+    });
+    dropped
+}
+
+/// The start minute a timer-mode file asked for this sortie, read from the
+/// `Plan N Start` timer that brings up one of its MCUs.
+pub fn recall_sortie_start(root: &Il2Entity, group: &Il2Entity) -> Option<u32> {
+    let mut own = std::collections::HashSet::new();
+    group.for_each(&mut |entity| {
+        if let Some(index) = entity.index {
+            own.insert(index);
+        }
+    });
+    let mut found = None;
+    root.for_each(&mut |entity| {
+        if found.is_some() || entity.block_type != "MCU_Timer" {
+            return;
+        }
+        let is_start = entity
+            .name()
+            .and_then(|name| name.strip_prefix("Plan "))
+            .is_some_and(|rest| rest.ends_with(" Start"));
+        if !is_start || !entity.targets.iter().any(|id| own.contains(id)) {
+            return;
+        }
+        let desc = entity.property("Desc").unwrap_or("").trim_matches('"');
+        found = desc
+            .strip_prefix(START_DESC_KEY)
+            .and_then(|value| value.trim().parse().ok());
+    });
+    found
 }
 
 /// The template Mission Begin pulses Zone IN on its own. Enabled does not stop
@@ -1573,11 +1739,20 @@ fn link_timer_only(
         end: i32,
         bring: Vec<i32>,
         time: f64,
+        start_min: u32,
         weight: i32,
         route_s: f64,
         cap: bool,
         nato: bool,
     }
+    // Each sortie's own marks, then pushed apart so two flights never spawn
+    // in the same moment.
+    let staggered = stagger_marks(
+        &plans
+            .iter()
+            .map(|plan| sortie_marks_from(options, plan.start_min, plan.runs, plan.spread))
+            .collect::<Vec<_>>(),
+    );
     let mut copies: Vec<Copy> = Vec::with_capacity(n);
     for (i, plan) in plans.iter().enumerate() {
         if zone_in_ids(&plan.root).is_empty() {
@@ -1587,7 +1762,8 @@ fn link_timer_only(
             return Err(format!("plan {} has no end timer", i + 1));
         }
         let base = plan.root.name().unwrap_or(plan.label.as_str()).to_string();
-        let times = sortie_marks(options, plan.runs, plan.spread);
+        let times = &staggered[i];
+        let start_min = plan.start_min.unwrap_or(options.first_delay_min);
         for (k, time) in times.iter().enumerate() {
             let (mut clone, id_map) = duplicate_template(&plan.root, &mut next_id);
             silence_template_begin(&mut clone);
@@ -1619,6 +1795,7 @@ fn link_timer_only(
             }
             copies.push(Copy {
                 time: *time,
+                start_min,
                 weight: plan.weight.max(1),
                 route_s: plan.duration_s,
                 bring,
@@ -1670,6 +1847,10 @@ fn link_timer_only(
             start_targets.extend(pulse_out_ids(&copies[p].root));
         }
         started.set_targets(start_targets);
+        started.set_property(
+            "Desc",
+            format!("\"{START_DESC_KEY}{}\"", copies[p].start_min),
+        );
         start.push(stash(&mut logic, started));
         let gated = timer(
             &format!("Plan {} Gate", p + 1),
@@ -3390,6 +3571,7 @@ mod tests {
             duration_s: 0.0,
             runs: 1,
             spread: AirSpread::Even,
+            start_min: None,
         }
     }
 
@@ -4178,7 +4360,7 @@ mod tests {
         assert!(gate.iter().any(|n| n == "Hold Launches"));
         let begin = names_of(&group, &only(&group, BEGIN_NAME).targets);
         assert!(begin.iter().any(|n| n == "Mark 1"));
-        assert_eq!(only(&group, "Mark 1").property("Time"), Some("0"));
+        assert_eq!(only(&group, "Mark 1").property("Time"), Some("60"));
         let end = names_of(&group, &only(&group, "MISSION END").targets);
         assert!(end.iter().any(|n| n == "Release Launches"));
         let zone = only(&group, "Zone IN").index.unwrap();
@@ -4224,6 +4406,7 @@ mod tests {
             duration_s: 25.0 * 60.0,
             runs: 1,
             spread: AirSpread::Even,
+            start_min: None,
         };
         let group = link_air_task(&[plan], &AirOptions::default()).unwrap();
         let started = names_of(&group, &only(&group, "Plan 1 Start").targets);
@@ -4326,9 +4509,9 @@ mod tests {
     }
 
     #[test]
-    fn the_default_path_does_not_wait_or_require_players() {
+    fn the_default_path_starts_a_minute_in_and_needs_no_players() {
         let group = linked(1, &AirOptions::default());
-        assert_eq!(only(&group, "Mark 1").property("Time"), Some("0"));
+        assert_eq!(only(&group, "Mark 1").property("Time"), Some("60"));
         assert_eq!(only(&group, QUIET_SLOT).property("Random"), Some("0"));
         let chance = only(&group, ZONE_CHANCE);
         assert_eq!(chance.property("Random"), Some("100"));
@@ -4424,6 +4607,7 @@ mod tests {
                     duration_s: 0.0,
                     runs: 1,
                     spread: AirSpread::Even,
+                    start_min: None,
                 },
                 AirTaskInput {
                     label: "b".into(),
@@ -4432,6 +4616,7 @@ mod tests {
                     duration_s: 0.0,
                     runs: 1,
                     spread: AirSpread::Even,
+                    start_min: None,
                 },
             ],
             &options,
@@ -4453,14 +4638,8 @@ mod tests {
             xs.iter().any(|x| x.starts_with("50000")),
             "zones moved off the authored target: {xs:?}"
         );
-        assert_eq!(
-            only(&group, "Stage 1 Plan 1 Roll").property("Random"),
-            Some("10")
-        );
-        assert_eq!(
-            only(&group, "Stage 1 Plan 2 Roll").property("Random"),
-            Some("100")
-        );
+        // Same minute on a timer: both launch, a gap apart, with no draw.
+        assert!(many(&group, "Draw").is_empty());
     }
 
     #[test]
@@ -4533,15 +4712,133 @@ mod tests {
     }
 
     #[test]
-    fn two_sorties_that_share_a_mark_launch_one() {
+    fn two_sorties_on_the_same_minute_launch_a_gap_apart() {
         let group = linked(2, &AirOptions::default());
-        assert_eq!(many(&group, "Mark 1").len(), 1);
-        assert!(many(&group, "Mark 2").is_empty());
-        let mark_names = names_of(&group, &only(&group, "Mark 1").targets);
-        assert_eq!(mark_names, vec!["Launch 1".to_string()]);
-        assert!(only(&group, "Draw").index.is_some());
+        // Both ask for minute 1. The second waits LAUNCH_GAP_S, and both fly.
+        assert_eq!(only(&group, "Mark 1").property("Time"), Some("60"));
+        assert_eq!(only(&group, "Mark 2").property("Time"), Some("90"));
+        assert!(many(&group, "Mark 3").is_empty());
+        assert!(many(&group, "Draw").is_empty());
+        let first = names_of(&group, &only(&group, "Zone Chance 1").targets);
+        assert!(first.iter().any(|n| n == "Plan 1 Gate"), "{first:?}");
+        let second = names_of(&group, &only(&group, "Zone Chance 2").targets);
+        assert!(second.iter().any(|n| n == "Plan 2 Gate"), "{second:?}");
         assert_template_begin_is_silent(&group);
         assert_eq!(many(&group, "Translator Mission Begin").len(), 2);
+    }
+
+    #[test]
+    fn each_sortie_keeps_its_own_start_and_the_file_remembers_it() {
+        let mut a = input(&one("NATO strike", true), 0, 1);
+        a.start_min = Some(5);
+        let mut b = input(&one("DPRK strike", false), 1, 1);
+        b.start_min = Some(12);
+        let group = link_air_task(&[a.clone(), b.clone()], &AirOptions::default()).unwrap();
+        assert_eq!(only(&group, "Mark 1").property("Time"), Some("300"));
+        assert_eq!(only(&group, "Mark 2").property("Time"), Some("720"));
+        assert_eq!(
+            only(&group, "Plan 1 Start").property("Desc"),
+            Some("\"start=5\"")
+        );
+        let sorties: Vec<&Il2Entity> = group
+            .children
+            .iter()
+            .filter(|child| child.name() != Some(LOGIC_GROUP))
+            .collect();
+        assert_eq!(recall_sortie_start(&group, sorties[0]), Some(5));
+        assert_eq!(recall_sortie_start(&group, sorties[1]), Some(12));
+    }
+
+    #[test]
+    fn stagger_pushes_only_marks_that_are_too_close() {
+        let gap = LAUNCH_GAP_S;
+        // Three sorties on minute 1, one at 5:10, and one 10 s after that.
+        let out = stagger_marks(&[
+            vec![60.0, 1260.0],
+            vec![60.0],
+            vec![60.0],
+            vec![310.0],
+            vec![320.0],
+        ]);
+        assert_eq!(out[0], vec![60.0, 1260.0]);
+        assert_eq!(out[1], vec![60.0 + gap]);
+        assert_eq!(out[2], vec![60.0 + 2.0 * gap]);
+        assert_eq!(out[3], vec![310.0]);
+        assert_eq!(out[4], vec![310.0 + gap]);
+        // Nothing to move.
+        assert_eq!(
+            stagger_marks(&[vec![0.0, 600.0], vec![300.0]]),
+            vec![vec![0.0, 600.0], vec![300.0]]
+        );
+    }
+
+    #[test]
+    fn a_sortie_read_out_of_a_package_drops_links_into_it() {
+        // Two sorties and their logic, as Generate writes them.
+        let plans = [
+            input(&one("NATO strike", true), 0, 1),
+            input(&one("DPRK strike", false), 1, 1),
+        ];
+        let pack = link_air_task(&plans, &AirOptions::default()).unwrap();
+        let ids = index_set(&pack);
+        let logic = pack.find_by_name(LOGIC_GROUP).unwrap();
+        let restore = logic.children.iter().find_map(|e| e.index).unwrap();
+        let mut sortie = pack.children[0].clone();
+        let other = pack.children[1].clone();
+        let other_end = end_timer_id(&other).unwrap();
+        // A stale end timer that also fires the other sortie, and a stale kill hook.
+        let end = end_timer_id(&sortie).unwrap();
+        find_mut(&mut sortie, end).unwrap().append_target(other_end);
+        find_mut(&mut sortie, end).unwrap().append_target(restore);
+        let mut plane = None;
+        sortie.for_each(&mut |e| {
+            if plane.is_none() && e.block_type == "Plane" {
+                plane = e.index;
+            }
+        });
+        find_mut(&mut sortie, end)
+            .unwrap()
+            .append_target(plane.unwrap());
+        let own_targets = find_ref(&pack.children[0], end).unwrap().targets.clone();
+        let mut hooked = None;
+        sortie.for_each_mut(&mut |e| {
+            if hooked.is_none() && e.block_type == "MCU_TR_Entity" {
+                let mut events = Il2Entity::new("OnEvents");
+                let mut event = Il2Entity::new("OnEvent");
+                event.set_property("Type", "13");
+                event.set_property("TarId", other_end.to_string());
+                events.children.push(event);
+                e.children.push(events);
+                hooked = e.index;
+            }
+        });
+        let dropped = detach_from_pack(&mut sortie, &ids);
+        assert!(dropped >= 4, "{dropped}");
+        let own = index_set(&sortie);
+        let end_targets = &find_ref(&sortie, end).unwrap().targets;
+        assert!(
+            end_targets.iter().all(|id| own.contains(id)),
+            "{end_targets:?}"
+        );
+        assert!(
+            !end_targets.contains(&plane.unwrap()),
+            "an end timer cannot target a Plane"
+        );
+        // Links inside the sortie stay.
+        let kept: Vec<i32> = own_targets
+            .into_iter()
+            .filter(|id| own.contains(id))
+            .collect();
+        assert_eq!(end_targets, &kept);
+        let mut stale = 0;
+        sortie.for_each(&mut |e| {
+            if e.block_type == "OnEvent"
+                && e.property("TarId").and_then(|v| v.parse::<i32>().ok()) == Some(other_end)
+            {
+                stale += 1;
+            }
+        });
+        assert_eq!(stale, 0);
     }
 
     #[test]

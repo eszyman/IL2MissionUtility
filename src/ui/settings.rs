@@ -1,7 +1,9 @@
 //! # settings.rs — Settings page
 //!
 //! The four folders the utility reads and exports to, the harvester's
-//! options, and whether the map draws and exports the Warden marks. Each folder's page lists the `.Group` files at the top of it
+//! options, whether the map draws and exports the Warden marks, and this
+//! copy's version against the latest GitHub release (`crate::release`).
+//! Each folder's page lists the `.Group` files at the top of it
 //! (Template, Army Generator, Air Support Library) or loads them
 //! (Airfields), and Export / Generate opens its save dialog there.
 //! Settings are kept in `%APPDATA%\IL2MissionUtility\settings.ini`. The
@@ -15,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
 
+use crate::release::{self, ReleaseLook, VersionOrder};
 use crate::shell;
 use crate::theme::c;
 
@@ -87,7 +90,7 @@ impl super::GroupGeneratorApp {
     /// Everything Settings keeps, one `key=value` line each.
     pub(super) fn settings_text(&self) -> String {
         format!(
-            "templates={}\narmy={}\nlibrary={}\nairfields={}\nmissions={}\nradius={}\nkeep_ai={}\nwarden={}\n",
+            "templates={}\narmy={}\nlibrary={}\nairfields={}\nmissions={}\nradius={}\nkeep_ai={}\nwarden={}\nrandom_marks={}\n",
             self.tpl_folder.trim(),
             self.army_folder.trim(),
             self.library_folder.trim(),
@@ -96,6 +99,7 @@ impl super::GroupGeneratorApp {
             self.harvest_cfg.radius_m,
             self.harvest_cfg.keep_ai_planes,
             self.warden_marks,
+            self.random_marks,
         )
     }
 
@@ -206,6 +210,7 @@ impl super::GroupGeneratorApp {
                 }
                 "keep_ai" => self.harvest_cfg.keep_ai_planes = value == "true",
                 "warden" => self.warden_marks = value != "false",
+                "random_marks" => self.random_marks = value != "false",
                 _ => {}
             }
         }
@@ -323,11 +328,93 @@ impl super::GroupGeneratorApp {
             "Off: the map does not show them and Generate Base Map leaves them out of the file.",
             false,
         );
+        ui.add_space(6.0);
+        ui.checkbox(&mut self.random_marks, "Random flight names and tail numbers")
+            .on_hover_text("Each AI flight gets its own colour and number, so missions do not all start with Red 11.");
+        shell::hint(
+            ui,
+            "On: each Generate Base Map draws new ones, and no two flights in the file share a colour and number. Off: flights keep the names their templates gave them. Hand-named aircraft are never renamed.",
+            false,
+        );
+        ui.add_space(12.0);
+        ui.separator();
+        self.version_section(ui);
         ui.add_space(12.0);
         ui.label(
             RichText::new(format!("Kept in {}", settings_path().display()))
                 .small()
                 .color(c::NEUTRAL_700),
+        );
+    }
+}
+
+impl super::GroupGeneratorApp {
+    /// Settings › Version: this copy against the latest GitHub release, the
+    /// release page, and Check again (the same check the app runs at startup).
+    fn version_section(&mut self, ui: &mut egui::Ui) {
+        shell::section_title(ui, "Version", None);
+        let this = release::VERSION;
+        let (line, color, page) = match self.release.look() {
+            ReleaseLook::NotChecked => (
+                format!("This copy is {this}. GitHub has not been checked yet."),
+                c::NEUTRAL_700,
+                None,
+            ),
+            ReleaseLook::Checking => (
+                format!("This copy is {this}. Checking the latest GitHub release."),
+                c::NEUTRAL_700,
+                None,
+            ),
+            ReleaseLook::Ready { published, order } => {
+                let line = match order {
+                    VersionOrder::Same => {
+                        format!("This copy is {this}, the same as the latest GitHub release ({}).", published.tag)
+                    }
+                    VersionOrder::Behind => format!(
+                        "This copy is {this}. A newer release, {}, is on GitHub.",
+                        published.tag
+                    ),
+                    VersionOrder::Ahead => format!(
+                        "This copy is {this}. The latest GitHub release is still {}.",
+                        published.tag
+                    ),
+                };
+                let color = if order == VersionOrder::Behind {
+                    c::WARN_TEXT
+                } else {
+                    c::TEXT
+                };
+                let page = (!published.page.is_empty()).then_some(published.page);
+                (line, color, page)
+            }
+            ReleaseLook::Failed(err) => (
+                format!("This copy is {this}. {err}"),
+                c::WARN_TEXT,
+                Some(release::RELEASES_PAGE.to_string()),
+            ),
+        };
+        ui.label(RichText::new(line).color(color));
+        ui.add_space(4.0);
+        let busy = self.release.busy();
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Button::new("Check again").min_size(egui::vec2(0.0, 28.0)),
+                )
+                .on_hover_text("Ask GitHub for the latest release now.")
+                .clicked()
+            {
+                self.release.start(ui.ctx());
+            }
+            if let Some(page) = page {
+                ui.hyperlink_to("Open the release on GitHub", page);
+            }
+        });
+        shell::hint(
+            ui,
+            "Checked each time the utility starts. To update, download the new exe from the release and replace this one; settings are kept.",
+            false,
         );
     }
 }

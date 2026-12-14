@@ -2154,6 +2154,7 @@ impl super::GroupGeneratorApp {
                 remap_index_vec(&mut order.shared_with, si);
             }
         }
+        crate::template::renumber_flights(&mut self.tpl_seats);
         clamp_tpl_select(&mut self.tpl_select, &self.tpl_seats);
         self.sync_template_waypoint_speed();
     }
@@ -3058,6 +3059,7 @@ impl super::GroupGeneratorApp {
                 }
             }
         }
+        crate::template::renumber_flights(&mut self.tpl_seats);
         self.tpl_select = Some(TplSelect::Seat(dest));
         self.tpl_preview_from_catalog = false;
     }
@@ -3359,14 +3361,7 @@ impl super::GroupGeneratorApp {
                                 self.tpl_seats[si].altitude = lead_alt.min(ceiling).max(0.0);
                                 self.tpl_seats[si].start_type = self.tpl_seats[*i].start_type;
                             }
-                            let n = self
-                                .tpl_seats
-                                .iter()
-                                .enumerate()
-                                .filter(|(j, s)| *j != si && s.role == FlightRole::Follows(*i))
-                                .count() as i32
-                                + 1;
-                            self.tpl_seats[si].number_in_formation = n;
+                            crate::template::renumber_flights(&mut self.tpl_seats);
                         }
                     }
                 });

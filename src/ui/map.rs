@@ -420,6 +420,9 @@ pub(super) struct PlacedMission {
     pub air_runs: u32,
     /// Where this sortie's firings sit in the mission window.
     pub air_spread: crate::airtask::AirSpread,
+    /// Timer mode: minutes before this sortie's first mark. Marks that land
+    /// within `airtask::LAUNCH_GAP_S` of another sortie's are pushed back.
+    pub air_start_min: u32,
     pub air_enabled: bool,
     /// Strike file this sortie was loaded from, for the translation sidecar.
     pub air_path: Option<std::path::PathBuf>,
@@ -2054,6 +2057,7 @@ struct StampedMission {
     weight: i32,
     runs: u32,
     spread: crate::airtask::AirSpread,
+    start_min: Option<u32>,
     duration_s: f64,
 }
 
@@ -5465,7 +5469,7 @@ impl super::GroupGeneratorApp {
         self.status = Status::Info(if home {
             "Click where the flight starts and returns. Esc returns to tasking.".into()
         } else if sweep {
-            "Click friendly ground for the CAP. Esc returns to tasking.".into()
+            "Click anywhere on the map for the CAP. Esc returns to tasking.".into()
         } else {
             "Click enemy ground to attack ground. Hold Shift to snap to a target. Esc returns to tasking.".into()
         });
@@ -5702,23 +5706,21 @@ impl super::GroupGeneratorApp {
             .map(|draft| draft.eastern)
             .unwrap_or(false);
         if sweep {
-            let friendly = self
-                .hit_ground_spot(map_rect, pos)
-                .filter(|hit| self.hit_eastern(*hit) == Some(eastern));
-            if friendly.is_none() && !self.point_is_friendly(eastern, x, z) {
-                self.status = Status::Error(
-                    "A CAP sits over friendly ground. Click this side of the front.".into(),
-                );
-                return;
-            }
-            let objective = if let Some(hit) = friendly {
+            // A CAP can patrol anywhere: over its own ground, the front, or
+            // the enemy's. A click on a ground unit (either side) names it.
+            let objective = if let Some(hit) = self.hit_ground_spot(map_rect, pos) {
                 self.objective_from_hit(hit)
             } else {
+                let label = if self.point_is_friendly(eastern, x, z) {
+                    "Friendly ground"
+                } else {
+                    "Enemy ground"
+                };
                 Some(StrikeObjective {
-                    label: "Friendly ground".into(),
+                    label: label.into(),
                     class: StrikeTargetClass::Tanks,
-                    x,
-                    z,
+                    x: x.clamp(MAP_MIN, MAP_MAX),
+                    z: z.clamp(MAP_MIN, MAP_MAX),
                     may_not_spawn: false,
                 })
             };
@@ -5786,7 +5788,7 @@ impl super::GroupGeneratorApp {
         self.drop_target_pick();
         self.set_mode(super::AppMode::AirTasking);
         self.status = Status::Info(if sweep {
-            "CAP point set over friendly ground.".into()
+            "CAP point set.".into()
         } else {
             "Target added. Select more units here if the attack circle should cover them.".into()
         });
@@ -6033,7 +6035,7 @@ impl super::GroupGeneratorApp {
             PackageKind::Sweep => {
                 if draft.targets.is_empty() && draft.editing.is_none() {
                     self.status = Status::Error(
-                        "Pick the CAP on the map. It has to sit over friendly ground.".into(),
+                        "Pick the CAP point on the map.".into(),
                     );
                     return false;
                 }
@@ -6481,6 +6483,7 @@ impl super::GroupGeneratorApp {
                     duration_s,
                     runs: mission.air_runs.max(1),
                     spread: mission.air_spread,
+                    start_min: Some(mission.air_start_min),
                 });
             } else {
                 let repeats = mission.air_runs.clamp(1, 3);
@@ -6496,6 +6499,7 @@ impl super::GroupGeneratorApp {
                         duration_s,
                         runs: 1,
                         spread: crate::airtask::AirSpread::Even,
+                        start_min: None,
                     });
                 }
             }
@@ -7858,6 +7862,7 @@ impl super::GroupGeneratorApp {
             air_weight: 5,
             air_runs: 1,
             air_spread: crate::airtask::AirSpread::Even,
+            air_start_min: crate::airtask::DEFAULT_START_MIN,
             air_enabled: true,
             air_path: None,
             hidden: false,
@@ -7898,6 +7903,7 @@ impl super::GroupGeneratorApp {
             air_weight: 5,
             air_runs: 1,
             air_spread: crate::airtask::AirSpread::Even,
+            air_start_min: crate::airtask::DEFAULT_START_MIN,
             air_enabled: true,
             air_path: None,
             hidden: false,
@@ -9647,6 +9653,7 @@ impl super::GroupGeneratorApp {
                                 air_weight: 5,
                                 air_runs: 1,
                                 air_spread: crate::airtask::AirSpread::Even,
+                                air_start_min: crate::airtask::DEFAULT_START_MIN,
                                 air_enabled: true,
                                 air_path: None,
                                 hidden: false,
@@ -10352,7 +10359,7 @@ impl super::GroupGeneratorApp {
             } else if pick.sweep {
                 Some((
                     "CAP".to_string(),
-                    "Click friendly ground · Esc returns to tasking".to_string(),
+                    "Click anywhere for the patrol · Esc returns to tasking".to_string(),
                 ))
             } else {
                 Some((
@@ -13314,6 +13321,7 @@ impl super::GroupGeneratorApp {
             air_weight: 5,
             air_runs: 1,
             air_spread: crate::airtask::AirSpread::Even,
+            air_start_min: crate::airtask::DEFAULT_START_MIN,
             air_enabled: true,
             air_path: None,
             hidden: false,
@@ -13355,6 +13363,7 @@ impl super::GroupGeneratorApp {
             air_weight: 5,
             air_runs: 1,
             air_spread: crate::airtask::AirSpread::Even,
+            air_start_min: crate::airtask::DEFAULT_START_MIN,
             air_enabled: true,
             air_path: None,
             hidden: false,
@@ -13460,6 +13469,7 @@ impl super::GroupGeneratorApp {
             };
             let runs = mission.air_runs.max(1);
             let spread = mission.air_spread;
+            let start_min = Some(mission.air_start_min);
             let duration_s = if timer_only {
                 sortie_clock_secs(mission, &clone)
             } else {
@@ -13474,6 +13484,7 @@ impl super::GroupGeneratorApp {
                     weight,
                     runs,
                     spread,
+                    start_min,
                     duration_s,
                 });
             };
@@ -13513,6 +13524,7 @@ impl super::GroupGeneratorApp {
                         duration_s: item.duration_s,
                         runs: item.runs.max(1),
                         spread: item.spread,
+                        start_min: item.start_min,
                     });
                 } else {
                     let repeats = item.runs.clamp(1, 3);
@@ -13528,6 +13540,7 @@ impl super::GroupGeneratorApp {
                             duration_s: item.duration_s,
                             runs: 1,
                             spread: crate::airtask::AirSpread::Even,
+                            start_min: None,
                         });
                     }
                 }
@@ -13961,6 +13974,12 @@ impl super::GroupGeneratorApp {
         let recce_lc = pack.locale.max_id().unwrap_or(0).max(lc) + 1;
         crate::recce::assign_text(&mut pack.root, &mut pack.locale, &recce_text, recce_lc);
         pack.notes.extend(self.stamp_warden(&mut pack.root, &mut pack.locale, recce_lc));
+        // Sorties saved before 2026-12-14 can repeat a formation slot.
+        crate::marks::repair_repeated_slots(&mut pack.root);
+        if self.random_marks {
+            let seed = self.marks_seed.unwrap_or_else(Self::placement_seed);
+            crate::marks::shuffle_flight_marks(&mut pack.root, seed);
+        }
         let text = serialize_group(&pack.root);
         for ext in LANG_EXTS {
             tables
@@ -14223,9 +14242,14 @@ impl super::GroupGeneratorApp {
             if looks_like_exclusive_pack(&entity) && self.adopt_exclusive_pack(&entity, path) {
                 continue;
             }
+            // Links into the old Air Tasking Logic, the other sorties and the
+            // objective counters are rebuilt by Generate with new Indexes.
+            let pack_ids = crate::airtask::index_set(&entity);
             let mut entity = match take_strike_missions(entity) {
                 Ok(taken) => {
-                    for group in taken.groups {
+                    for mut group in taken.groups {
+                        crate::airtask::detach_from_pack(&mut group, &pack_ids);
+                        crate::objectives::strip_counter_events(&mut group, &counter_ids);
                         self.adopt_strike_group(group, taken.packed);
                     }
                     continue;
@@ -14341,6 +14365,13 @@ impl super::GroupGeneratorApp {
             self.restore_mission_objectives(saved);
         }
         self.air_options = crate::airtask::recall_air_options(&entity).unwrap_or_default();
+        // Each sortie's own start. A file from before per-sortie starts used
+        // the first wait for every sortie.
+        let first_wait = self.air_options.first_delay_min;
+        for mission in self.map_missions.iter_mut().filter(|m| m.air_task) {
+            mission.air_start_min =
+                crate::airtask::recall_sortie_start(&entity, &mission.root).unwrap_or(first_wait);
+        }
 
         let mut parts = Vec::new();
         if imported.aabb.is_some() {
@@ -15407,6 +15438,7 @@ mod tests {
             air_weight: 5,
             air_runs: 1,
             air_spread: crate::airtask::AirSpread::Even,
+            air_start_min: crate::airtask::DEFAULT_START_MIN,
             air_enabled: true,
             air_path: None,
             hidden: false,
@@ -15590,6 +15622,7 @@ mod tests {
             air_weight: 5,
             air_runs: 1,
             air_spread: crate::airtask::AirSpread::Even,
+            air_start_min: crate::airtask::DEFAULT_START_MIN,
             air_enabled: true,
             air_path: None,
             hidden: false,
@@ -16295,6 +16328,7 @@ mod tests {
             air_weight: 5,
             air_runs: 1,
             air_spread: crate::airtask::AirSpread::Even,
+            air_start_min: crate::airtask::DEFAULT_START_MIN,
             air_enabled: true,
             air_path: None,
             hidden: false,
@@ -16430,7 +16464,8 @@ mod tests {
             "gold bar",
             "180 minutes",
             "3 hours",
-            "start immediately",
+            "1 minute in",
+            "within 30 s",
             "one sortie is out at a time",
             "layers on the map",
             "Generate on the map writes them from those placements",
@@ -16523,6 +16558,55 @@ mod tests {
             PackageHome::Point { x: 150_000.0, z: 160_000.0 }
         );
         assert_eq!(app.home_near(false, 100_100.0, 209_900.0), PackageHome::Rear);
+    }
+
+    /// A CAP can be picked over enemy ground too, not only this side of the front.
+    #[test]
+    fn a_cap_can_patrol_over_enemy_ground() {
+        use super::{AirPackageDraft, PackageHome, PackageKind, StaticTargetKind};
+        use eframe::egui::{Pos2, Rect, Vec2};
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
+        for eastern in [false, true] {
+            let mut app = super::super::GroupGeneratorApp::default();
+            app.front_aabb =
+                crate::mapclip::WorldAabb::from_corners(100_000.0, 100_000.0, 250_000.0, 250_000.0);
+            app.air_draft = Some(AirPackageDraft {
+                name: "CAP".into(),
+                eastern,
+                library: None,
+                roots: Vec::new(),
+                path: None,
+                kind: Some(PackageKind::Sweep),
+                static_kind: StaticTargetKind::Airfields,
+                target: None,
+                home: PackageHome::Rear,
+                altitude_m: 4000,
+                duration_min: 20,
+                targets: Vec::new(),
+                editing: None,
+            });
+            // Find a point on each side of the front for this package's side.
+            let probe = |friendly: bool| {
+                (0..=40)
+                    .map(|k| super::MAP_MIN + (super::MAP_MAX - super::MAP_MIN) * f64::from(k) / 40.0)
+                    .find(|&x| app.point_is_friendly(eastern, x, 175_000.0) == friendly)
+                    .expect("both sides of the front are on the map")
+            };
+            let (enemy_x, friendly_x) = (probe(false), probe(true));
+            for (x, label) in [(enemy_x, "Enemy ground"), (friendly_x, "Friendly ground")] {
+                app.begin_target_pick(true);
+                app.take_map_target(rect, Pos2::ZERO, x, 175_000.0, false);
+                assert!(app.target_pick.is_none(), "the pick closes ({label}, eastern {eastern})");
+                let targets = &app.air_draft.as_ref().unwrap().targets;
+                assert_eq!(targets.len(), 1);
+                assert_eq!(targets[0].label, label);
+                assert_eq!((targets[0].x, targets[0].z), (x, 175_000.0));
+                assert!(
+                    matches!(&app.status, super::super::Status::Info(text) if text == "CAP point set."),
+                    "no error for {label}"
+                );
+            }
+        }
     }
 
     #[test]

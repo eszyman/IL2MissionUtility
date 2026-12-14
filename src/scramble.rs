@@ -2276,6 +2276,7 @@ mod tests {
             duration_s: 0.0,
             runs: 1,
             spread: crate::airtask::AirSpread::Even,
+            start_min: None,
         }
     }
 

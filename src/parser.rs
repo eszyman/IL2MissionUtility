@@ -386,7 +386,7 @@ mod tests {
         assert_eq!(entity.block_type, "MCU_Timer");
         assert_eq!(entity.index, Some(43594));
         assert_eq!(entity.targets, vec![43593]);
-        assert_eq!(entity.objects, vec![]);
+        assert_eq!(entity.objects, Vec::<i32>::new());
         assert_eq!(entity.property("Time"), Some("1"));
     }
 

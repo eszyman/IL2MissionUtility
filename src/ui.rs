@@ -131,6 +131,7 @@ pub fn run() -> eframe::Result {
             }
             app.mark_saved(AppMode::Template);
             app.mark_saved(AppMode::Map);
+            app.release.start(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )
@@ -437,6 +438,7 @@ struct FlightEstimate {
     chance: u32,
     runs: u32,
     spread: airtask::AirSpread,
+    start: u32,
 }
 
 fn waypoint_kmh(group: &crate::ast::Il2Entity) -> f64 {
@@ -491,8 +493,82 @@ fn flight_estimates(missions: &[map::PlacedMission]) -> Vec<FlightEstimate> {
             chance: mission.air_weight.max(1) as u32,
             runs: mission.air_runs.max(1),
             spread: mission.air_spread,
+            start: mission.air_start_min,
         })
         .collect()
+}
+
+/// Timer mode: each included mission's marks after the launch gap pushes
+/// close ones apart, the way Generate writes them. Same order as
+/// `flight_estimates`.
+fn timer_schedules(options: &AirOptions, flights: &[FlightEstimate]) -> Vec<Vec<f64>> {
+    airtask::stagger_marks(
+        &flights
+            .iter()
+            .map(|flight| {
+                airtask::sortie_marks_from(options, Some(flight.start), flight.runs, flight.spread)
+            })
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// "1:30" for 90 seconds.
+fn clock_text(secs: f64) -> String {
+    let total = secs.round().max(0.0) as u64;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
+/// Where mission `i` actually launches, and who pushed it back.
+fn start_note(options: &AirOptions, missions: &[map::PlacedMission], i: usize) -> String {
+    let flights = flight_estimates(missions);
+    let Some(row) = flights.iter().position(|flight| flight.index == i) else {
+        return "Left out of the mission, so it never launches.".into();
+    };
+    let staggered = timer_schedules(options, &flights);
+    let asked = airtask::sortie_marks_from(
+        options,
+        Some(flights[row].start),
+        flights[row].runs,
+        flights[row].spread,
+    );
+    let got = &staggered[row];
+    let first = got.first().copied().unwrap_or(0.0);
+    let moved = got
+        .iter()
+        .zip(asked.iter())
+        .filter(|(a, b)| (*a - *b).abs() >= 0.5)
+        .count();
+    if moved == 0 {
+        return format!("First launch at {}.", clock_text(first));
+    }
+    // The mark it waited behind: the latest one before it, from any mission.
+    let behind = staggered
+        .iter()
+        .enumerate()
+        .filter(|(other, _)| *other != row)
+        .flat_map(|(other, marks)| marks.iter().map(move |mark| (*mark, other)))
+        .filter(|(mark, _)| *mark < first && first - *mark <= airtask::LAUNCH_GAP_S + 0.5)
+        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(_, other)| flights[other].name.clone());
+    let lead = match (asked.first(), behind) {
+        (Some(want), Some(name)) if (first - want).abs() >= 0.5 => format!(
+            "First launch at {}, not {}: it waits {} s after {name} so the game loads one flight at a time.",
+            clock_text(first),
+            clock_text(*want),
+            airtask::LAUNCH_GAP_S as u32
+        ),
+        _ => format!("First launch at {}.", clock_text(first)),
+    };
+    let later = if got.len() > 1 && moved > usize::from((first - asked[0]).abs() >= 0.5) {
+        format!(
+            " {} of its {} marks wait for another sortie.",
+            moved,
+            got.len()
+        )
+    } else {
+        String::new()
+    };
+    format!("{lead}{later}")
 }
 
 /// Skip a turn and Launch chance both roll at a mark; this is the chance
@@ -531,9 +607,11 @@ fn shared_marks(options: &AirOptions, missions: &[map::PlacedMission]) -> Vec<(f
         }
         return buckets;
     }
-    for &i in &included {
-        let mission = &missions[i];
-        for mark in airtask::sortie_marks(options, mission.air_runs.max(1), mission.air_spread) {
+    let flights = flight_estimates(missions);
+    let staggered = timer_schedules(options, &flights);
+    for (row, flight) in flights.iter().enumerate() {
+        let i = flight.index;
+        for &mark in &staggered[row] {
             if let Some((_, members)) = buckets.iter_mut().find(|(t, _)| (*t - mark).abs() < 0.5) {
                 if !members.contains(&i) {
                     members.push(i);
@@ -644,10 +722,7 @@ fn task_timeline(
     let schedules: Vec<Vec<f64>> = if check_zone {
         flights.iter().map(|_| grid.clone()).collect()
     } else {
-        flights
-            .iter()
-            .map(|flight| airtask::sortie_marks(options, flight.runs, flight.spread))
-            .collect()
+        timer_schedules(options, &flights)
     };
     let gold = Color32::from_rgba_unmultiplied(196, 148, 58, 110);
     let mut past_window = false;
@@ -902,6 +977,10 @@ const AIR_CONTROLS: &[(&str, &str)] = &[
         "Altitude, metres",
         "How high this CAP flies. The aircraft and the patrol points use this height.",
     ),
+    (
+        "Start, minutes",
+        "Minutes into the mission before this sortie's first mark. Its other marks follow at the minutes between. If another sortie's mark lands within 30 s, the later one waits, so two flights never load at once.",
+    ),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1065,6 +1144,9 @@ struct GroupGeneratorApp {
     /// `settings.ini` exists but could not be read: the page is not written
     /// over it.
     settings_unreadable: bool,
+    /// This copy's version against the latest GitHub release (`release.rs`).
+    /// Checked once at startup; Settings › Version can check again.
+    release: crate::release::ReleaseCheck,
     /// Folder listings and when they were read.
     folder_cache: std::cell::RefCell<HashMap<PathBuf, (std::time::Instant, Vec<PathBuf>)>>,
     /// A file picked from the Templates folder list, waiting for Load.
@@ -1305,6 +1387,12 @@ struct GroupGeneratorApp {
     /// Settings › Map: draw the Warden marks on the map and write them into
     /// the base map. Off leaves them out of both.
     warden_marks: bool,
+    /// Settings › Map: Generate Base Map gives every generated AI flight its
+    /// own random colour and flight number (`marks::shuffle_flight_marks`).
+    random_marks: bool,
+    /// Seed for those names. None draws a new one from the clock each time;
+    /// tests pin it so two builds write the same file.
+    marks_seed: Option<u64>,
     /// Layers › Show Bullseye: draw (and grab) both sides' Bullseyes on the
     /// map. View only; the export is unchanged.
     bullseye_shown: bool,
@@ -1497,6 +1585,7 @@ impl Default for GroupGeneratorApp {
             settings_saved: String::new(),
             view_saved: None,
             settings_unreadable: false,
+            release: Default::default(),
             folder_cache: Default::default(),
             tpl_pending_load: None,
             recon_submode: ReconSubmode::New,
@@ -1665,6 +1754,8 @@ impl Default for GroupGeneratorApp {
             warden_auto: None,
             warden_drag: None,
             warden_marks: true,
+            random_marks: true,
+            marks_seed: None,
             bullseye_shown: true,
             map_ground_east: None,
             map_ground_nato: None,
@@ -1760,7 +1851,19 @@ impl GroupGeneratorApp {
                 let current = self.page();
                 let mut idx = NAV.iter().position(|(p, _, _)| *p == current).unwrap_or(0);
                 let items = NAV.map(|(_, label, depth)| (label, depth));
-                let rail = shell::nav_tree(ui, &items, &mut idx);
+                let newer = self.release.newer().map(|r| r.tag);
+                let rail = shell::nav_tree(
+                    ui,
+                    &items,
+                    &mut idx,
+                    crate::release::VERSION,
+                    newer.as_deref(),
+                );
+                if rail.version
+                    && let Some(i) = NAV.iter().position(|(p, _, _)| *p == Page::Settings)
+                {
+                    idx = i;
+                }
                 if rail.help {
                     self.open_help(self.page_help_topic());
                 }
@@ -2570,6 +2673,7 @@ impl GroupGeneratorApp {
                                 mission.air_runs,
                                 mission.air_weight,
                                 mission.cap_minutes,
+                                mission.air_start_min,
                             )
                         })
                         .collect::<Vec<_>>(),
@@ -4082,7 +4186,9 @@ impl GroupGeneratorApp {
         let saved = std::mem::take(&mut self.settings_saved);
         let view = self.view_key();
         let (view_saved, unreadable) = (self.view_saved, self.settings_unreadable);
+        let release = self.release.clone();
         *self = Self::default();
+        self.release = release;
         self.apply_settings_text(&settings);
         self.settings_saved = saved;
         // A fresh launch reopens the page that was up, so the reset stays on it.
@@ -4403,7 +4509,10 @@ impl GroupGeneratorApp {
         response.on_hover_text(start_hint);
         ui.add_space(6.0);
         air_control(ui, 7, &mut self.air_options.window_min, 5..=360);
-        air_control(ui, 0, &mut self.air_options.first_delay_min, 0..=120);
+        if self.air_options.trigger == airtask::AirTrigger::Zone {
+            // On a timer each sortie has its own Start, minutes.
+            air_control(ui, 0, &mut self.air_options.first_delay_min, 0..=120);
+        }
         air_control(ui, 1, &mut self.air_options.period_min, 1..=60);
         // Skip a turn and Launch chance multiply in the mission; one number here.
         let before = overall_launch_pct(&self.air_options);
@@ -4547,13 +4656,17 @@ impl GroupGeneratorApp {
         if air {
             ui.checkbox(&mut self.map_missions[i].air_enabled, "Include in the mission")
                 .on_hover_text("Turn this off to keep the sortie on the map but leave it out of the file Generate writes.");
-            let mut weight = self.map_missions[i].air_weight.clamp(1, 10) as u32;
-            air_control(ui, 5, &mut weight, 1..=10);
-            self.map_missions[i].air_weight = weight as i32;
-            ui.label(
-                RichText::new(preference_note(&self.air_options, &self.map_missions, i))
-                    .color(c::NEUTRAL_700),
-            );
+            // On a timer every mark launches its own sortie (close ones are
+            // pushed apart), so there is nothing to pick between.
+            if self.air_options.trigger == airtask::AirTrigger::Zone {
+                let mut weight = self.map_missions[i].air_weight.clamp(1, 10) as u32;
+                air_control(ui, 5, &mut weight, 1..=10);
+                self.map_missions[i].air_weight = weight as i32;
+                ui.label(
+                    RichText::new(preference_note(&self.air_options, &self.map_missions, i))
+                        .color(c::NEUTRAL_700),
+                );
+            }
             let cap = crate::template::is_cap_group(&self.map_missions[i].root);
             if cap {
                 let mut shift = self.map_missions[i].cap_minutes.clamp(1, 180);
@@ -4578,6 +4691,15 @@ impl GroupGeneratorApp {
             }
             if self.air_options.trigger == airtask::AirTrigger::Clock {
                 ui.add_space(8.0);
+                let last = self.air_options.window_min.clamp(5, 360).saturating_sub(1);
+                let mut start = self.map_missions[i].air_start_min.min(last);
+                air_control(ui, 14, &mut start, 0..=last);
+                self.map_missions[i].air_start_min = start;
+                ui.label(
+                    RichText::new(start_note(&self.air_options, &self.map_missions, i))
+                        .color(c::NEUTRAL_700),
+                );
+                ui.add_space(8.0);
                 ui.label("Load the marks");
                 ui.horizontal(|ui| {
                     ui.set_min_height(28.0);
@@ -4597,7 +4719,11 @@ impl GroupGeneratorApp {
                         }
                     }
                 });
-                let cap = airtask::marks_that_fit(&self.air_options).max(1);
+                let cap = airtask::marks_that_fit(&airtask::starting_at(
+                    &self.air_options,
+                    Some(self.map_missions[i].air_start_min),
+                ))
+                .max(1);
                 let mut times = self.map_missions[i].air_runs.clamp(1, cap);
                 air_control(ui, 6, &mut times, 1..=cap);
                 self.map_missions[i].air_runs = times;
@@ -4934,7 +5060,7 @@ impl GroupGeneratorApp {
         }
         shell::hint(
             ui,
-            "A CAP sits over friendly ground. The map shows the front and the ground forces. Click that ground and you come back here. Shift and altitude can both be changed on the sortie after it is added. The shift is the gold bar on the timeline.",
+            "A CAP can patrol anywhere, over friendly or enemy ground. The map shows the front and the ground forces. Click the patrol point and you come back here. Shift and altitude can both be changed on the sortie after it is added. The shift is the gold bar on the timeline.",
             false,
         );
         self.air_picked_targets(ui, "CAP point");

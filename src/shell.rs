@@ -372,6 +372,31 @@ pub fn link(ui: &mut Ui, text: &str) -> Response {
     resp
 }
 
+/// `link` in the small grey of a hint, for quiet lines like the rail's version.
+fn link_muted(ui: &mut Ui, text: &str) -> Response {
+    let resp = ui.add(
+        egui::Label::new(RichText::new(text).small().color(c::NEUTRAL_700))
+            .sense(Sense::click())
+            .selectable(false),
+    );
+    let pad = ((28.0 - resp.rect.height()) / 2.0).max(0.0);
+    let hit = ui.interact(
+        resp.rect.expand2(Vec2::new(2.0, pad)),
+        resp.id.with("hit"),
+        Sense::click(),
+    );
+    let resp = resp.union(hit);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        let r = resp.rect.shrink2(Vec2::new(2.0, pad));
+        ui.painter().line_segment(
+            [r.left_bottom(), r.right_bottom()],
+            Stroke::new(1.0_f32, c::NEUTRAL_700),
+        );
+    }
+    resp
+}
+
 pub fn kbd(ui: &mut Ui, keys: &str) {
     egui::Frame::new()
         .stroke(Stroke::new(1.0_f32, c::DIVIDER))
@@ -897,15 +922,25 @@ pub fn dock_tab_widths<T>(
 pub struct RailClick {
     pub help: bool,
     pub reset: bool,
+    /// The version line was clicked (opens Settings › Version).
+    pub version: bool,
 }
 
 /// Left rail: the navigation tree. Top-level items are numbered (Ctrl 1–4)
 /// and children are indented under them, with a guide line down the left of
 /// each group. Every item is always shown. Help and Reset all sit at the
-/// bottom of the rail.
-pub fn nav_tree(ui: &mut Ui, items: &[(&str, u8)], selected: &mut usize) -> RailClick {
+/// bottom of the rail, with this copy's version above them and, when GitHub
+/// has a newer release (`newer`, its tag), a link to Settings › Version.
+pub fn nav_tree(
+    ui: &mut Ui,
+    items: &[(&str, u8)],
+    selected: &mut usize,
+    version: &str,
+    newer: Option<&str>,
+) -> RailClick {
     let mut help = false;
     let mut reset = false;
+    let mut version_clicked = false;
     ui.add_space(14.0);
     ui.label(RichText::new("IL-2 GROUP\nGENERATOR").font(FontId::new(17.0, heading_family())));
     ui.add_space(10.0);
@@ -1013,8 +1048,30 @@ pub fn nav_tree(ui: &mut Ui, items: &[(&str, u8)], selected: &mut usize) -> Rail
         {
             reset = true;
         }
+        ui.add_space(10.0);
+        if link_muted(ui, &format!("Version {version}"))
+            .on_hover_text("This copy's version. Settings › Version checks GitHub again.")
+            .clicked()
+        {
+            version_clicked = true;
+        }
+        if let Some(tag) = newer {
+            ui.add_space(8.0);
+            if link(ui, &format!("Newer release: {tag} ›"))
+                .on_hover_text(format!(
+                    "GitHub has {tag}; this copy is {version}. Settings › Version has the link."
+                ))
+                .clicked()
+            {
+                version_clicked = true;
+            }
+        }
     });
-    RailClick { help, reset }
+    RailClick {
+        help,
+        reset,
+        version: version_clicked,
+    }
 }
 
 // ── Readiness (README §10) ──────────────────────────────────────────────────

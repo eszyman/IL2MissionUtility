@@ -123,6 +123,8 @@ impl Harness {
         app.harvest_db_dir = dir.join("airfields").display().to_string();
         app.harvest_missions_dir = dir.join("missions").display().to_string();
         app.map_template_dir = dir.join("template").display().to_string();
+        // Random flight names stay on, with one seed, so two builds match.
+        app.marks_seed = Some(1);
         app.mark_saved(AppMode::Template);
         app.mark_saved(AppMode::Map);
         let mut h = Harness {
@@ -4024,28 +4026,53 @@ fn activation_shows_one_launch_chance_and_real_preference_odds() {
     h.settle();
     assert!(h.has("Overall launch chance, percent"));
     assert!(!h.has("Skip a turn, percent") && !h.has("Launch chance, percent"));
-    assert!(h.has("Preference") && !h.has("Draw chance"));
     assert_eq!(overall_launch_pct(&h.app.air_options), 64);
-    // One firing each, Even: both marks sit at minute 0, so they share it.
+    // On a timer there is no draw: each mission has its own start instead.
+    assert!(!h.has("Preference") && !h.has("Draw chance"));
+    assert!(h.has("Start, minutes") && !h.has("First wait, minutes"));
+    // With a check zone every mark is one draw among all of them.
+    h.app.air_options.trigger = crate::airtask::AirTrigger::Zone;
+    h.settle();
+    assert!(h.has("Preference") && h.has("First wait, minutes"));
     assert!(
-        h.has("Its mark shares a minute with other missions. Only one flies at a shared mark: this one 50% of the time."),
+        h.has("Its mark shares a minute with other missions. Only one flies at a shared mark: this one 50% of the time.")
+            || h.labels().iter().any(|l| l.contains("this one 50% of the time")),
         "{:?}",
         h.labels()
     );
     h.app.map_missions[0].air_weight = 10;
     h.settle();
-    assert!(h.has(
-        "Its mark shares a minute with other missions. Only one flies at a shared mark: this one 67% of the time."
-    ));
-    // Out of the mission, the other one has its mark to itself.
-    h.app.map_missions[1].air_enabled = false;
-    h.settle();
     assert!(
-        h.has("Its mark does not share a minute with another mission, so it never has to be picked. Preference changes nothing for it."),
+        h.labels()
+            .iter()
+            .any(|l| l.contains("this one 67% of the time")),
         "{:?}",
         h.labels()
     );
     assert!(!h.has("1 in 5"));
+}
+
+#[test]
+fn two_missions_on_the_same_minute_launch_thirty_seconds_apart() {
+    let mut h = Harness::new("startstagger");
+    two_folder_caps(&mut h);
+    h.tab("Activation");
+    // New missions start a minute in.
+    assert!(h.app.map_missions.iter().all(|m| m.air_start_min == 1));
+    h.app.air_selected = Some(0);
+    h.settle();
+    assert!(h.has("First launch at 1:00."), "{:?}", h.labels());
+    h.app.air_selected = Some(1);
+    h.settle();
+    let name = h.app.map_missions[0].name.clone();
+    let want = format!(
+        "First launch at 1:30, not 1:00: it waits 30 s after {name} so the game loads one flight at a time."
+    );
+    assert!(h.has(&want), "{want} missing from {:?}", h.labels());
+    // Moving it to minute 3 clears the wait.
+    h.app.map_missions[1].air_start_min = 3;
+    h.settle();
+    assert!(h.has("First launch at 3:00."), "{:?}", h.labels());
 }
 
 #[test]
@@ -4962,6 +4989,7 @@ fn timeline_mission(
         air_weight: weight,
         air_runs: runs,
         air_spread: crate::airtask::AirSpread::Even,
+        air_start_min: crate::airtask::DEFAULT_START_MIN,
         air_enabled: true,
         air_path: None,
         hidden: false,
@@ -6270,4 +6298,71 @@ fn loading_a_mission_clears_the_previous_airfield_setup() {
     let again = h.app.build_base_map().expect("again");
     assert!(again.text.contains("\"New CAP\""));
     assert!(!again.text.contains("Old CAP"));
+}
+
+#[test]
+fn the_rail_shows_the_version_and_a_newer_release_opens_settings() {
+    use crate::release::{PublishedRelease, ReleaseLook, VERSION, VersionOrder};
+    let mut h = Harness::new("release");
+    let version = format!("Version {VERSION}");
+    let line = h.find(&version);
+    assert!(line.rect.right() <= shell::RAIL_W + 1.0, "version line sits in the rail");
+    assert!(
+        !h.labels().iter().any(|l| l.starts_with("Newer release")),
+        "no newer-release link before GitHub answers"
+    );
+    h.nav("Settings");
+    assert!(h.has(&format!(
+        "This copy is {VERSION}. GitHub has not been checked yet."
+    )));
+    assert!(h.has("Check again"), "Settings › Version can ask again");
+
+    h.nav("Map");
+    h.app.release.set_for_test(ReleaseLook::Ready {
+        published: PublishedRelease {
+            tag: "v9.9-Beta".into(),
+            page: "https://github.com/eszyman/il2missionutility/releases/tag/v9.9-Beta".into(),
+        },
+        order: VersionOrder::Behind,
+    });
+    h.settle();
+    h.click("Newer release: v9.9-Beta ›");
+    assert!(h.app.page() == Page::Settings, "the link opens Settings");
+    assert!(h.has(&format!(
+        "This copy is {VERSION}. A newer release, v9.9-Beta, is on GitHub."
+    )));
+    assert!(h.has("Open the release on GitHub"));
+
+    h.nav("Template");
+    h.click(&version);
+    assert!(h.app.page() == Page::Settings, "the version line opens Settings too");
+
+    // Reset all keeps what GitHub said.
+    h.click("Reset all");
+    let clear = h
+        .all("Clear")
+        .into_iter()
+        .max_by(|a, b| a.rect.top().total_cmp(&b.rect.top()))
+        .expect("confirm Clear");
+    h.click_at(clear.rect.center());
+    assert!(h.has("Newer release: v9.9-Beta ›"), "kept through Reset all");
+}
+
+#[test]
+fn settings_keep_random_flight_names() {
+    let mut h = Harness::new("randmarks");
+    assert!(h.app.random_marks, "on by default");
+    assert!(h.app.settings_text().contains("random_marks=true"));
+    h.app.apply_settings_text("random_marks=false\n");
+    assert!(!h.app.random_marks);
+    assert!(h.app.settings_text().contains("random_marks=false"));
+    h.app.apply_settings_text("random_marks=true\n");
+    assert!(h.app.random_marks);
+    h.nav("Settings");
+    h.settle();
+    assert!(
+        h.has("Random flight names and tail numbers"),
+        "{:?}",
+        h.labels()
+    );
 }

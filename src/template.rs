@@ -3639,6 +3639,52 @@ fn same_unit_model(a: &CatalogUnit, b: &CatalogUnit) -> bool {
     script_type_id(&a.script).eq_ignore_ascii_case(script_type_id(&b.script))
 }
 
+/// Number every flight in seat order: the seat a flight follows is 0 and its
+/// wingmen are 1, 2, 3 … in the order they are listed.
+///
+/// The plane's name, tail code and NumberInFormation all come from this
+/// number, and the layout places seats in list order. Numbers picked up
+/// along the way (Follows clicked in some other order, a duplicated
+/// wingman, a removed seat, a capped In formation count, a file with a
+/// repeated slot) could repeat one: two "Red 19"s sharing slot 8 in a
+/// 16-ship B-29 box, with slot 15 never used. Generate renumbers first.
+pub fn renumber_flights(seats: &mut [TemplateSeat]) {
+    let len = seats.len();
+    let mut next: std::collections::HashMap<usize, i32> = std::collections::HashMap::new();
+    for (i, seat) in seats.iter_mut().enumerate() {
+        if let FlightRole::Follows(lead) = seat.role
+            && lead < len
+            && lead != i
+        {
+            let n = next.entry(lead).or_insert(1);
+            seat.number_in_formation = *n;
+            *n += 1;
+        }
+    }
+    for (i, seat) in seats.iter_mut().enumerate() {
+        if seat.role == FlightRole::Lead || next.contains_key(&i) {
+            seat.number_in_formation = 0;
+        }
+    }
+}
+
+/// True when two seats of one flight (a lead and the seats that follow it)
+/// carry the same formation number.
+pub fn flights_repeat_a_slot(seats: &[TemplateSeat]) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    for (i, seat) in seats.iter().enumerate() {
+        let flight = match seat.role {
+            FlightRole::Follows(lead) => lead,
+            FlightRole::Lead => i,
+            _ => continue,
+        };
+        if !seen.insert((flight, seat.number_in_formation)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Assign NumberInFormation for a lead and its followers: 0, 1, 2, …
 pub fn apply_formation_numbers(seats: &mut [TemplateSeat], lead: usize, count: u32) {
     let n = count.max(1);
@@ -5101,6 +5147,7 @@ pub fn generate_template(opts: &TemplateOptions) -> Result<Il2Entity, String> {
     }
     // Strike wingmen fly at the lead's height and count toward ALL DESTROYED.
     let mut synced = opts.clone();
+    renumber_flights(&mut synced.seats);
     sync_strike_flights(&mut synced.seats);
     let opts = &synced;
     let zone_in = opts.zone_in.max(200.0) as f64;
@@ -8581,6 +8628,14 @@ pub fn load_template(root: &Il2Entity, catalog: &[CatalogUnit]) -> Result<Templa
         .find_by_name("Zone IN")
         .filter(|z| z.block_type == "MCU_TR_Entity" || z.block_type.starts_with("MCU_"))
         .and_then(|z| z.pos_xz());
+    // A file written with a repeated slot (two "Red 19"s) would not match
+    // its own layout. Number such flights in list order again.
+    if flights_repeat_a_slot(&opts.seats) {
+        renumber_flights(&mut opts.seats);
+        warnings.push(
+            "Two aircraft in one flight had the same formation number. They are numbered in list order again; Generate writes each one its own name and tail code.".into(),
+        );
+    }
     infer_layout(&loaded, reference, &mut opts, &mut warnings);
 
     collect_dropped(root, &consumed, native_format, &mut warnings);
@@ -11907,6 +11962,112 @@ mod tests {
             .collect();
         assert_eq!(hops.iter().filter(|h| **h == Some(280.0)).count(), 1, "{hops:?}");
         assert_eq!(hops.iter().filter(|h| h.is_none()).count(), hops.len() - 1);
+    }
+
+    #[test]
+    fn a_repeated_slot_in_a_sixteen_ship_box_is_renumbered() {
+        // Erik's B29_VirginGroup: the 16th wingman carried slot 8, so it was
+        // written as a second "Red 19" with Red 19's tail code, and slot 15
+        // was never used.
+        let b29 = bundled_catalog()
+            .into_iter()
+            .find(|u| crate::model_spec::script_id(&u.script) == "simpleb29")
+            .unwrap();
+        let mut opts = TemplateOptions::default();
+        opts.place_layout = PlaceLayout::CombatBox;
+        opts.per_group = PlaceLayout::CombatBox.default_per_group();
+        opts.waypoint_count = 0;
+        append_seat(&mut opts.seats, b29.clone(), 16);
+        opts.seats[0].role = FlightRole::Lead;
+        for _ in 1..16 {
+            append_seat(&mut opts.seats, b29.clone(), 16);
+        }
+        assert!(
+            opts.seats[1..]
+                .iter()
+                .all(|s| s.role == FlightRole::Follows(0))
+        );
+        for seat in &mut opts.seats {
+            seat.altitude = 8_000.0;
+            seat.start_type = PlaneStart::Air.as_i32();
+        }
+        opts.seats[15].number_in_formation = 8;
+        let pack = generate_template(&opts).unwrap();
+        let mut slots = Vec::new();
+        let mut names = std::collections::HashSet::new();
+        let mut codes = std::collections::HashSet::new();
+        pack.for_each(&mut |e| {
+            if e.block_type == "Plane" {
+                let n: usize = e.property("NumberInFormation").unwrap().parse().unwrap();
+                slots.push(n);
+                assert!(names.insert(e.name().unwrap().to_string()), "repeated name");
+                assert!(
+                    codes.insert(e.property("TCode").unwrap().to_string()),
+                    "repeated TCode"
+                );
+                // The slot is the place the layout put it.
+                let (x, z) = e.pos_xz().unwrap();
+                let (fwd, right, _) = BLACK_THURSDAY_BOX[n];
+                assert!(
+                    (x - (ORIGIN_X + fwd)).abs() < 1.0 && (z - (ORIGIN_Z + right)).abs() < 1.0,
+                    "slot {n} at ({x}, {z})"
+                );
+            }
+        });
+        assert_eq!(slots, (0..16).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_file_with_a_repeated_slot_loads_as_its_combat_box() {
+        // Erik's B29_VirginGroup (2026-12-14), written before the fix: the
+        // 16th B-29 is a second "Red 19" in slot 8, which also kept the file
+        // from loading back as Combat Box.
+        let text = include_str!("../TemplateExamples/BomberMissions/B29_RepeatedSlot.Group");
+        let root = crate::parser::parse_group_file(text).unwrap();
+        let loaded = load_template(&root, &bundled_catalog()).unwrap();
+        assert_eq!(loaded.options.place_layout, PlaceLayout::CombatBox);
+        assert_eq!(loaded.options.per_group, 16);
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("same formation number"))
+        );
+        let pack = generate_template(&loaded.options).unwrap();
+        let mut planes = Vec::new();
+        pack.for_each(&mut |e| {
+            if e.block_type == "Plane" {
+                planes.push((
+                    e.name().unwrap().to_string(),
+                    e.property("NumberInFormation").unwrap().to_string(),
+                ));
+            }
+        });
+        let want: Vec<(String, String)> = (0..16)
+            .map(|n| (format!("Red {}", 11 + n), n.to_string()))
+            .collect();
+        assert_eq!(planes, want);
+    }
+
+    #[test]
+    fn renumbering_follows_seat_order_for_each_lead() {
+        let b29 = bundled_catalog()
+            .into_iter()
+            .find(|u| crate::model_spec::script_id(&u.script) == "simpleb29")
+            .unwrap();
+        let mut seats: Vec<TemplateSeat> = (0..6).map(|_| TemplateSeat::new(b29.clone())).collect();
+        seats[0].role = FlightRole::Lead;
+        seats[1].role = FlightRole::Follows(0);
+        seats[2].role = FlightRole::Follows(0);
+        seats[3].role = FlightRole::Lead;
+        seats[4].role = FlightRole::Follows(3);
+        seats[5].role = FlightRole::Follows(0);
+        for (i, n) in [5, 2, 2, 7, 1, 1].into_iter().enumerate() {
+            seats[i].number_in_formation = n;
+        }
+        renumber_flights(&mut seats);
+        let got: Vec<i32> = seats.iter().map(|s| s.number_in_formation).collect();
+        assert_eq!(got, vec![0, 1, 2, 0, 1, 3]);
     }
 
     #[test]
