@@ -18,9 +18,10 @@
 //! hop sits on the +X line unless that Goto stores an offset
 //! (`wp_north_m` / `wp_east_m`) or a loop (`loop_to`). Mission packages
 //! (`apply_mission_package`) fill those for a CAP diamond or a strike
-//! (formation by aircraft role, IP, 3 km AttackArea, time on target from
-//! a proximity over the target, home at high priority, a proximity at WP 2
-//! that ends the mission, Mission Complete). A B-29 lead gets the heavy
+//! (`light_strike_orders`: Pairs, IP, a waypoint on the target that starts
+//! a 3 km AttackArea and the time on target, out of bombs or ammo, Force
+//! Complete, home at high priority, Mission Complete, with both legs
+//! bounded by `OrderSpec::leg_failsafes`). A B-29 lead gets the heavy
 //! raid instead (`heavy_strike_orders`): Combat box (26) at 8000 m, IP at
 //! least 10 km out, bomb-run WP over the target (Area 10 km) → 1 km
 //! AttackArea 10 min medium, Time on Target from `Bombs Away` (a Complex
@@ -191,6 +192,21 @@ pub const BOMBS_AWAY_FAILSAFE_SLACK_S: f32 = 60.0;
 const ABORT_STAGGER_S: f64 = 0.05;
 /// Abort: the emergency drop runs first, then the flight is sent home.
 pub const ABORT_RTB_DELAY_S: f32 = 3.0;
+
+/// Light strike (everything but a B-29): the recipe of the F-51D, Yak-9P and
+/// IL-10 packages. MCU_Waypoint Area of the IP and of home.
+pub const LIGHT_WP_AREA_M: f32 = 1_000.0;
+/// The waypoint on the target. Arriving inside this Area starts the attack
+/// and the Time on Target together.
+pub const LIGHT_RUN_AREA_M: f32 = 5_000.0;
+/// The AttackArea runs until Force Complete, at medium priority.
+pub const LIGHT_ATTACK_S: f32 = 59_940.0;
+/// Longest time over the target with bombs or rockets. A guns-only flight
+/// stays [`STRIKE_TOT_S`].
+pub const LIGHT_TOT_S: f32 = 600.0;
+/// Pause after Force Complete, before the flight re-forms (the developers'
+/// IL-10 raid).
+pub const LIGHT_BREAK_S: f32 = 6.0;
 
 /// The B-29 (flyable or AI `simpleb29`). Heavy strikes fly the bomb run,
 /// height, formation and IP standoff of the developers' B-29 raid.
@@ -1139,6 +1155,11 @@ pub struct OrderSpec {
     /// With `bingo_exit`: how many aircraft must be out (or lost) to leave.
     /// 0 = the whole flight.
     pub bingo_count: u32,
+    /// Time on Target started by a waypoint: bound both legs with FAILSAFE IP
+    /// (until the attack starts) and FAILSAFE WP2, so a flight that misses a
+    /// waypoint still goes home and the sortie still ends. A proximity or
+    /// Bombs Away start always has them.
+    pub leg_failsafes: bool,
     /// Bombs Away Complex Trigger radius around the target.
     pub bombs_radius_m: f32,
     /// FAILSAFE TARGET fires this long after the AttackArea time runs out.
@@ -1177,6 +1198,7 @@ impl Default for OrderSpec {
             emergency_drop: false,
             bingo_guns: false,
             bingo_count: 0,
+            leg_failsafes: false,
             bombs_radius_m: BOMBS_AWAY_RADIUS_M as f32,
             bombs_failsafe_s: BOMBS_AWAY_FAILSAFE_SLACK_S,
         }
@@ -1390,23 +1412,62 @@ pub fn next_waypoint_number(seats: &[TemplateSeat]) -> u32 {
 }
 
 /// Insert a Goto WP order after `after`. The new hop is numbered one past the
-/// current highest WP. Events pointing at later orders are shifted. Returns
-/// the new order index after chain normalize.
+/// current highest WP. Events pointing at later orders are shifted, the
+/// wingmen's too. Returns the new order index after chain normalize.
 pub fn insert_goto_waypoint_after(seats: &mut [TemplateSeat], seat: usize, after: usize) -> usize {
     let n = next_waypoint_number(seats);
     let mut spec = OrderSpec::default();
     spec.kind = OrderKind::GotoWaypoint;
     spec.waypoint = n;
-    let idx = (after + 1).min(seats[seat].orders.len());
-    seats[seat].orders.insert(idx, spec);
-    for hook in &mut seats[seat].events {
-        if let EventThen::Order(i) = &mut hook.then {
-            if *i >= idx {
+    with_flight_events(seats, seat, |orders, events| {
+        let idx = (after + 1).min(orders.len());
+        orders.insert(idx, spec);
+        for hook in events.iter_mut() {
+            if let EventThen::Order(i) = &mut hook.then
+                && *i >= idx
+            {
                 *i += 1;
             }
         }
+        normalize_order_chain(orders, events, idx)
+    })
+}
+
+/// Edit `seat`'s orders with its own events and its wingmen's in one list.
+///
+/// A wingman takes no orders: its events (`EventThen::Order(i)`) point into
+/// its lead's order list. Inserting, removing or reordering the lead's orders
+/// has to move those indexes too. Before 2026-12-15 only the lead's own
+/// events moved, so adding a Formation at the top of a CAP left the three
+/// F-86 wingmen's Go Home on Goto WP 4 instead of WP 5, and WP 3 lost its
+/// link to Goto WP 4 (the patrol stopped after WP 3).
+pub fn with_flight_events<R>(
+    seats: &mut [TemplateSeat],
+    seat: usize,
+    edit: impl FnOnce(&mut Vec<OrderSpec>, &mut [EventHook]) -> R,
+) -> R {
+    let mut members = vec![seat];
+    if seats.get(seat).is_some_and(|s| s.role == FlightRole::Lead) {
+        for (i, other) in seats.iter().enumerate() {
+            if i != seat && other.role == FlightRole::Follows(seat) {
+                members.push(i);
+            }
+        }
     }
-    normalize_order_chain(&mut seats[seat].orders, &mut seats[seat].events, idx)
+    let mut events = Vec::new();
+    let mut counts = Vec::with_capacity(members.len());
+    for &i in &members {
+        counts.push(seats[i].events.len());
+        events.append(&mut seats[i].events);
+    }
+    let mut orders = std::mem::take(&mut seats[seat].orders);
+    let out = edit(&mut orders, &mut events);
+    seats[seat].orders = orders;
+    let mut rest = events.into_iter();
+    for (&i, &n) in members.iter().zip(&counts) {
+        seats[i].events = rest.by_ref().take(n).collect();
+    }
+    out
 }
 
 /// North (+X) and east (+Z) metres from the group origin for waypoint `wp_n`.
@@ -2269,10 +2330,20 @@ pub fn is_cap_group(group: &Il2Entity) -> bool {
         && group.find_by_name("Return to WP 1").is_some()
 }
 
+/// Orders the home waypoint half a second after the patrol is stopped.
+const CAP_HEAD_HOME: &str = "CAP Head Home";
+
 /// The patrol heads home when this timer fires. Goto WP 5 also runs Force
 /// Complete, and that pair in one pulse cancels the home waypoint, so the
-/// diamond keeps looping. The shift drops the current leg, turns the loop
-/// off, and orders WP 5 half a second later.
+/// diamond keeps looping. The shift drops the current leg, turns the patrol
+/// off (Return to WP 1 and every patrol Goto), and orders WP 5 half a second
+/// later. An abort (`Go Home Once …`, bingo fuel, damage, wounded) takes the
+/// same three steps instead of Goto WP 5. Reaching WP 5 runs MISSION END, so
+/// the flight is removed at home and its launch credit comes back.
+///
+/// IL-2 reads a Timer's `Random` as the percent chance that it fires. Until
+/// 2026-12-15 both timers were written with 0, so the shift never ended and
+/// a CAP stayed out until the package window removed it or its fuel ran out.
 pub fn ensure_cap_shift(group: &mut Il2Entity, minutes: u32) -> bool {
     if !is_cap_group(group) {
         return false;
@@ -2298,30 +2369,40 @@ pub fn ensure_cap_shift(group: &mut Il2Entity, minutes: u32) -> bool {
     let secs = f64::from(minutes) * 60.0;
     let mut next = group.max_index().saturating_add(1);
 
-    let head_id = if let Some(head) = group.find_by_name_mut("CAP Head Home") {
+    let head_id = if let Some(head) = group.find_by_name_mut(CAP_HEAD_HOME) {
         head.set_property("Time", format_time(BAKED_ORDER_DELAY));
-        head.set_property("Random", "0");
+        head.set_property("Random", "100");
         head.set_targets(vec![wp5]);
         head.index.unwrap_or(0)
     } else {
-        let mut head = timer("CAP Head Home", BAKED_ORDER_DELAY, &mut next, x, z + 20.0);
-        head.set_property("Random", "0");
+        let mut head = timer(CAP_HEAD_HOME, BAKED_ORDER_DELAY, &mut next, x, z + 20.0);
         head.set_targets(vec![wp5]);
         let id = head.index.unwrap_or(0);
         group.children.push(head);
         id
     };
 
+    // The patrol: the loop and the Goto timers of WP 1 to WP 4.
+    let mut patrol: Vec<i32> = loop_id.into_iter().collect();
+    for n in 1..=4 {
+        if let Some(id) = group
+            .find_by_name(&format!("Goto WP {n}"))
+            .filter(|node| node.block_type == "MCU_Timer")
+            .and_then(|node| node.index)
+        {
+            patrol.push(id);
+        }
+    }
     let mut shift_targets = Vec::new();
-    if let Some(loop_id) = loop_id {
+    if !patrol.is_empty() {
         let stop_id = if let Some(stop) = group.find_by_name_mut("Stop Patrol") {
-            stop.set_objects(vec![loop_id]);
-            stop.set_targets(vec![loop_id]);
+            stop.set_objects(patrol.clone());
+            stop.set_targets(patrol.clone());
             stop.index.unwrap_or(0)
         } else {
             let mut stop = mcu("MCU_Deactivate", "Stop Patrol", &mut next, x, z + 40.0);
-            stop.set_objects(vec![loop_id]);
-            stop.set_targets(vec![loop_id]);
+            stop.set_objects(patrol.clone());
+            stop.set_targets(patrol.clone());
             let id = stop.index.unwrap_or(0);
             group.children.push(stop);
             id
@@ -2333,16 +2414,62 @@ pub fn ensure_cap_shift(group: &mut Il2Entity, minutes: u32) -> bool {
     }
     shift_targets.push(head_id);
 
-    if let Some(shift) = group.find_by_name_mut("CAP Shift") {
-        shift.set_property("Time", format_time(secs));
-        shift.set_property("Random", "0");
-        shift.set_targets(shift_targets);
-        return true;
+    // Aborts go home the same way as the end of the shift.
+    let goto_home = group
+        .find_by_name("Goto WP 5")
+        .filter(|node| node.block_type == "MCU_Timer")
+        .and_then(|node| node.index);
+    if let Some(goto_home) = goto_home {
+        group.for_each_mut(&mut |node| {
+            if node.block_type == "MCU_Counter"
+                && node.name().is_some_and(|n| n.starts_with("Go Home Once"))
+                && node.targets.contains(&goto_home)
+            {
+                let mut targets: Vec<i32> = node
+                    .targets
+                    .iter()
+                    .copied()
+                    .filter(|t| *t != goto_home)
+                    .collect();
+                targets.extend(shift_targets.iter().copied());
+                node.set_targets(targets);
+            }
+        });
     }
-    let mut shift = timer("CAP Shift", secs, &mut next, x, z);
-    shift.set_property("Random", "0");
-    shift.set_targets(shift_targets);
-    group.children.push(shift);
+    // Home: the flight is removed there, and the side gets its credit back.
+    if let Some(end) = group
+        .find_by_name("MISSION END")
+        .filter(|node| node.block_type == "MCU_Timer")
+        .and_then(|node| node.index)
+        && let Some(home) = group.find_by_name_mut("WP 5")
+        && !home.targets.contains(&end)
+    {
+        home.append_target(end);
+    }
+
+    let shift_id = if let Some(shift) = group.find_by_name_mut("CAP Shift") {
+        shift.set_property("Time", format_time(secs));
+        shift.set_property("Random", "100");
+        shift.set_targets(shift_targets);
+        shift.index
+    } else {
+        let mut shift = timer("CAP Shift", secs, &mut next, x, z);
+        shift.set_targets(shift_targets);
+        let id = shift.index;
+        group.children.push(shift);
+        id
+    };
+    // The bring-up timer starts the shift, whatever brings the flight up: a
+    // mark, or a player in the check zone.
+    if let Some(shift_id) = shift_id {
+        group.for_each_mut(&mut |node| {
+            if node.block_type == "MCU_Timer"
+                && matches!(node.name(), Some("MISSION BEGIN") | Some("SPAWN UNITS"))
+            {
+                node.append_target(shift_id);
+            }
+        });
+    }
     true
 }
 
@@ -2564,7 +2691,22 @@ pub fn retime_strike_failsafes(group: &mut Il2Entity) {
             attack = e.pos_xz();
         }
     });
-    let ip_s = failsafe_seconds(horiz_m(home, ip), speed, 2.0);
+    // With bounded legs FAILSAFE IP runs until the waypoint on the target.
+    let mut to_target = false;
+    if let Some(off) = group
+        .find_by_name(&format!("Deactivate {FAILSAFE_IP}"))
+        .and_then(|e| e.index)
+    {
+        group.for_each(&mut |e| {
+            to_target |= e.block_type == "MCU_Waypoint"
+                && e.name().is_some_and(|n| n != "WP 1")
+                && e.targets.contains(&off);
+        });
+    }
+    let run_leg = attack
+        .filter(|_| to_target)
+        .map_or(0.0, |at| horiz_m(ip, at));
+    let ip_s = failsafe_seconds(horiz_m(home, ip) + run_leg, speed, 2.0);
     let home_leg = match attack {
         Some(at) => horiz_m(at, home).max(horiz_m(ip, home)),
         None => horiz_m(ip, home),
@@ -2572,6 +2714,99 @@ pub fn retime_strike_failsafes(group: &mut Il2Entity) {
     let wp2_s = failsafe_seconds(home_leg, speed, 3.0);
     set_failsafe_time(group, FAILSAFE_IP, ip_s);
     set_failsafe_time(group, FAILSAFE_WP2, wp2_s);
+}
+
+/// Give each flight that was sent to its own target the time for its own
+/// route. [`retime_strike_failsafes`] works from the first flight's route and
+/// writes it to every flight. A time is only ever made longer.
+fn lengthen_flight_failsafes(group: &mut Il2Entity) {
+    struct Node {
+        block: String,
+        name: String,
+        at: Option<(f64, f64)>,
+        speed: f64,
+        engage: bool,
+        targets: Vec<i32>,
+        objects: Vec<i32>,
+    }
+    let mut nodes: HashMap<i32, Node> = HashMap::new();
+    group.for_each(&mut |e| {
+        if let Some(id) = e.index {
+            nodes.insert(
+                id,
+                Node {
+                    block: e.block_type.clone(),
+                    name: e.name().unwrap_or("").to_string(),
+                    at: e.pos_xz(),
+                    speed: e
+                        .property("Speed")
+                        .and_then(|s| s.trim().parse().ok())
+                        .unwrap_or(100.0),
+                    engage: is_engage_area(e),
+                    targets: e.targets.clone(),
+                    objects: e.objects.clone(),
+                },
+            );
+        }
+    });
+    // The Goto timer that starts a failsafe also orders the waypoint it guards.
+    let waypoint_of = |failsafe: i32| {
+        nodes
+            .values()
+            .filter(|n| n.block == "MCU_Timer" && n.targets.contains(&failsafe))
+            .flat_map(|n| n.targets.iter())
+            .find_map(|id| nodes.get(id).filter(|n| n.block == "MCU_Waypoint"))
+    };
+    let mut times: HashMap<i32, f64> = HashMap::new();
+    for (&ip_failsafe, timer) in &nodes {
+        let Some(suffix) = timer.name.strip_prefix(FAILSAFE_IP) else {
+            continue;
+        };
+        let home_name = format!("{FAILSAFE_WP2}{suffix}");
+        let off_name = format!("Deactivate {FAILSAFE_IP}{suffix}");
+        let id_of = |name: &str| nodes.iter().find(|(_, n)| n.name == name).map(|(id, _)| *id);
+        let (Some(ip), Some(home_failsafe)) = (waypoint_of(ip_failsafe), id_of(&home_name)) else {
+            continue;
+        };
+        let Some(home) = waypoint_of(home_failsafe) else {
+            continue;
+        };
+        let attack = nodes.values().find(|n| {
+            n.block == "MCU_CMD_AttackArea"
+                && !n.engage
+                && n.objects.iter().any(|lead| ip.objects.contains(lead))
+        });
+        let (Some(ip_at), Some(home_at), Some(target)) =
+            (ip.at, home.at, attack.and_then(|n| n.at))
+        else {
+            continue;
+        };
+        // With bounded legs the failsafe runs until the waypoint on the target.
+        let to_target = id_of(&off_name).is_some_and(|off| {
+            nodes
+                .values()
+                .any(|n| n.block == "MCU_Waypoint" && n.at != ip.at && n.targets.contains(&off))
+        });
+        let run = if to_target { horiz_m(ip_at, target) } else { 0.0 };
+        times.insert(
+            ip_failsafe,
+            failsafe_seconds(horiz_m(home_at, ip_at) + run, ip.speed, 2.0),
+        );
+        let back = horiz_m(target, home_at).max(horiz_m(ip_at, home_at));
+        times.insert(home_failsafe, failsafe_seconds(back, ip.speed, 3.0));
+    }
+    group.for_each_mut(&mut |e| {
+        let Some(seconds) = e.index.and_then(|id| times.get(&id)).copied() else {
+            return;
+        };
+        let now: f64 = e
+            .property("Time")
+            .and_then(|t| t.trim().parse().ok())
+            .unwrap_or(0.0);
+        if seconds > now + 0.05 {
+            e.set_property("Time", format_time(seconds));
+        }
+    });
 }
 
 fn set_failsafe_time(group: &mut Il2Entity, name: &str, seconds: f64) {
@@ -2598,6 +2833,231 @@ pub struct FlightAttack {
     pub ordinal: usize,
     /// Flight lead this area commands, or "Flight N" when that is not one lead.
     pub lead_name: String,
+}
+
+/// Written in `Desc` where the user ticked AI RTB. On an aircraft it stands
+/// alone; on an airfield or air start it is followed by the positions in the
+/// plane list (`AI RTB 1,3`), because list entries have no `Desc`.
+const RTB_CHOSEN: &str = "AI RTB";
+
+/// Write the AI RTB choice on an aircraft. The mark is what tells a choice
+/// from the `AiRTBDecision 1` that older files and the game's own groups carry
+/// on every aircraft.
+pub fn set_ai_rtb(plane: &mut Il2Entity, on: bool) {
+    plane.set_existing_property("AiRTBDecision", i32::from(on).to_string());
+    if on && plane.property("AiRTBDecision").is_some() {
+        plane.set_property("Desc", format!("\"{RTB_CHOSEN}\""));
+    } else if ai_rtb_chosen(plane) {
+        plane.set_property("Desc", "\"\"");
+    }
+}
+
+/// True when the user ticked AI RTB for this aircraft.
+pub fn ai_rtb_chosen(plane: &Il2Entity) -> bool {
+    desc_text(plane) == RTB_CHOSEN && plane.property("AiRTBDecision").map(str::trim) == Some("1")
+}
+
+/// Write which entries of an airfield's plane list have AI RTB ticked.
+pub fn mark_field_rtb(field: &mut Il2Entity, chosen: &[bool]) {
+    let list: Vec<String> = chosen
+        .iter()
+        .enumerate()
+        .filter(|(_, on)| **on)
+        .map(|(i, _)| (i + 1).to_string())
+        .collect();
+    if !list.is_empty() {
+        field.set_property("Desc", format!("\"{RTB_CHOSEN} {}\"", list.join(",")));
+    } else if desc_text(field).starts_with(RTB_CHOSEN) {
+        field.set_property("Desc", "\"\"");
+    }
+}
+
+/// True when entry `index` of this airfield's plane list has AI RTB ticked.
+pub fn field_rtb_chosen(field: &Il2Entity, index: usize) -> bool {
+    desc_text(field)
+        .strip_prefix(RTB_CHOSEN)
+        .is_some_and(|rest| {
+            rest.split(',')
+                .any(|n| n.trim().parse::<usize>() == Ok(index + 1))
+        })
+}
+
+fn desc_text(entity: &Il2Entity) -> &str {
+    entity.property("Desc").unwrap_or("").trim().trim_matches('"')
+}
+
+/// Turn AI RTB off on every aircraft under `root` that the user did not tick
+/// it for. With it on, an aircraft that is damaged, or out of fuel or
+/// ammunition, leaves its orders and lands at the nearest runway of either
+/// side: DPRK strike flights sent at Seoul landed there, and Yaks at Kimpo
+/// before that. The mission logic brings every flight home, so nothing needs
+/// it. Returns (turned off, left on because it was ticked).
+pub fn ground_ai_rtb(root: &mut Il2Entity) -> (usize, usize) {
+    let (mut off, mut kept) = (0usize, 0usize);
+    let on = |e: &Il2Entity, key: &str| e.property(key).is_some_and(|v| v.trim() != "0");
+    root.for_each_mut(&mut |e| {
+        if e.block_type == "Plane" && on(e, "AiRTBDecision") {
+            if ai_rtb_chosen(e) {
+                kept += 1;
+            } else {
+                e.set_property("AiRTBDecision", "0");
+                off += 1;
+            }
+        }
+        if e.block_type != "Airfield" {
+            return;
+        }
+        let mut chosen = Vec::new();
+        for list in e.children.iter().filter(|c| c.block_type == "Planes") {
+            for _ in &list.children {
+                chosen.push(field_rtb_chosen(e, chosen.len()));
+            }
+        }
+        let entries = e
+            .children
+            .iter_mut()
+            .filter(|c| c.block_type == "Planes")
+            .flat_map(|list| list.children.iter_mut());
+        for (entry, chosen) in entries.zip(chosen) {
+            if !on(entry, "AIRTBDecision") {
+                continue;
+            }
+            if chosen {
+                kept += 1;
+            } else {
+                entry.set_property("AIRTBDecision", "0");
+                off += 1;
+            }
+        }
+    });
+    (off, kept)
+}
+
+/// Switches a strike's `MISSION END` off once it has fired, and on again when
+/// the flight is brought up.
+const END_ONCE_OFF: &str = "End Once Off";
+const END_ONCE_ON: &str = "End Once On";
+
+/// Let the sortie of a single strike flight end once. `ALL DESTROYED`, the home
+/// waypoint, `WP 2 Prox` and `FAILSAFE WP2` all pulse `MISSION END`, and the
+/// long failsafe kept running after the flight was shot down: it ended the
+/// sortie again minutes later and gave back a second launch credit. Now
+/// `MISSION END` switches itself off and the bring-up timer switches it on.
+/// Several flights already end once, through `FLIGHTS HOME`. Saved sorties
+/// keep their logic, so this runs on them too. Returns how many changed.
+pub fn end_strikes_once(root: &mut Il2Entity) -> usize {
+    fn direct<'a>(group: &'a Il2Entity, name: &str) -> Option<&'a Il2Entity> {
+        let found = group.find_by_name(name)?;
+        (found.block_type == "MCU_Timer").then_some(found)
+    }
+    fn walk(group: &mut Il2Entity, next: &mut i32) -> usize {
+        let mut changed = 0;
+        for child in group.children.iter_mut().filter(|c| c.block_type == "Group") {
+            changed += walk(child, next);
+        }
+        if changed > 0
+            || group.find_by_name(END_ONCE_OFF).is_some()
+            || group.find_by_name(FLIGHTS_HOME).is_some()
+            || direct(group, FAILSAFE_WP2).is_none()
+        {
+            return changed;
+        }
+        let Some(end) = direct(group, "MISSION END").and_then(|e| e.index) else {
+            return 0;
+        };
+        let Some(bring_up) = direct(group, "MISSION BEGIN")
+            .or_else(|| direct(group, "SPAWN UNITS"))
+            .and_then(|e| e.index)
+        else {
+            return 0;
+        };
+        let (x, z) = direct(group, "MISSION END")
+            .and_then(|e| e.pos_xz())
+            .unwrap_or((0.0, 0.0));
+        let mut off = mcu("MCU_Deactivate", END_ONCE_OFF, next, x, z + MCU_GAP);
+        off.set_targets(vec![end]);
+        off.set_objects(vec![end]);
+        let mut on = mcu("MCU_Activate", END_ONCE_ON, next, x, z + MCU_GAP * 2.0);
+        on.set_targets(vec![end]);
+        on.set_objects(vec![end]);
+        let (off_id, on_id) = (off.index.unwrap_or(0), on.index.unwrap_or(0));
+        let mut holder = None;
+        for (i, child) in group.children.iter().enumerate() {
+            if child.block_type == "Group" && child.find_by_name("MISSION END").is_some() {
+                holder = Some(i);
+            }
+        }
+        let home = match holder {
+            Some(i) => &mut group.children[i],
+            None => &mut *group,
+        };
+        home.children.extend([off, on]);
+        group.for_each_mut(&mut |e| {
+            if e.index == Some(end) {
+                e.append_target(off_id);
+            } else if e.index == Some(bring_up) {
+                e.append_target(on_id);
+            }
+        });
+        1
+    }
+    let mut next = root.max_index().saturating_add(1);
+    walk(root, &mut next)
+}
+
+/// Put right every [`WP2_PROX`] in a saved group. Until 2026-12-16 it also
+/// carried `PlaneCoalitions`, and any friendly aircraft near the lead ended
+/// the strike and took its aircraft away. The distance was the waypoint's area
+/// without the flight's height, so the mark on the ground was out of reach or
+/// the circle around it too small. Returns how many changed.
+pub fn repair_home_prox(root: &mut Il2Entity) -> usize {
+    let mut fixed = 0usize;
+    // The home order arms the proximity and gives the waypoint: same timer.
+    let mut area: HashMap<i32, f64> = HashMap::new();
+    root.for_each(&mut |e| {
+        if e.block_type == "MCU_Waypoint"
+            && let (Some(id), Some(bubble)) = (e.index, waypoint_bubble_m(e))
+        {
+            area.insert(id, bubble);
+        }
+    });
+    let mut bubble: HashMap<i32, f64> = HashMap::new();
+    root.for_each(&mut |e| {
+        if e.block_type == "MCU_Timer"
+            && let Some(reach) = e.targets.iter().find_map(|id| area.get(id))
+        {
+            bubble.extend(e.targets.iter().map(|id| (*id, *reach)));
+        }
+    });
+    root.for_each_mut(&mut |e| {
+        if e.block_type != "MCU_Proximity"
+            || e.objects.len() < 2
+            || !e.name().is_some_and(|n| n.starts_with(WP2_PROX))
+        {
+            return;
+        }
+        let before = e.properties.len();
+        e.properties.retain(|(key, _)| key != "PlaneCoalitions");
+        let mut changed = e.properties.len() != before;
+        let number = |key: &str| e.property(key).and_then(|v| v.trim().parse::<f64>().ok());
+        if let (Some(reach), Some(height)) = (number("Distance"), number("YPos")) {
+            let need = e
+                .index
+                .and_then(|id| bubble.get(&id))
+                .map(|area| (area + 100.0).hypot(height));
+            let wide = match need {
+                Some(need) if reach < need - 1.0 => Some(need),
+                None if reach < height => Some(reach.hypot(height)),
+                _ => None,
+            };
+            if let Some(wide) = wide {
+                e.set_property("Distance", format!("{wide:.0}"));
+                changed = true;
+            }
+        }
+        fixed += usize::from(changed);
+    });
+    fixed
 }
 
 struct PlaneSeat {
@@ -2729,6 +3189,7 @@ pub fn place_flight_attack_areas(group: &mut Il2Entity, aims: &[(usize, f64, f64
             e.set_property("ZPos", format!("{z:.3}"));
         }
     });
+    lengthen_flight_failsafes(group);
 }
 
 fn plane_seats(root: &Il2Entity) -> Vec<PlaneSeat> {
@@ -2859,8 +3320,7 @@ pub fn apply_mission_package(
         }
         MissionPackage::Strike => {
             let script = seats[seat].unit.script.clone();
-            let skill = seats[seat].skill;
-            seats[seat].orders = strike_orders(base, western, &script, skill);
+            seats[seat].orders = strike_orders(base, western, &script);
             force_strike_airstart(seats, seat);
             strike_arm(seats, seat)
         }
@@ -2908,6 +3368,22 @@ pub fn apply_mission_package(
             " Aborts when {} of {flight} are killed or damaged (change it on the lead).",
             seats[seat].abort_losses
         ));
+    } else if package == MissionPackage::Strike {
+        // Half the flight killed, as in the saved packages. One aircraft has
+        // nothing left to abort with.
+        let flight = flight_planes(seats, seat).len();
+        seats[seat].abort_losses = if flight > 1 {
+            default_abort_losses(flight)
+        } else {
+            0
+        };
+        seats[seat].abort_on_damage = false;
+        if flight > 1 {
+            detail.push_str(&format!(
+                " Aborts when {} of {flight} are killed (change it on the lead).",
+                seats[seat].abort_losses
+            ));
+        }
     }
     detail.push_str(
         " OnKilled on each attacker ticks ALL DESTROYED, which pulses MISSION END once when every attacker is gone.",
@@ -2957,9 +3433,19 @@ fn placed_goto(
     spec
 }
 
+/// The CAP's formation: V-Form, the finger-four / inverted V the Korea list
+/// starts with. Fighters fly it loose (`formation_density`).
+pub const CAP_FORMATION: i32 = AIR_V_FORM;
+
 fn cap_orders(base: u32, spacing: f32, rtb_north: f32, rtb_east: f32) -> Vec<OrderSpec> {
     let d = spacing;
+    let form = OrderSpec {
+        kind: OrderKind::Formation,
+        formation_type: CAP_FORMATION,
+        ..OrderSpec::default()
+    };
     vec![
+        form,
         placed_goto(base, 0, d, 0.0, None),
         placed_goto(base + 1, 0, 0.0, d, None),
         placed_goto(base + 2, 0, -d, 0.0, None),
@@ -2968,37 +3454,82 @@ fn cap_orders(base: u32, spacing: f32, rtb_north: f32, rtb_east: f32) -> Vec<Ord
     ]
 }
 
-fn strike_orders(base: u32, western: bool, script: &str, skill: i32) -> Vec<OrderSpec> {
+/// The orders of **+ Mission › Strike**. A B-29 flies the heavy raid; every
+/// other aircraft flies the light strike.
+fn strike_orders(base: u32, western: bool, script: &str) -> Vec<OrderSpec> {
     if is_heavy_bomber(script) {
-        return heavy_strike_orders(base, western, script);
+        heavy_strike_orders(base, western, script)
+    } else {
+        light_strike_orders(base, western, script)
     }
+}
+
+/// The recipe of the saved F-51D, Yak-9P and IL-10 packages: the IP, a
+/// waypoint on the target whose Area starts the attack and the Time on Target
+/// together, out when the flight has nothing left to drop (or fire) or the
+/// time is up, Force Complete, a pause, re-form, home. No trigger over the
+/// target is involved. The run is numbered after the home hop so WP 1 stays
+/// the IP and WP 2 stays home, as in the heavy strike.
+fn light_strike_orders(base: u32, western: bool, script: &str) -> Vec<OrderSpec> {
     let geo = strike_geometry(western, STRIKE_START_M);
-    let window = strike_window_s(skill);
-    let mut form = OrderSpec::default();
-    form.kind = OrderKind::Formation;
-    // Attack aircraft: Column - Flights wedge. Fighters: Column - Pairs.
-    // Bombers: Heavy - Wedge. Not the Great Battles Wedge id 20.
-    form.formation_type = air_formation_id(script);
-    let mut attack = OrderSpec::default();
-    attack.kind = OrderKind::AttackArea;
-    attack.priority = 2;
-    attack.time_s = window;
-    attack.attack_area = DEFAULT_ATTACK_AREA_M;
-    // Attack Ground, not Attack Ground Targets. OnAreaAttacked only fires for
-    // Attack Ground, and a strike on units does not use that report.
-    attack.set_attack_area_target(AttackAreaTarget::Ground);
-    let mut tot = OrderSpec::default();
-    tot.kind = OrderKind::TimeOnTarget;
-    tot.time_s = STRIKE_TOT_S;
-    tot.proximity_start = true;
-    let mut done = OrderSpec::default();
-    done.kind = OrderKind::MissionComplete;
+    let form = OrderSpec {
+        kind: OrderKind::Formation,
+        // Fighters and attack aircraft fly Pairs, as in the saved packages.
+        formation_type: match air_formation_id(script) {
+            AIR_COLUMN_PAIRS | AIR_FLIGHTS_WEDGE => AIR_PAIRS,
+            other => other,
+        },
+        ..OrderSpec::default()
+    };
+    let guns_only = payloads::strike_payload_id(script).is_none();
+    let mut ip = placed_goto(base, 1, geo.ip_north, geo.ip_east, None);
+    ip.wp_area_m = Some(LIGHT_WP_AREA_M);
+    let mut run = placed_goto(base + 2, 1, 0.0, 0.0, None);
+    run.wp_area_m = Some(LIGHT_RUN_AREA_M);
+    // Units in the open. The Map changes this to Attack Ground for a bridge,
+    // a dam, or an airbase the flight can bomb.
+    let mut attack = OrderSpec {
+        kind: OrderKind::AttackArea,
+        priority: 1,
+        time_s: LIGHT_ATTACK_S,
+        attack_area: DEFAULT_ATTACK_AREA_M,
+        ..OrderSpec::default()
+    };
+    attack.set_attack_area_target(AttackAreaTarget::GroundTargets);
+    let tot = OrderSpec {
+        kind: OrderKind::TimeOnTarget,
+        time_s: if guns_only { STRIKE_TOT_S } else { LIGHT_TOT_S },
+        bingo_exit: true,
+        bingo_guns: guns_only,
+        leg_failsafes: true,
+        ..OrderSpec::default()
+    };
+    let break_off = OrderSpec {
+        kind: OrderKind::ForceComplete,
+        priority: 2,
+        ..OrderSpec::default()
+    };
+    let pause = OrderSpec {
+        kind: OrderKind::Timer,
+        time_s: LIGHT_BREAK_S,
+        ..OrderSpec::default()
+    };
+    let mut home = placed_goto(base + 1, 2, geo.start_north, geo.start_east, None);
+    home.wp_area_m = Some(LIGHT_WP_AREA_M);
+    let done = OrderSpec {
+        kind: OrderKind::MissionComplete,
+        ..OrderSpec::default()
+    };
     vec![
-        form,
-        placed_goto(base, 1, geo.ip_north, geo.ip_east, None),
+        form.clone(),
+        ip,
+        run,
         attack,
         tot,
-        placed_goto(base + 1, 2, geo.start_north, geo.start_east, None),
+        break_off,
+        pause,
+        form,
+        home,
         done,
     ]
 }
@@ -3082,16 +3613,17 @@ pub fn default_abort_losses(flight_size: usize) -> u32 {
     flight_size.max(1).div_ceil(2) as u32
 }
 
-/// Is `lead` flying a strike whose Time on Target is started by the target
-/// (proximity or Bombs Away)? Those flights are kept in one piece on export.
+/// Is `lead` flying a strike package: a Time on Target started by the target
+/// (proximity or Bombs Away), or by a waypoint with bounded legs? Those flights are kept in one piece on export.
 pub fn is_strike_lead(seats: &[TemplateSeat], lead: usize) -> bool {
     let orders = &seats[lead].orders;
     seats[lead].unit.is_air()
         && orders.iter().any(|o| o.kind == OrderKind::AttackArea)
         && orders.iter().any(|o| o.kind == OrderKind::MissionComplete)
-        && orders
-            .iter()
-            .any(|o| o.kind == OrderKind::TimeOnTarget && (o.proximity_start || o.bombs_start))
+        && orders.iter().any(|o| {
+            o.kind == OrderKind::TimeOnTarget
+                && (o.proximity_start || o.bombs_start || o.leg_failsafes)
+        })
 }
 
 /// Keep strike flights in one piece. Each wingman takes the lead's height
@@ -3159,7 +3691,12 @@ pub fn sync_strike_flights(seats: &mut [TemplateSeat]) -> usize {
 }
 
 fn strike_arm(seats: &mut [TemplateSeat], lead: usize) -> String {
-    let shape = formation_label(air_formation_id(&seats[lead].unit.script), UnitKind::Plane);
+    let formation = seats[lead]
+        .orders
+        .iter()
+        .find(|o| o.kind == OrderKind::Formation)
+        .map_or(air_formation_id(&seats[lead].unit.script), |o| o.formation_type);
+    let shape = formation_label(formation, UnitKind::Plane);
     let route = strike_route_sentence(seats, lead, &shape);
     let mut lead_summary = None;
     let mut missing = false;
@@ -3195,10 +3732,21 @@ fn strike_route_sentence(seats: &[TemplateSeat], lead: usize, shape: &str) -> St
             HEAVY_ATTACK_S / 60.0,
         );
     }
-    let skill = seats[lead].skill.clamp(0, 4);
+    let tot = seats[lead]
+        .orders
+        .iter()
+        .find(|o| o.kind == OrderKind::TimeOnTarget);
+    let minutes = tot.map_or(LIGHT_TOT_S, |o| o.time_s) / 60.0;
+    let out_of = if tot.is_some_and(|o| o.bingo_guns) {
+        "gun ammunition"
+    } else {
+        "bombs"
+    };
     format!(
-        "{shape}, IP 8 km, AttackArea 3 km. The lead ({}) stays over the target for 8 min. Time on Target starts when that lead is within a proximity of an opposite-coalition fake object at the target (50% of the attack area). PULSE OUT arms that proximity, and Deactivate Units turns it off on cleanup. The flight then goes to WP 2. A proximity at WP 2 ends the mission. FAILSAFE IP scrubs to WP 2 after twice the IP leg. FAILSAFE WP2 pulses MISSION END after three times the leg home. Zone Out will not end the mission.",
-        skill_label(skill)
+        "{shape}, IP {:.0} km. A waypoint on the target (Area {:.0} km) starts a {:.0} km AttackArea on ground targets and the Time on Target together. The flight leaves when every aircraft is out of {out_of} or lost, or after {minutes:.0} min: Force Complete, {LIGHT_BREAK_S:.0} s, re-form, WP 2. FAILSAFE IP sends it home if the attack has not started after twice the way out. FAILSAFE WP2 ends the mission after three times the leg home. Zone Out will not end the mission. Engage enemy aircraft is off; add it from + Event.",
+        STRIKE_IP_M / 1000.0,
+        LIGHT_RUN_AREA_M / 1000.0,
+        DEFAULT_ATTACK_AREA_M / 1000.0,
     )
 }
 
@@ -3405,7 +3953,9 @@ impl TemplateSeat {
         let vulnerable = prop_bool(&unit.object, "Vulnerable", true);
         let engageable = prop_bool(&unit.object, "Engageable", true);
         let limit_ammo = prop_bool(&unit.object, "LimitAmmo", true);
-        let ai_rtb = prop_bool(&unit.object, "AiRTBDecision", false);
+        // Off for every new aircraft, whatever its prototype says. See
+        // `ground_ai_rtb`. A loaded one is on only where it was ticked here.
+        let ai_rtb = false;
         let mut start_type =
             PlaneStart::stored_for_altitude(prop_i32(&unit.object, "StartType", 0), altitude);
         if unit.is_air() && altitude <= 0.0 {
@@ -6159,6 +6709,7 @@ pub fn generate_template(opts: &TemplateOptions) -> Result<Il2Entity, String> {
         root.children.push(orders_g);
     }
     root.children.push(wps_g);
+    end_strikes_once(&mut root);
     Ok(root)
 }
 
@@ -7347,12 +7898,15 @@ fn wire_strike_package(
         if !bombs
             && !prox
             && !bingo_exit
+            && !tot_spec.is_some_and(|o| o.leg_failsafes)
             && opts.seats[si].abort_losses == 0
             && opts.seats[si].engage_enemy_m <= 0.0
         {
             continue;
         }
         let triggered = bombs || prox;
+        // A waypoint starts the time, and failsafes bound the legs.
+        let bounded = !triggered && tot_spec.is_some_and(|o| o.leg_failsafes);
         // What the Time on Target pulses when it runs out (the next order).
         let exit_targets: Vec<i32> = emitted[si][layout.tot].delay.targets.clone();
         // Heavy strike: IP, then the bomb-run hop, then the AttackArea. A
@@ -7391,9 +7945,9 @@ fn wire_strike_package(
         } else {
             "[2]"
         };
-        if !triggered {
-            // Waypoint-started Time on Target: no failsafes or proximities,
-            // only the leave-early exit and abort.
+        if !triggered && !bounded {
+            // Waypoint-started Time on Target without failsafes: only the
+            // leave-early exit and abort.
             // The Time on Target timer too: an aborted flight must not be
             // sent through the post-attack orders again when it runs out.
             let mut route = vec![wp1_id];
@@ -7461,8 +8015,15 @@ fn wire_strike_package(
                 .and_then(|v| v.parse::<f64>().ok())
                 .unwrap_or(f64::from(opts.waypoint_speed))
         };
+        // Bounded legs: one timer until the attack starts, so it also covers
+        // the hop from the IP to the target.
+        let run_leg = if bounded && run_wp.is_some() {
+            horiz_m((ip_x, ip_z), (ax, az))
+        } else {
+            0.0
+        };
         let ip_s = failsafe_seconds(
-            horiz_m((home_x, home_z), (ip_x, ip_z)),
+            horiz_m((home_x, home_z), (ip_x, ip_z)) + run_leg,
             speed_of(&waypoints[ip_wp]),
             2.0,
         );
@@ -7639,6 +8200,8 @@ fn wire_strike_package(
             target_ids.extend([gate_id, failsafe_target.index.unwrap()]);
             extra.extend([ct, arm, off_ct, failsafe_target, off_failsafe_target]);
             tot_starter = Some(gate);
+        } else if bounded {
+            tot_starter = None;
         } else {
             let mut prox = proximity_mcu(
                 &format!("{TOT_PROX}{suffix}"),
@@ -7691,13 +8254,9 @@ fn wire_strike_package(
         // adds 100 m. `Radius`, `Size`, and `Zone` are used only when `Area`
         // is missing. No radius means the bubble is 100 m around the point.
         let wp2_distance = waypoint_bubble_m(&waypoints[home_wp]).unwrap_or(0.0) + 100.0;
-        // The mark sits on the ground and a heavy bomber 6.5–8 km above it:
-        // the proximity reaches up to the flight's height, or it never fires.
-        let wp2_distance = if is_heavy_bomber(&opts.seats[si].unit.script) {
-            wp2_distance.hypot(y)
-        } else {
-            wp2_distance
-        };
+        // The mark sits on the ground and the flight passes above it: the
+        // proximity reaches up to the flight's height, or it never fires.
+        let wp2_distance = wp2_distance.hypot(y);
         let mut home_prox = proximity_mcu(
             &format!("{WP2_PROX}{suffix}"),
             wp2_distance,
@@ -7716,9 +8275,10 @@ fn wire_strike_package(
         let home_fake_entity_id = home_fake_entity.index.unwrap();
         let home_prox_id = home_prox.index.unwrap();
         home_prox.set_objects(vec![placed[si].entity_id, home_fake_entity_id]);
-        // Same side as the flight, matching the Time on Target proximity.
-        // The fake's Country is this flight's country, not the other side.
-        home_prox.set_property("PlaneCoalitions", coalitions.to_string());
+        // No PlaneCoalitions: the distance is between the two linked objects.
+        // With one, the game takes any aircraft of that side near either
+        // object instead, so a friendly fighter beside the bombers ended the
+        // mission as soon as they were sent home (2026-12-15 flight logs).
         // Not armed here. The flight spawns on WP 2, so PULSE OUT would end
         // the mission before the aircraft leave. The home-leg delay arms it.
         push_target(deactivate_units, home_prox_id);
@@ -7759,7 +8319,7 @@ fn wire_strike_package(
             failsafe_wp2.index.unwrap(),
         );
         push_target(&mut emitted[si][layout.home].delay, home_prox_id);
-        if !bombs {
+        if prox && !bombs {
             let kept: Vec<i32> = waypoints[ip_wp]
                 .targets
                 .iter()
@@ -7768,12 +8328,18 @@ fn wire_strike_package(
                 .collect();
             waypoints[ip_wp].set_targets(kept);
         }
-        push_target(&mut waypoints[ip_wp], off_ip.index.unwrap());
+        let out_done = run_wp.filter(|_| bounded).unwrap_or(ip_wp);
+        push_target(&mut waypoints[out_done], off_ip.index.unwrap());
         push_target(&mut waypoints[home_wp], off_wp2.index.unwrap());
 
         let mut route: Vec<i32> = vec![wp1_id];
         route.extend(run_wp_id);
         route.push(failsafe_ip.index.unwrap());
+        if bounded {
+            // An aborted flight must not be sent through the post-attack
+            // orders again when its time runs out.
+            route.push(tot_id);
+        }
         route.extend(target_ids.iter().copied());
         let reach = route_reach(&emitted[si], waypoints, (ax, az));
         let (logic, orders) = wire_flight_extras(
@@ -8029,7 +8595,7 @@ fn place_unit(
     object.set_existing_property("LimitAmmo", i32::from(seat.limit_ammo).to_string());
     // Planes only. Writing these on a Vehicle makes the mission editor stop
     // parsing the rest of the group (one unit, no entity, no followers).
-    object.set_existing_property("AiRTBDecision", i32::from(seat.ai_rtb).to_string());
+    set_ai_rtb(&mut object, seat.ai_rtb);
     object.set_existing_property(
         "StartType",
         PlaneStart::written_for_altitude(seat.start_type, seat.altitude).to_string(),
@@ -8470,7 +9036,7 @@ fn synthetic_plane_unit(ac: &AircraftType) -> CatalogUnit {
     plane.set_property("DamageThreshold", "1");
     plane.set_property("PayloadId", "0");
     plane.set_property("ModMask", "1");
-    plane.set_property("AiRTBDecision", "1");
+    plane.set_property("AiRTBDecision", "0");
     plane.set_property("DeleteAfterDeath", "1");
     plane.set_property("DeleteAfterLand", "1");
     plane.set_property("Spotter", "-1");
@@ -8617,9 +9183,11 @@ pub fn load_template(root: &Il2Entity, catalog: &[CatalogUnit]) -> Result<Templa
         &mut consumed,
         &mut warnings,
     );
-    for seat in &mut opts.seats {
-        if !seat.orders.is_empty() {
-            normalize_order_chain(&mut seat.orders, &mut seat.events, 0);
+    for seat in 0..opts.seats.len() {
+        if !opts.seats[seat].orders.is_empty() {
+            with_flight_events(&mut opts.seats, seat, |orders, events| {
+                normalize_order_chain(orders, events, 0)
+            });
         }
     }
 
@@ -8779,7 +9347,8 @@ fn seat_from_loaded(unit: &LoadedUnit, catalog: &[CatalogUnit]) -> TemplateSeat 
     seat.vulnerable = prop_bool(obj, "Vulnerable", seat.vulnerable);
     seat.engageable = prop_bool(obj, "Engageable", seat.engageable);
     seat.limit_ammo = prop_bool(obj, "LimitAmmo", seat.limit_ammo);
-    seat.ai_rtb = prop_bool(obj, "AiRTBDecision", seat.ai_rtb);
+    // Files carry `AiRTBDecision 1` without anyone having chosen it.
+    seat.ai_rtb = ai_rtb_chosen(obj);
     if seat.unit.is_air() {
         seat.altitude = prop_f32(obj, "YPos", seat.altitude).max(0.0);
         seat.start_type = PlaneStart::stored_for_altitude(
@@ -9002,6 +9571,9 @@ fn read_zones(
             || name.starts_with("Deactivate Time on Target")
             || name.starts_with("Deactivate WP 2 Prox")
             || name.starts_with("Scrub WP")
+            || matches!(name, END_ONCE_OFF | END_ONCE_ON)
+            // The map writes the shift again.
+            || matches!(name, CAP_HEAD_HOME | "CAP Shift" | "Stop Patrol")
             || is_heavy_strike_logic(name)
         {
             mark_consumed(e, consumed);
@@ -9327,6 +9899,25 @@ fn read_native_orders(
                 .is_some_and(|o| o.kind == OrderKind::TimeOnTarget)
             {
                 opts.seats[seat].orders[oi].proximity_start = true;
+            }
+        }
+    });
+    // FAILSAFE IP pulses the Goto home. A flight that has one while a
+    // waypoint starts its Time on Target asked for bounded legs.
+    visit(root, &mut |e| {
+        if e.block_type != "MCU_Timer" || !e.name().is_some_and(|n| n.starts_with(FAILSAFE_IP)) {
+            return;
+        }
+        for tid in &e.targets {
+            let Some(&(seat, _)) = timer_to_order.get(tid) else {
+                continue;
+            };
+            for order in &mut opts.seats[seat].orders {
+                if order.kind == OrderKind::TimeOnTarget
+                    && TotStart::of(order) == TotStart::Waypoint
+                {
+                    order.leg_failsafes = true;
+                }
             }
         }
     });
@@ -10028,15 +10619,31 @@ fn read_rtb_orders(
 }
 
 /// `Go Home Once` sits between abort events and the Goto timer. Load treats
-/// an event aimed at that counter as aimed at the timer it pulses.
+/// an event aimed at that counter as aimed at the timer it pulses. A CAP with a
+/// shift ([`ensure_cap_shift`]) goes home through `CAP Head Home` instead: that
+/// stands for the Goto timer of the same waypoint.
 fn go_home_once_timer(by_index: &HashMap<i32, &Il2Entity>, tar: i32) -> Option<i32> {
     let node = by_index.get(&tar)?;
     let name = node.name()?;
-    if node.block_type == "MCU_Counter" && name.starts_with(GO_HOME_ONCE_PREFIX) {
-        node.targets.first().copied()
-    } else {
-        None
+    if node.block_type != "MCU_Counter" || !name.starts_with(GO_HOME_ONCE_PREFIX) {
+        return None;
     }
+    let head_home = node
+        .targets
+        .iter()
+        .filter_map(|id| by_index.get(id))
+        .find(|e| e.name() == Some(CAP_HEAD_HOME));
+    if let Some(home) = head_home.and_then(|e| e.targets.first()) {
+        let goto = by_index.values().find(|e| {
+            e.block_type == "MCU_Timer"
+                && e.name().is_some_and(|n| n.starts_with("Goto WP"))
+                && e.targets.contains(home)
+        });
+        if let Some(goto) = goto {
+            return goto.index;
+        }
+    }
+    node.targets.first().copied()
 }
 
 fn read_events(
@@ -11705,7 +12312,7 @@ mod tests {
         let mut attack = TemplateOptions::default();
         attack.seats = vec![TemplateSeat::new(il10)];
         attack.waypoint_count = 0;
-        apply_mission_package(&mut attack.seats, 0, MissionPackage::Strike, 4_000.0).unwrap();
+        attack.seats[0].orders = vec![OrderSpec::for_unit(&attack.seats[0].unit)];
         assert_eq!(attack.seats[0].orders[0].formation_type, AIR_FLIGHTS_WEDGE);
         let attack_pack = generate_template(&attack).unwrap();
         let attack_form = attack_pack.find_by_name("Formation").unwrap();
@@ -14249,10 +14856,13 @@ mod tests {
         opts.seats.push(wing);
         opts.seats[1].role = FlightRole::Follows(0);
         apply_mission_package(&mut opts.seats, 0, MissionPackage::Cap, 4_000.0).unwrap();
-        assert_eq!(opts.seats[0].orders.len(), 5);
-        assert_eq!(opts.seats[0].orders[0].priority, 0);
-        assert_eq!(opts.seats[0].orders[3].loop_to, Some(1));
-        assert_eq!(opts.seats[0].orders[4].priority, 2);
+        // V-Form first, then the four corners and home.
+        assert_eq!(opts.seats[0].orders.len(), 6);
+        assert_eq!(opts.seats[0].orders[0].kind, OrderKind::Formation);
+        assert_eq!(opts.seats[0].orders[0].formation_type, AIR_V_FORM);
+        assert_eq!(opts.seats[0].orders[1].priority, 0);
+        assert_eq!(opts.seats[0].orders[4].loop_to, Some(1));
+        assert_eq!(opts.seats[0].orders[5].priority, 2);
         assert_eq!(opts.seats[1].orders.len(), 0);
         assert_eq!(opts.seats[1].events.len(), 5);
         assert!(
@@ -14260,7 +14870,7 @@ mod tests {
                 .events
                 .iter()
                 .filter(|e| e.then != EventThen::AllDestroyed)
-                .all(|e| e.then == EventThen::Order(4))
+                .all(|e| e.then == EventThen::Order(5))
         );
         assert!(
             opts.seats[1]
@@ -14288,8 +14898,8 @@ mod tests {
         assert!(pack.find_by_name("Goto WP 3").is_some());
         assert!(pack.find_by_name("Goto WP 5").is_some());
         let (north, east) = (
-            opts.seats[0].orders[1].wp_north_m.unwrap(),
-            opts.seats[0].orders[1].wp_east_m.unwrap(),
+            opts.seats[0].orders[2].wp_north_m.unwrap(),
+            opts.seats[0].orders[2].wp_east_m.unwrap(),
         );
         let wp2 = pack.find_by_name("WP 2").unwrap();
         let x: f64 = wp2.property("XPos").unwrap().parse().unwrap();
@@ -14321,32 +14931,90 @@ mod tests {
         let loaded = load_template(&pack, &builtin_plane_catalog()).unwrap();
         assert!(loaded.native_format);
         let orders = &loaded.options.seats[0].orders;
-        assert_eq!(orders.len(), 5);
-        assert_eq!(orders[0].kind, OrderKind::GotoWaypoint);
-        assert_eq!(orders[0].waypoint, 1);
-        assert_eq!(orders[0].priority, 0);
-        assert_eq!(orders[0].loop_to, None);
-        assert_eq!(orders[1].waypoint, 2);
+        assert_eq!(orders.len(), 6);
+        assert_eq!(orders[0].kind, OrderKind::Formation);
+        assert_eq!(orders[0].formation_type, AIR_V_FORM);
+        assert_eq!(orders[1].kind, OrderKind::GotoWaypoint);
+        assert_eq!(orders[1].waypoint, 1);
+        assert_eq!(orders[1].priority, 0);
         assert_eq!(orders[1].loop_to, None);
-        assert_eq!(orders[2].waypoint, 3);
-        assert_eq!(orders[3].waypoint, 4);
-        assert_eq!(orders[3].loop_to, Some(1));
-        assert_eq!(orders[3].priority, 0);
-        assert_eq!(orders[4].waypoint, 5);
-        assert_eq!(orders[4].priority, 2);
-        assert_eq!(orders[4].loop_to, None);
+        assert_eq!(orders[2].waypoint, 2);
+        assert_eq!(orders[2].loop_to, None);
+        assert_eq!(orders[3].waypoint, 3);
+        assert_eq!(orders[4].waypoint, 4);
+        assert_eq!(orders[4].loop_to, Some(1));
+        assert_eq!(orders[4].priority, 0);
+        assert_eq!(orders[5].waypoint, 5);
+        assert_eq!(orders[5].priority, 2);
+        assert_eq!(orders[5].loop_to, None);
         // WP 1 sits on the default north line, so it keeps no explicit offset.
         // The east and south corners do not, and must come back.
-        assert!((orders[1].wp_east_m.unwrap() - 4_000.0).abs() < 1.0);
-        assert!(orders[2].wp_north_m.unwrap() < -1_000.0);
-        assert!(loaded.options.seats[0].events.iter().any(|e| {
-            e.kind == EntityEvent::OnPlaneBingoMainMG && e.then == EventThen::Order(4)
-        }));
+        assert!((orders[2].wp_east_m.unwrap() - 4_000.0).abs() < 1.0);
+        assert!(orders[3].wp_north_m.unwrap() < -1_000.0);
+        // Lead and wingman both go home on WP 5 after loading.
+        for seat in &loaded.options.seats {
+            assert!(seat.events.iter().any(|e| {
+                e.kind == EntityEvent::OnPlaneBingoMainMG && e.then == EventThen::Order(5)
+            }));
+            assert!(seat.events.iter().any(|e| {
+                e.kind == EntityEvent::OnPlaneBingoFuel && e.then == EventThen::Order(5)
+            }));
+        }
+    }
+
+    #[test]
+    fn an_order_added_to_a_lead_moves_its_wingmens_events_too() {
+        // Erik's F86A5_CAP: a Formation added on top of the CAP left the
+        // wingmen's Go Home on Goto WP 4.
+        let mut opts = one_mig();
+        let wing = opts.seats[0].clone();
+        opts.seats[0].role = FlightRole::Lead;
+        opts.seats.push(wing);
+        opts.seats[1].role = FlightRole::Follows(0);
+        apply_mission_package(&mut opts.seats, 0, MissionPackage::Cap, 4_000.0).unwrap();
+        // Take the Formation out and add it back the way the tree does.
+        let form = opts.seats[0].orders[0].clone();
+        with_flight_events(&mut opts.seats, 0, |orders, events| {
+            orders.remove(0);
+            for hook in events.iter_mut() {
+                remap_event_then(&mut hook.then, 0);
+            }
+        });
         assert!(
-            loaded.options.seats[0].events.iter().any(|e| {
-                e.kind == EntityEvent::OnPlaneBingoFuel && e.then == EventThen::Order(4)
-            })
+            opts.seats[1]
+                .events
+                .iter()
+                .any(|e| e.then == EventThen::Order(4))
         );
+        // Put it back on top, as in Erik's package.
+        with_flight_events(&mut opts.seats, 0, |orders, events| {
+            orders.insert(0, form);
+            for hook in events.iter_mut() {
+                if let EventThen::Order(i) = &mut hook.then {
+                    *i += 1;
+                }
+            }
+            normalize_order_chain(orders, events, 0)
+        });
+        assert_eq!(opts.seats[0].orders[0].kind, OrderKind::Formation);
+        for seat in &opts.seats {
+            assert!(
+                seat.events
+                    .iter()
+                    .filter(|e| e.then != EventThen::AllDestroyed)
+                    .all(|e| e.then == EventThen::Order(5)),
+                "{:?}",
+                seat.events
+            );
+        }
+        let pack = generate_template(&opts).unwrap();
+        let wp3 = pack.find_by_name("WP 3").unwrap();
+        let goto4 = pack.find_by_name("Goto WP 4").unwrap();
+        assert!(
+            wp3.targets.contains(&goto4.index.unwrap()),
+            "the patrol goes on to WP 4"
+        );
+        assert!(pack.find_by_name("Go Home Once 1 WP 4").is_none());
     }
 
     #[test]
@@ -14378,8 +15046,331 @@ mod tests {
         assert_eq!(loaded.options.zone_coalition, ZoneCoalition::Eastern);
     }
 
+    /// A strike whose Time on Target starts on "Proximity over target": the
+    /// default until 2026-12-16, still offered in the Time on Target panel.
+    fn proximity_strike_orders(western: bool, script: &str, skill: i32) -> Vec<OrderSpec> {
+        let geo = strike_geometry(western, STRIKE_START_M);
+        let order = |kind| OrderSpec {
+            kind,
+            ..OrderSpec::default()
+        };
+        let mut form = order(OrderKind::Formation);
+        form.formation_type = air_formation_id(script);
+        let mut attack = order(OrderKind::AttackArea);
+        attack.priority = 2;
+        attack.time_s = strike_window_s(skill);
+        attack.set_attack_area_target(AttackAreaTarget::Ground);
+        let mut tot = order(OrderKind::TimeOnTarget);
+        tot.time_s = STRIKE_TOT_S;
+        tot.proximity_start = true;
+        vec![
+            form,
+            placed_goto(1, 1, geo.ip_north, geo.ip_east, None),
+            attack,
+            tot,
+            placed_goto(2, 2, geo.start_north, geo.start_east, None),
+            order(OrderKind::MissionComplete),
+        ]
+    }
+
+    fn flight_of(script_id: &str, country: i32, ships: usize) -> TemplateOptions {
+        let unit = bundled_catalog()
+            .into_iter()
+            .find(|u| crate::model_spec::script_id(&u.script) == script_id)
+            .unwrap_or_else(|| panic!("{script_id} in the bundled catalog"));
+        let mut opts = TemplateOptions::default();
+        for _ in 0..ships {
+            append_seat(&mut opts.seats, unit.clone(), ships as u32);
+        }
+        for (i, seat) in opts.seats.iter_mut().enumerate() {
+            seat.country = country;
+            seat.role = if i == 0 {
+                FlightRole::Lead
+            } else {
+                FlightRole::Follows(0)
+            };
+        }
+        apply_formation_numbers(&mut opts.seats, 0, ships as u32);
+        opts.zone_out_enabled = false;
+        opts
+    }
+
+    /// The shape of an order chain that the Strike button and a saved
+    /// package must share.
+    fn recipe(orders: &[OrderSpec]) -> Vec<String> {
+        orders
+            .iter()
+            .map(|o| match o.kind {
+                OrderKind::Formation => format!("form {}", o.formation_type),
+                OrderKind::GotoWaypoint => {
+                    format!("wp {} area {:?} prio {}", o.waypoint, o.wp_area_m, o.priority)
+                }
+                OrderKind::AttackArea => format!(
+                    "attack {} {} {} {} {} {}",
+                    o.attack_area, o.time_s, o.priority, o.attack_air, o.attack_ground,
+                    o.attack_g_targets
+                ),
+                OrderKind::TimeOnTarget => {
+                    format!("tot {} {} {}", o.time_s, o.bingo_exit, o.bingo_guns)
+                }
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
     #[test]
-    fn strike_attacks_for_two_minutes_then_rtb() {
+    fn strike_picks_the_light_or_the_heavy_method_by_aircraft() {
+        for (id, country, saved) in [
+            ("f51d", 601, f51_close_support()),
+            ("yak9p", 502, yak_light_strike()),
+        ] {
+            let mut opts = flight_of(id, country, 4);
+            apply_mission_package(&mut opts.seats, 0, MissionPackage::Strike, 4_000.0).unwrap();
+            let lead = &opts.seats[0];
+            // The saved package, plus Force Complete and a pause before it
+            // re-forms (from the IL-10 raid).
+            let mut ours = recipe(&lead.orders);
+            assert_eq!(ours.remove(5), "ForceComplete");
+            assert_eq!(ours.remove(5), "Timer");
+            assert_eq!(ours, recipe(&saved.seats[0].orders), "{id}");
+            assert!(lead.orders[4].leg_failsafes);
+            assert_eq!(TotStart::of(&lead.orders[4]), TotStart::Waypoint);
+            assert_eq!((lead.abort_losses, lead.abort_on_damage), (2, false), "{id}");
+            assert_eq!(lead.engage_enemy_m, 0.0, "fighting aircraft is an option");
+            let pack = generate_template(&opts).unwrap();
+            let mut names = Vec::new();
+            pack.for_each(&mut |e| names.extend(e.name().map(str::to_string)));
+            assert!(
+                !names
+                    .iter()
+                    .any(|n| n.starts_with(TOT_PROX) || n.starts_with("Engage")),
+                "{id}: {names:?}"
+            );
+        }
+        let mut heavy = flight_of("simpleb29", 601, 4);
+        apply_mission_package(&mut heavy.seats, 0, MissionPackage::Strike, 4_000.0).unwrap();
+        let tot = heavy.seats[0]
+            .orders
+            .iter()
+            .find(|o| o.kind == OrderKind::TimeOnTarget)
+            .unwrap();
+        assert_eq!(TotStart::of(tot), TotStart::BombsAway);
+        assert!(!tot.leg_failsafes);
+    }
+
+    #[test]
+    fn light_strike_wiring_round_trips_and_is_retimed_on_the_map() {
+        let mut opts = flight_of("il10", 502, 4);
+        apply_mission_package(&mut opts.seats, 0, MissionPackage::Strike, 4_000.0).unwrap();
+        let pack = generate_template(&opts).unwrap();
+        let id = |name: &str| pack.find_by_name(name).unwrap().index.unwrap();
+        let to = |name: &str, target: &str| {
+            assert!(
+                pack.find_by_name(name).unwrap().targets.contains(&id(target)),
+                "{name} -> {target}"
+            );
+        };
+        // The waypoint on the target starts both, and ends the way out.
+        to("WP 3", "AttackArea 1");
+        to("WP 3", "Time on Target 1");
+        to("WP 3", "Deactivate FAILSAFE IP");
+        assert!(!pack.find_by_name("WP 1").unwrap().targets.contains(&id("Deactivate FAILSAFE IP")));
+        to("Goto WP 1", "FAILSAFE IP");
+        to("FAILSAFE IP", "Goto WP 2");
+        to("Goto WP 2", "FAILSAFE WP2");
+        to("FAILSAFE WP2", "MISSION END");
+        to("WP 2", "Deactivate FAILSAFE WP2");
+        let scrub = pack.find_by_name("Scrub WP 1").unwrap();
+        assert_eq!(scrub.targets, vec![id("WP 1"), id("WP 3")]);
+        let abort = pack.find_by_name("Scrub Route").unwrap();
+        for name in ["WP 1", "WP 3", "FAILSAFE IP", "Time on Target 1"] {
+            assert!(abort.targets.contains(&id(name)), "abort scrubs {name}");
+        }
+        let loaded = load_template(&pack, &bundled_catalog()).unwrap();
+        assert_eq!(
+            recipe(&loaded.options.seats[0].orders),
+            recipe(&opts.seats[0].orders)
+        );
+        assert!(loaded.options.seats[0].orders[4].leg_failsafes);
+        assert!(
+            loaded.warnings.iter().all(|w| !w.contains("FAILSAFE")),
+            "{:?}",
+            loaded.warnings
+        );
+        // A long route on the map: twice the way out, all the way to the target.
+        let mut placed = pack.clone();
+        let pose = StrikePose {
+            target_x: 200_000.0,
+            target_z: 150_000.0,
+            start_x: 260_000.0,
+            start_z: 150_000.0,
+            ip_x: 220_000.0,
+            ip_z: 150_000.0,
+        };
+        assert!(place_strike_at(&mut placed, pose));
+        let time = |name: &str| -> f64 {
+            placed.find_by_name(name).unwrap().property("Time").unwrap().parse().unwrap()
+        };
+        let speed: f64 = placed.find_by_name("WP 1").unwrap().property("Speed").unwrap().parse().unwrap();
+        assert!((time("FAILSAFE IP") - failsafe_seconds(60_000.0, speed, 2.0)).abs() < 0.05);
+        assert!((time("FAILSAFE WP2") - failsafe_seconds(60_000.0, speed, 3.0)).abs() < 0.05);
+        // A package saved without failsafes is written as it was.
+        let plain = generate_template(&f51_close_support()).unwrap();
+        assert!(plain.find_by_name("FAILSAFE IP").is_none());
+        assert!(plain.find_by_name(WP2_PROX).is_none());
+        let again = load_template(&plain, &bundled_catalog()).unwrap();
+        assert!(again.options.seats[0].orders.iter().all(|o| !o.leg_failsafes));
+    }
+
+    /// Clock and links only: a flight that never reaches a waypoint still
+    /// turns for home and the sortie still ends.
+    #[test]
+    fn a_light_strike_that_misses_every_waypoint_still_ends() {
+        use crate::airtask::logic_sim::{Off, Sim};
+        let mut opts = flight_of("f51d", 601, 4);
+        apply_mission_package(&mut opts.seats, 0, MissionPackage::Strike, 4_000.0).unwrap();
+        let mut pack = generate_template(&opts).unwrap();
+        // Nothing arrives anywhere.
+        pack.for_each_mut(&mut |e| {
+            if e.block_type == "MCU_Waypoint" || e.block_type == "MCU_Proximity" {
+                e.set_targets(Vec::new());
+            }
+        });
+        for off in [Off::Pause, Off::Cancel] {
+            let mut sim = Sim::new(&pack, off, false);
+            sim.pulse(sim.id("MISSION BEGIN"));
+            sim.run(20_000.0);
+            assert_eq!(sim.fired("Goto WP 2"), 1, "{off:?}");
+            assert_eq!(sim.fired("MISSION END"), 1, "{off:?}");
+        }
+    }
+
+    #[test]
+    fn two_light_flights_each_go_home_before_the_mission_ends() {
+        let mut opts = flight_of("f51d", 601, 4);
+        opts.seats[2].role = FlightRole::Lead;
+        opts.seats[3].role = FlightRole::Follows(2);
+        apply_mission_package(&mut opts.seats, 0, MissionPackage::Strike, 4_000.0).unwrap();
+        apply_mission_package(&mut opts.seats, 2, MissionPackage::Strike, 4_000.0).unwrap();
+        let pack = generate_template(&opts).unwrap();
+        let all = pack.find_by_name(FLIGHTS_HOME).expect("one gate for both flights");
+        assert_eq!(all.property("Counter"), Some("2"));
+        let end = pack.find_by_name("MISSION END").unwrap().index.unwrap();
+        assert_eq!(all.targets, vec![end]);
+        pack.for_each(&mut |e| {
+            if e.name().is_some_and(|n| n.starts_with("Mission Complete") || n.starts_with(WP2_PROX))
+            {
+                assert!(!e.targets.contains(&end), "{:?}", e.name());
+            }
+        });
+    }
+
+    #[test]
+    fn a_flight_with_a_farther_target_gets_the_time_to_reach_it() {
+        let mut opts = flight_of("f51d", 601, 4);
+        opts.seats[2].role = FlightRole::Lead;
+        opts.seats[3].role = FlightRole::Follows(2);
+        apply_mission_package(&mut opts.seats, 0, MissionPackage::Strike, 4_000.0).unwrap();
+        apply_mission_package(&mut opts.seats, 2, MissionPackage::Strike, 4_000.0).unwrap();
+        let mut pack = generate_template(&opts).unwrap();
+        let pose = StrikePose {
+            target_x: 200_000.0,
+            target_z: 150_000.0,
+            start_x: 170_000.0,
+            start_z: 150_000.0,
+            ip_x: 192_000.0,
+            ip_z: 150_000.0,
+        };
+        assert!(place_strike_at(&mut pack, pose));
+        let times = |g: &Il2Entity| {
+            let mut out = Vec::new();
+            g.for_each(&mut |e| {
+                if e.block_type == "MCU_Timer" && e.name().is_some_and(|n| n.starts_with("FAILSAFE")) {
+                    let time: f64 = e.property("Time").unwrap().parse().unwrap();
+                    out.push((e.name().unwrap().to_string(), time));
+                }
+            });
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        };
+        let before = times(&pack);
+        place_flight_attack_areas(&mut pack, &[(1, 240_000.0, 150_000.0)]);
+        let after = times(&pack);
+        let speed: f64 = pack.find_by_name("WP 1").unwrap().property("Speed").unwrap().parse().unwrap();
+        // 22 km to the IP and 48 km on to the target; 70 km home.
+        let want = [
+            failsafe_seconds(70_000.0, speed, 2.0),
+            failsafe_seconds(70_000.0, speed, 3.0),
+        ];
+        let moved: Vec<f64> = before
+            .iter()
+            .zip(&after)
+            .filter(|(b, a)| a.1 > b.1 + 1.0)
+            .map(|(_, a)| a.1)
+            .collect();
+        assert_eq!(moved.len(), 2, "one flight only: {before:?} {after:?}");
+        // The second flight starts a few hundred metres from the first.
+        for (got, want) in moved.iter().zip(want) {
+            assert!((got - want).abs() < want * 0.03, "{got} {want}");
+        }
+    }
+
+    #[test]
+    fn a_saved_strike_is_made_to_end_once() {
+        let mut opts = flight_of("f51d", 601, 4);
+        apply_mission_package(&mut opts.seats, 0, MissionPackage::Strike, 4_000.0).unwrap();
+        let new = generate_template(&opts).unwrap();
+        let mut old = new.clone();
+        assert_eq!(end_strikes_once(&mut old), 0, "a new one has it");
+        // As written before 2026-12-17.
+        let ids: Vec<i32> = [END_ONCE_OFF, END_ONCE_ON]
+            .iter()
+            .filter_map(|n| new.find_by_name(n)?.index)
+            .collect();
+        old.for_each_mut(&mut |e| {
+            e.children.retain(|c| !c.index.is_some_and(|id| ids.contains(&id)));
+            if e.targets.iter().any(|id| ids.contains(id)) {
+                let kept = e.targets.iter().copied().filter(|id| !ids.contains(id)).collect();
+                e.set_targets(kept);
+            }
+        });
+        let mut root = Il2Entity::new("Group");
+        root.children = vec![old.clone()];
+        assert_eq!(end_strikes_once(&mut root), 1);
+        let end = root.find_by_name("MISSION END").unwrap();
+        let off = root.find_by_name(END_ONCE_OFF).unwrap();
+        assert!(end.targets.contains(&off.index.unwrap()));
+        assert_eq!(off.targets, vec![end.index.unwrap()]);
+        // Back in the Builder it is nothing to warn about.
+        let loaded = load_template(&new, &bundled_catalog()).unwrap();
+        assert!(!loaded.warnings.iter().any(|w| w.contains("End Once")), "{:?}", loaded.warnings);
+        // A patrol and several flights are left as they are.
+        let mut cap = flight_of("f86a5", 601, 4);
+        apply_mission_package(&mut cap.seats, 0, MissionPackage::Cap, 4_000.0).unwrap();
+        assert!(generate_template(&cap).unwrap().find_by_name(END_ONCE_OFF).is_none());
+    }
+
+    #[test]
+    fn a_saved_home_proximity_counts_the_height() {
+        let mut opts = flight_of("f51d", 601, 4);
+        apply_mission_package(&mut opts.seats, 0, MissionPackage::Strike, 4_000.0).unwrap();
+        let mut pack = generate_template(&opts).unwrap();
+        let home = pack.find_by_name("WP 2").unwrap().index;
+        pack.for_each_mut(&mut |e| {
+            if e.index == home {
+                e.set_property("Area", "1900");
+            } else if e.name() == Some(WP2_PROX) {
+                e.set_property("YPos", "1500.000");
+                e.set_property("Distance", "2000");
+            }
+        });
+        assert_eq!(repair_home_prox(&mut pack), 1);
+        assert_eq!(pack.find_by_name(WP2_PROX).unwrap().property("Distance"), Some("2500"));
+        assert_eq!(repair_home_prox(&mut pack), 0);
+    }
+
+    #[test]
+    fn a_proximity_started_strike_keeps_its_wiring() {
         let plane = builtin_plane_catalog()
             .into_iter()
             .find(|u| u.script.contains("f51d"))
@@ -14393,11 +15384,7 @@ mod tests {
             apply_mission_package(&mut opts.seats, 0, MissionPackage::Strike, 4_000.0).unwrap();
         assert!(applied.disable_zone_out);
         assert!(applied.detail.contains("Loadout"), "{}", applied.detail);
-        assert!(
-            applied
-                .detail
-                .contains("A proximity at WP 2 ends the mission.")
-        );
+        opts.seats[0].orders = proximity_strike_orders(true, &opts.seats[0].unit.script, 2);
         opts.zone_out_enabled = false;
         assert_ne!(opts.seats[0].payload_id, 0);
         assert!((opts.seats[0].altitude - AIR_START_ALTITUDE_M).abs() < 0.1);
@@ -14635,10 +15622,15 @@ mod tests {
         );
         assert_eq!(home_prox.property("YPos"), Some("1500.000"));
         assert_eq!(home_prox.property("Closer"), Some("1"));
-        assert_eq!(home_prox.property("PlaneCoalitions"), Some("[2]"));
+        assert_eq!(
+            home_prox.property("PlaneCoalitions"),
+            None,
+            "with a side set, any friendly near the lead ends the strike"
+        );
         let bubble = waypoint_bubble_m(home);
         assert_eq!(bubble, Some(300.0));
-        let expect_dist = format!("{:.0}", bubble.unwrap_or(0.0) + 100.0);
+        // 100 m outside the waypoint, seen from the flight's height.
+        let expect_dist = format!("{:.0}", (bubble.unwrap_or(0.0) + 100.0).hypot(1500.0));
         assert_eq!(home_prox.property("Distance"), Some(expect_dist.as_str()));
         let mut bare = Il2Entity::new("MCU_Waypoint");
         assert!(waypoint_bubble_m(&bare).is_none());
@@ -14835,6 +15827,7 @@ mod tests {
         let mut opts = one_mig();
         opts.seats[0].country = 502;
         apply_mission_package(&mut opts.seats, 0, MissionPackage::Strike, 4_000.0).unwrap();
+        opts.seats[0].orders = proximity_strike_orders(false, &opts.seats[0].unit.script, 2);
         opts.zone_out_enabled = false;
         let pack = generate_template(&opts).unwrap();
         assert_eq!(
@@ -14853,7 +15846,7 @@ mod tests {
             pack.find_by_name("WP 2 Prox")
                 .unwrap()
                 .property("PlaneCoalitions"),
-            Some("[1]")
+            None
         );
         assert_eq!(
             pack.find_by_name("Fake Object WP2")
@@ -14870,6 +15863,95 @@ mod tests {
         assert_eq!(strike_window_s(2), 240.0);
         assert_eq!(strike_window_s(3), 120.0);
         assert_eq!(strike_window_s(4), 60.0);
+    }
+
+    #[test]
+    fn a_saved_home_proximity_is_put_right() {
+        let mut opts = one_mig();
+        apply_mission_package(&mut opts.seats, 0, MissionPackage::Strike, 4_000.0).unwrap();
+        let good = generate_template(&opts).unwrap();
+        let mut old = good.clone();
+        assert_eq!(repair_home_prox(&mut old), 0, "a new one needs nothing");
+        old.for_each_mut(&mut |e| {
+            if e.name() == Some(WP2_PROX) {
+                e.set_property("PlaneCoalitions", "[1]");
+                e.set_property("Distance", "1100");
+            }
+        });
+        assert_eq!(repair_home_prox(&mut old), 1);
+        let prox = old.find_by_name(WP2_PROX).unwrap();
+        let fresh = good.find_by_name(WP2_PROX).unwrap();
+        assert_eq!(prox.property("PlaneCoalitions"), None);
+        assert_eq!(prox.property("Distance"), fresh.property("Distance"));
+        assert_eq!(prox.objects, fresh.objects);
+        assert_eq!(prox.targets, fresh.targets);
+    }
+
+    #[test]
+    fn ai_rtb_is_off_until_it_is_ticked_and_then_stays_on() {
+        fn values(root: &Il2Entity) -> Vec<String> {
+            let mut out = Vec::new();
+            root.for_each(&mut |e| out.extend(e.property("AiRTBDecision").map(str::to_string)));
+            out
+        }
+        let catalog = bundled_catalog();
+        let mut opts = one_mig();
+        assert!(!opts.seats[0].ai_rtb);
+        assert!(values(&generate_template(&opts).unwrap()).iter().all(|v| v == "0"));
+
+        // Ticked: a mission package, the clean up and a load all keep it.
+        opts.seats[0].ai_rtb = true;
+        for package in [MissionPackage::Cap, MissionPackage::Strike] {
+            apply_mission_package(&mut opts.seats, 0, package, 4_000.0).unwrap();
+            assert!(opts.seats[0].ai_rtb, "{package:?}");
+        }
+        let mut ticked = generate_template(&opts).unwrap();
+        let on = values(&ticked).iter().filter(|v| *v == "1").count();
+        assert!(on > 0);
+        assert_eq!(ground_ai_rtb(&mut ticked), (0, on));
+        let loaded = load_template(&ticked, &catalog).unwrap();
+        assert!(loaded.options.seats[0].ai_rtb);
+
+        // Unticked again: off, and no mark left behind.
+        opts = loaded.options;
+        opts.seats[0].ai_rtb = false;
+        let off = generate_template(&opts).unwrap();
+        off.for_each(&mut |e| assert!(!ai_rtb_chosen(e)));
+
+        // On in the file without the mark, as older packages have it: off.
+        let mut old = ticked.clone();
+        old.for_each_mut(&mut |e| {
+            if e.block_type == "Plane" {
+                e.set_property("Desc", "\"\"");
+            }
+        });
+        let loaded = load_template(&old, &catalog).unwrap();
+        assert!(loaded.options.seats.iter().all(|s| !s.ai_rtb));
+        assert_eq!(ground_ai_rtb(&mut old), (on, 0));
+        assert_eq!(ground_ai_rtb(&mut old), (0, 0));
+    }
+
+    #[test]
+    fn an_airfield_list_keeps_the_ticked_entries_only() {
+        let mut list = Il2Entity::new("Planes");
+        for _ in 0..3 {
+            let mut entry = Il2Entity::new("Plane");
+            entry.set_property("AIRTBDecision", "1");
+            list.children.push(entry);
+        }
+        let mut field = Il2Entity::new("Airfield");
+        field.children.push(list);
+        mark_field_rtb(&mut field, &[false, true, false]);
+        assert_eq!(field.property("Desc"), Some("\"AI RTB 2\""));
+        assert_eq!(ground_ai_rtb(&mut field), (2, 1));
+        let values: Vec<_> = field.children[0]
+            .children
+            .iter()
+            .map(|e| e.property("AIRTBDecision").unwrap())
+            .collect();
+        assert_eq!(values, ["0", "1", "0"]);
+        mark_field_rtb(&mut field, &[false; 3]);
+        assert_eq!(field.property("Desc"), Some("\"\""));
     }
 
     #[test]

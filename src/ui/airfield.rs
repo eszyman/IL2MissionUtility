@@ -254,8 +254,9 @@ impl super::GroupGeneratorApp {
                             );
                         }
                     });
+                    self.airfield_side_line(ui);
                     ui.horizontal(|ui| {
-                        ui.label("Friendly plane coalition");
+                        ui.label("Friendly checkzones");
                         shell::segmented(
                             ui,
                             &mut self.airfield_western,
@@ -263,7 +264,7 @@ impl super::GroupGeneratorApp {
                         );
                     })
                     .response
-                    .on_hover_text("The side the field's checkzones watch for when Generate File cleans it.");
+                    .on_hover_text("The side the field's checkzones watch for when Export Clean Airfield cleans it. Changing it also lists the field under that side (a manual override).");
                     if let Some(i) = self
                         .airfield_path
                         .as_ref()
@@ -568,11 +569,16 @@ impl super::GroupGeneratorApp {
             "Add planes to the selected airbase. Copy aircraft or Copy all, then Paste onto another airfield. A base map writes these planes onto that airfield.",
             false,
         );
-        shell::segmented(
-            ui,
-            &mut self.field_spawn_nato,
-            &[(true, "NATO"), (false, "DPRK")],
-        );
+        ui.horizontal(|ui| {
+            ui.label("New aircraft side");
+            shell::segmented(
+                ui,
+                &mut self.field_spawn_nato,
+                &[(true, "NATO"), (false, "DPRK")],
+            );
+        })
+        .response
+        .on_hover_text("The side new aircraft on this field fly for. Changing it also lists the field under that side (a manual override).");
         ui.add_space(4.0);
         let mut add_plane = false;
         let mut remove_plane: Option<usize> = None;
@@ -1621,6 +1627,65 @@ impl super::GroupGeneratorApp {
         self.provisions_loaded_for.clear();
     }
 
+    /// "Airfield side — NATO · determined by front" (or "· manual override"),
+    /// with Use front assignment to clear an override.
+    fn airfield_side_line(&mut self, ui: &mut egui::Ui) {
+        let Some(path) = self.airfield_path.clone() else {
+            return;
+        };
+        let front = self.front_for_sides();
+        let salients = self.salients_for_sides().to_vec();
+        let Some(i) = self.airbases.iter().position(|slot| slot.path == path) else {
+            return;
+        };
+        // Edits on the page count before they reach the slot.
+        let edited = self.airbases[i].nato != self.field_spawn_nato
+            || self.airbases[i].western != self.airfield_western;
+        let manual = self.airbases[i].side_override.is_some() || edited;
+        let by_front = {
+            let mut probe = self.airbases[i].clone();
+            probe.side_override = None;
+            !slot_listed_dprk(&probe, &front, &salients)
+        };
+        let shown = if edited {
+            self.field_spawn_nato
+        } else {
+            self.airbases[i].side_override.unwrap_or(by_front)
+        };
+        let mut reset = false;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "Airfield side — {} · {}",
+                    if shown { "NATO" } else { "DPRK" },
+                    if manual { "manual override" } else { "determined by front" }
+                ))
+                .font(FontId::new(13.0, theme::bold_family())),
+            );
+            if manual {
+                reset = ui
+                    .button("Use front assignment")
+                    .on_hover_text(format!(
+                        "Clear the override. The front puts this field on the {} side.",
+                        if by_front { "NATO" } else { "DPRK" }
+                    ))
+                    .clicked();
+            }
+        });
+        if reset {
+            let slot = &mut self.airbases[i];
+            slot.side_override = None;
+            slot.nato = by_front;
+            slot.western = by_front;
+            self.field_spawn_nato = by_front;
+            self.airfield_western = by_front;
+            self.status = Status::Info(format!(
+                "The field follows the front again: {}.",
+                if by_front { "NATO" } else { "DPRK" }
+            ));
+        }
+    }
+
     /// Copy the selected airbase's aircraft and coalition back into its slot.
     pub(super) fn remember_airbase_edits(&mut self) {
         let Some(path) = self.airfield_path.clone() else {
@@ -2391,6 +2456,7 @@ impl super::GroupGeneratorApp {
                 }
             }
         }
+        crate::template::ground_ai_rtb(&mut cleaned);
         let text = serialize_group(&cleaned);
         let suggested = self
             .airfield_path
@@ -3051,7 +3117,8 @@ fn plane_card(
         ui.checkbox(&mut plane.limit_ammo, "Limit ammo");
         ui.checkbox(&mut plane.engageable, "Engageable");
         ui.checkbox(&mut plane.vulnerable, "Vulnerable");
-        ui.checkbox(&mut plane.rtb, "Return to base");
+        ui.checkbox(&mut plane.rtb, "AI return to base")
+            .on_hover_text("With an AI pilot, the aircraft may leave its orders and land at the nearest runway of either side. Off by default; a tick is kept in the mission.");
     });
     if plane.renewable {
         let mut renew = plane.renew_time_s.clamp(0, 86_400) as u32;

@@ -240,7 +240,7 @@ impl super::GroupGeneratorApp {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.add_space(8.0);
-                    ui.set_max_width(760.0);
+                    ui.set_max_width(1100.0);
                     self.settings_body(ui);
                 });
         });
@@ -256,6 +256,21 @@ impl super::GroupGeneratorApp {
     }
 
     fn settings_body(&mut self, ui: &mut egui::Ui) {
+        // Saved as they change; a failed write says so and can be retried.
+        let failed = matches!(&self.status, Status::Error(text) if text.starts_with("Could not save"));
+        if failed {
+            let mut retry = false;
+            ui.horizontal(|ui| {
+                shell::warning(ui, "The settings could not be saved.");
+                retry = ui.button("Retry save").clicked();
+            });
+            if retry {
+                self.save_settings_now();
+            }
+        } else {
+            shell::hint(ui, "Settings are saved automatically as you change them.", false);
+        }
+        ui.add_space(4.0);
         shell::section_title(ui, "Folders", None);
         shell::hint(
             ui,
@@ -264,20 +279,23 @@ impl super::GroupGeneratorApp {
         );
         ui.add_space(4.0);
         let mut airfields_changed = false;
+        // The path takes the width the label and Browse… leave.
+        let field_w = (ui.available_width() - 290.0).clamp(300.0, 800.0);
         egui::Grid::new("settings_folders")
             .num_columns(3)
             .spacing([10.0, 8.0])
             .show(ui, |ui| {
-                folder_row(ui, "Templates", "Template", &mut self.tpl_folder);
-                folder_row(ui, "Army Generator", "Army Generator", &mut self.army_folder);
+                folder_row(ui, field_w, "Templates", "Template", &mut self.tpl_folder);
+                folder_row(ui, field_w, "Army Generator", "Army Generator", &mut self.army_folder);
                 folder_row(
                     ui,
+                    field_w,
                     "Air Support Library",
                     "Air Support Library",
                     &mut self.library_folder,
                 );
                 airfields_changed =
-                    folder_row(ui, "Airfields", "Airfields", &mut self.harvest_db_dir);
+                    folder_row(ui, field_w, "Airfields", "Airfields", &mut self.harvest_db_dir);
             });
         if airfields_changed {
             // Read the airfield database again from the new folder.
@@ -293,6 +311,7 @@ impl super::GroupGeneratorApp {
             .show(ui, |ui| {
                 folder_row(
                     ui,
+                    (ui.available_width() - 290.0).clamp(300.0, 800.0),
                     "Game Missions folder",
                     "Harvester",
                     &mut self.harvest_missions_dir,
@@ -325,7 +344,7 @@ impl super::GroupGeneratorApp {
         .on_hover_text("Each side's Bullseye range rings and Home Plate outline, for Warden.");
         shell::hint(
             ui,
-            "Off: the map does not show them and Generate Base Map leaves them out of the file.",
+            "Off: the map does not show them and Export Base Map leaves them out of the file.",
             false,
         );
         ui.add_space(6.0);
@@ -333,7 +352,7 @@ impl super::GroupGeneratorApp {
             .on_hover_text("Each AI flight gets its own colour and number, so missions do not all start with Red 11.");
         shell::hint(
             ui,
-            "On: each Generate Base Map draws new ones, and no two flights in the file share a colour and number. Off: flights keep the names their templates gave them. Hand-named aircraft are never renamed.",
+            "On: each Export Base Map draws new ones, and no two flights in the file share a colour and number. Off: flights keep the names their templates gave them. Hand-named aircraft are never renamed.",
             false,
         );
         ui.add_space(12.0);
@@ -421,14 +440,17 @@ impl super::GroupGeneratorApp {
 
 /// One folder row: label, path, Browse…. Returns true when Browse picked a
 /// folder or the typed path was committed (focus left the field).
-fn folder_row(ui: &mut egui::Ui, label: &str, page: &str, value: &mut String) -> bool {
+fn folder_row(ui: &mut egui::Ui, width: f32, label: &str, page: &str, value: &mut String) -> bool {
     let mut changed = false;
     ui.label(label).on_hover_text(format!("Used by {page}"));
-    let edit = ui.add(
-        egui::TextEdit::singleline(value)
-            .desired_width(480.0)
-            .min_size(egui::vec2(120.0, 28.0)),
-    );
+    let full = value.clone();
+    let edit = ui
+        .add(
+            egui::TextEdit::singleline(value)
+                .desired_width(width)
+                .min_size(egui::vec2(120.0, 28.0)),
+        )
+        .on_hover_text(full);
     if edit.lost_focus() {
         changed = true;
     }

@@ -36,7 +36,7 @@
 //! * `status` (`Status`) is the single bottom line: `Info`/`Warn` are soft
 //!   placement notes (orange), `Error` is a hard failure.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
@@ -69,8 +69,13 @@ use crate::theme::{self, c};
 mod dialog {
     pub use rfd::FileDialog;
 }
+/// The clipboard's formatted text. Tests set it without a real clipboard.
+#[cfg(not(test))]
+mod clipboard {
+    pub use crate::richpaste::clipboard_html as html;
+}
 #[cfg(test)]
-use ui_tests::dialog;
+use ui_tests::{clipboard, dialog};
 #[cfg(test)]
 #[path = "ui_tests.rs"]
 mod ui_tests;
@@ -318,7 +323,7 @@ fn tpl_send_menu(
             ui,
             air,
             "→ Air Support Library",
-            "Open this strike package in Mission Tasking › Air Support Library to set its mission.",
+            "Open this strike package in the Air Support Library to set its mission.",
             "Missions take aircraft. Add a plane with a Strike order.",
         ) {
             pick = Some(TplSend::Missions);
@@ -343,7 +348,7 @@ fn tpl_send_menu(
         }
     })
     .response
-    .on_hover_text("Send this template to Army Generator or Mission Tasking without saving a file.");
+    .on_hover_text("Send this template to Army Generator, the Air Support Library or Forces without saving a file.");
     pick
 }
 
@@ -408,6 +413,8 @@ enum Confirm {
     ResetAll,
     LoadTemplate,
     LoadBaseMap,
+    /// Load mission over a mission with unsaved changes.
+    LoadMission,
 }
 
 #[derive(Clone)]
@@ -683,6 +690,9 @@ fn preference_note(options: &AirOptions, missions: &[map::PlacedMission], i: usi
 /// odds there). The selected
 /// mission's bar and marks are highlighted; clicking a bar returns its
 /// mission index.
+/// Height of one sortie row on the timeline: the 28 px minimum click target.
+const TIMELINE_ROW: f32 = 28.0;
+
 fn task_timeline(
     ui: &mut egui::Ui,
     options: &AirOptions,
@@ -700,7 +710,7 @@ fn task_timeline(
     };
     shell::section_title(ui, "Timeline", Some(&window_label));
     let rows = flights.len().max(1) as f32;
-    let height = 28.0 + rows * 14.0 + if check_zone { 52.0 } else { 40.0 };
+    let height = 20.0 + rows * TIMELINE_ROW + if check_zone { 52.0 } else { 40.0 };
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
     let painter = ui.painter_at(rect);
@@ -710,7 +720,7 @@ fn task_timeline(
     let mut hovered_row: Option<usize> = None;
     let x0 = rect.left() + 8.0;
     let x1 = rect.right() - 8.0;
-    let baseline = rect.top() + 16.0 + rows * 14.0;
+    let baseline = rect.top() + 8.0 + rows * TIMELINE_ROW;
     let at = |secs: f64| {
         let t = (secs / window_s).clamp(0.0, 1.0) as f32;
         x0 + (x1 - x0) * t
@@ -735,15 +745,16 @@ fn task_timeline(
         if flight.secs <= 0.0 {
             continue;
         }
-        let y = rect.top() + 4.0 + row as f32 * 14.0;
+        // Bar 14 px high in the middle of its 28 px row.
+        let y = rect.top() + 4.0 + row as f32 * TIMELINE_ROW + 7.0;
         let end = start + flight.secs;
         if end > window_s {
             past_window = true;
         }
         intervals.push((start, end, flight.chance));
-        let bar = Rect::from_min_max(Pos2::new(at(start), y), Pos2::new(at(end), y + 10.0));
+        let bar = Rect::from_min_max(Pos2::new(at(start), y), Pos2::new(at(end), y + 14.0));
         // The whole row is the click target, so a short bar is easy to hit.
-        let row_band = Rect::from_min_max(Pos2::new(x0, y - 2.0), Pos2::new(x1, y + 12.0));
+        let row_band = Rect::from_min_max(Pos2::new(x0, y - 7.0), Pos2::new(x1, y + 21.0));
         let is_selected = selected == Some(flight.index);
         if hover.is_some_and(|pos| row_band.contains(pos)) {
             hovered_row = Some(row);
@@ -770,19 +781,35 @@ fn task_timeline(
         painter.rect_filled(
             Rect::from_min_max(
                 Pos2::new(bar.left(), y),
-                Pos2::new(bar.left() + 4.0, y + 10.0),
+                Pos2::new(bar.left() + 4.0, y + 14.0),
             ),
             1.0,
             side,
         );
         let minutes = (flight.secs / 60.0).round() as u32;
         painter.text(
-            Pos2::new(bar.left() + 6.0, y + 5.0),
+            Pos2::new(bar.left() + 6.0, y + 7.0),
             Align2::LEFT_CENTER,
             format!("{} {minutes} min", flight.name),
             if is_selected { bold.clone() } else { label.clone() },
             c::TEXT,
         );
+        // A route that runs past the window: an amber end cap and how far.
+        if end > window_s {
+            let over = ((end - window_s) / 60.0).ceil() as u32;
+            painter.rect_filled(
+                Rect::from_min_max(Pos2::new(x1 - 4.0, y), Pos2::new(x1, y + 14.0)),
+                1.0,
+                c::WARN,
+            );
+            painter.text(
+                Pos2::new(x1 - 8.0, y + 7.0),
+                Align2::RIGHT_CENTER,
+                format!("+{over} min past"),
+                label.clone(),
+                c::WARN_TEXT,
+            );
+        }
     }
     painter.line_segment(
         [Pos2::new(x0, baseline), Pos2::new(x1, baseline)],
@@ -855,7 +882,7 @@ fn task_timeline(
             if mine {
                 // The selected mission's marks: a ring and a tick up to its row.
                 painter.circle_stroke(pos, 7.5, Stroke::new(2.0_f32, c::ACCENT));
-                let row_y = rect.top() + 4.0 + *index as f32 * 14.0 + 10.0;
+                let row_y = rect.top() + 4.0 + *index as f32 * TIMELINE_ROW + 21.0;
                 painter.line_segment(
                     [Pos2::new(pos.x, row_y), Pos2::new(pos.x, pos.y - 7.5)],
                     Stroke::new(1.0_f32, c::ACCENT.linear_multiply(0.6)),
@@ -946,7 +973,7 @@ const AIR_CONTROLS: &[(&str, &str)] = &[
         "1 to 10. Only matters when this mission's mark falls on the same minute as another mission's: then only one of them flies, picked by preference. 10 against 5 is picked twice as often. The line under the slider shows the real odds.",
     ),
     (
-        "Times in the order",
+        "Scheduled launches",
         "How many times this sortie fires. Generate builds that many flights on this path. The wait, the minutes between, and the mission length cap how many fit.",
     ),
     (
@@ -1084,7 +1111,7 @@ struct ReconSlot {
 
 struct GroupGeneratorApp {
     mode: AppMode,
-    /// Single-player, co-op, and deathmatch packages for the Mission tab.
+    /// The mission on the Mission tab and its type.
     mission: crate::mission::MissionWork,
     custom_path: Option<PathBuf>,
     linked_groups: u32,
@@ -1110,6 +1137,13 @@ struct GroupGeneratorApp {
     air_selected: Option<usize>,
     /// Library or template package open in the center, not placed yet.
     air_draft: Option<map::AirPackageDraft>,
+    /// Package files chosen together that wait their turn in the Library.
+    air_queue: VecDeque<PathBuf>,
+    /// How many files were chosen with the queue, for "Package k of N".
+    air_queue_total: usize,
+    /// The copy made by Duplicate and retarget, while its target is picked.
+    /// Esc removes it.
+    retarget_copy: Option<usize>,
     /// Map click that aims the package open in Mission Tasking.
     target_pick: Option<map::TargetPick>,
     /// Last target lists for the package in the center.
@@ -1387,7 +1421,7 @@ struct GroupGeneratorApp {
     /// Settings › Map: draw the Warden marks on the map and write them into
     /// the base map. Off leaves them out of both.
     warden_marks: bool,
-    /// Settings › Map: Generate Base Map gives every generated AI flight its
+    /// Settings › Map: Export Base Map gives every generated AI flight its
     /// own random colour and flight number (`marks::shuffle_flight_marks`).
     random_marks: bool,
     /// Seed for those names. None draws a new one from the clock each time;
@@ -1403,6 +1437,8 @@ struct GroupGeneratorApp {
     objective_checked: Vec<crate::objectives::ObjectiveSource>,
     /// Share of the map targets each side must destroy, 1–100. Default 33.
     objective_nato_pct: u32,
+    /// New strikes put their target on their side's objective (the last choice in the Library).
+    strike_as_objective: bool,
     objective_dprk_pct: u32,
     /// Share of the checked placed units each side must destroy, 1–100.
     objective_nato_unit_pct: u32,
@@ -1413,6 +1449,8 @@ struct GroupGeneratorApp {
     /// Mission aircraft the other side must lose. 0 leaves them out.
     objective_nato_mission: u32,
     objective_dprk_mission: u32,
+    /// When every strike on a side's targets fails, the other side wins.
+    objective_defender_wins: bool,
     objective_nato_picks: Vec<crate::objectives::ObjectivePick>,
     objective_dprk_picks: Vec<crate::objectives::ObjectivePick>,
     /// Map click adds a target for this side's objective. Esc leaves the map.
@@ -1459,6 +1497,8 @@ struct GroupGeneratorApp {
     /// undo history (`map::MapHistory`).
     map_history: map::MapHistory,
     map_saved: String,
+    /// `mission_fingerprint` at the last Save mission or Load mission.
+    mission_saved: String,
     confirm: Option<Confirm>,
     /// Unit card being dragged in the Units list (index at drag start).
     tpl_card_drag: Option<usize>,
@@ -1567,6 +1607,9 @@ impl Default for GroupGeneratorApp {
             bomber_loaded_path: None,
             air_selected: None,
             air_draft: None,
+            air_queue: VecDeque::new(),
+            air_queue_total: 0,
+            retarget_copy: None,
             target_pick: None,
             package_target_cache: std::cell::RefCell::new(None),
             air_options: AirOptions::default(),
@@ -1762,6 +1805,7 @@ impl Default for GroupGeneratorApp {
             map_armies: Vec::new(),
             objective_checked: Vec::new(),
             objective_nato_pct: 33,
+            strike_as_objective: true,
             objective_dprk_pct: 33,
             objective_nato_unit_pct: 33,
             objective_dprk_unit_pct: 33,
@@ -1769,6 +1813,7 @@ impl Default for GroupGeneratorApp {
             objective_dprk_aircraft: 0,
             objective_nato_mission: 0,
             objective_dprk_mission: 0,
+            objective_defender_wins: true,
             objective_nato_picks: Vec::new(),
             objective_dprk_picks: Vec::new(),
             objective_pick: None,
@@ -1802,6 +1847,7 @@ impl Default for GroupGeneratorApp {
             bomber_undo: shell::Undo::default(),
             map_history: map::MapHistory::default(),
             map_saved: String::new(),
+            mission_saved: String::new(),
             confirm: None,
             tpl_card_drag: None,
             tpl_order_drag: None,
@@ -1974,7 +2020,15 @@ impl GroupGeneratorApp {
             AppMode::Recon => HelpTopic::Recon,
             AppMode::Airfield => HelpTopic::Airfield,
             AppMode::Map => HelpTopic::Front,
-            AppMode::AirTasking | AppMode::Forces | AppMode::Settings => HelpTopic::Overview,
+            AppMode::AirTasking => match self.air_view {
+                AirView::Library => HelpTopic::AirLibrary,
+                AirView::Timer | AirView::Scramble => HelpTopic::Activation,
+            },
+            AppMode::Forces => HelpTopic::Forces,
+            AppMode::Settings => HelpTopic::Settings,
+            AppMode::Mission if self.mission_view == MissionView::Objectives => {
+                HelpTopic::Objectives
+            }
             AppMode::Mission => HelpTopic::Mission,
         }
     }
@@ -2023,6 +2077,10 @@ impl GroupGeneratorApp {
             return;
         }
         if self.mode == AppMode::Map {
+            // Leaving mid-pick keeps a Duplicate and retarget copy, like Duplicate.
+            if self.target_pick.is_some() {
+                self.retarget_copy = None;
+            }
             self.drop_target_pick();
             self.objective_pick = None;
             self.cancel_map_tool();
@@ -2165,7 +2223,7 @@ impl GroupGeneratorApp {
                 "At least one sortie on the map",
             )],
             AppMode::Mission => vec![Check::new(
-                !self.mission.package().title.trim().is_empty(),
+                !self.mission.package.title.trim().is_empty(),
                 "A mission title",
             )],
         }
@@ -2189,6 +2247,7 @@ impl GroupGeneratorApp {
             AppMode::Airfield => self.export_airfield(),
             AppMode::Map | AppMode::Forces => self.generate_front_file(),
             AppMode::Settings => self.save_settings_now(),
+            AppMode::AirTasking if self.air_view == AirView::Scramble => self.create_mission(),
             AppMode::AirTasking => self.generate_air_file(),
             AppMode::Mission => self.create_mission(),
         }
@@ -2217,8 +2276,16 @@ impl GroupGeneratorApp {
             AppMode::AirTasking => self.add_air_template(),
             AppMode::Forces => self.load_map_armies(),
             AppMode::Settings => {}
-            AppMode::Mission => self.load_mission(),
+            AppMode::Mission if self.is_dirty(AppMode::Mission) => {
+                self.confirm = Some(Confirm::LoadMission)
+            }
+            AppMode::Mission => self.load_mission_now(),
         }
+    }
+
+    /// Open a .mission and remember it as saved.
+    fn load_mission_now(&mut self) {
+        self.run_io(AppMode::Mission, |s| s.load_mission());
     }
 
     fn page_header_bar(&mut self, ui: &mut egui::Ui) {
@@ -2232,7 +2299,7 @@ impl GroupGeneratorApp {
             name.and_then(|n| n.to_str()).map(str::to_owned)
         }
         // Map names the mission it is building: "MAP - Dawn strike".
-        let map_title = match self.mission.package().title.trim() {
+        let map_title = match self.mission.package.title.trim() {
             "" => "Map".to_string(),
             name => format!("Map - {name}"),
         };
@@ -2248,7 +2315,7 @@ impl GroupGeneratorApp {
                 Some(
                     file_label(&self.custom_path, false).unwrap_or_else(|| "Built-in logic".into()),
                 ),
-                "Generate File",
+                "Export Fighter Pack",
             ),
             AppMode::Exclusive => (
                 "Activation",
@@ -2259,12 +2326,12 @@ impl GroupGeneratorApp {
                     .and_then(|p| p.file_stem())
                     .and_then(|n| n.to_str())
                     .map(|n| format!("Editing {n}")),
-                "Generate File",
+                "Export Exclusive Pack",
             ),
             AppMode::Airfield => (
                 "Airfield to Multiplayer",
                 file_label(&self.airfield_path, false),
-                "Generate File",
+                "Export Clean Airfield",
             ),
             AppMode::AirTasking => (
                 match self.air_view {
@@ -2272,10 +2339,15 @@ impl GroupGeneratorApp {
                     AirView::Timer | AirView::Scramble => "Activation",
                 },
                 None,
-                "Generate File",
+                // Scrambles are written with the mission, not on their own.
+                if self.air_view == AirView::Scramble {
+                    "Save Mission As…"
+                } else {
+                    "Export Sorties"
+                },
             ),
-            AppMode::Forces => ("Forces", None, "Generate Base Map"),
-            AppMode::Settings => ("Settings", None, "Save Settings"),
+            AppMode::Forces => ("Forces", None, "Export Base Map"),
+            AppMode::Settings => ("Settings", None, "Saved automatically"),
             AppMode::Map => {
                 let battle = self
                     .front_focus
@@ -2286,7 +2358,7 @@ impl GroupGeneratorApp {
                     self.front_season.label(),
                     self.front_year
                 );
-                (map_title.as_str(), Some(period), "Generate Base Map")
+                (map_title.as_str(), Some(period), "Export Base Map")
             }
             AppMode::Mission => (
                 match self.mission_view {
@@ -2296,7 +2368,7 @@ impl GroupGeneratorApp {
                     MissionView::Briefing => "Briefing",
                 },
                 Some(self.mission.active.label().to_string()),
-                "Create Mission",
+                "Save Mission As…",
             ),
         };
         let work = self.work_mode();
@@ -2332,6 +2404,17 @@ impl GroupGeneratorApp {
             "DPRK"
         } else {
             "NATO"
+        };
+        // Placing a pack replaces whatever fighters are placed, of either side.
+        let placed_fighters = {
+            let mut sides: Vec<String> = Vec::new();
+            if let Some(layout) = &self.map_fighters {
+                sides.push(format!("the {} pack", if layout.eastern { "DPRK" } else { "NATO" }));
+            }
+            if !self.map_imported_fighters.is_empty() {
+                sides.push(format!("{} loaded pack(s)", self.map_imported_fighters.len()));
+            }
+            (!sides.is_empty()).then(|| sides.join(" and "))
         };
         let checks = self.readiness_checks();
         let generate = shell::page_header(
@@ -2428,11 +2511,23 @@ impl GroupGeneratorApp {
                     }
                 },
                 AppMode::Fighter => {
+                    let (label, tip) = match &placed_fighters {
+                        Some(placed) => (
+                            "Replace placed fighters".to_string(),
+                            format!(
+                                "Removes {placed} and places this pack in the {fighter_side} zone. Only one fighter layout can be placed at a time. Ctrl Z brings the old one back."
+                            ),
+                        ),
+                        None => (
+                            format!("Add {fighter_side} fighters"),
+                            format!(
+                                "Place this pack in the {fighter_side} zone and list it on Forces. No file is saved."
+                            ),
+                        ),
+                    };
                     fighters_to_forces = ui
-                        .add_enabled(fighters_ready, egui::Button::new("Add to Forces"))
-                        .on_hover_text(format!(
-                            "Place this pack in the {fighter_side} zone and list it on Forces. No file is saved. Placing again replaces the fighters already placed."
-                        ))
+                        .add_enabled(fighters_ready, egui::Button::new(label))
+                        .on_hover_text(tip)
                         .on_disabled_hover_text("Select at least one aircraft type first.")
                         .clicked();
                     reset = ui
@@ -2461,16 +2556,16 @@ impl GroupGeneratorApp {
                 }
                 AppMode::AirTasking => {
                     load = ui
-                        .button("Add templates…")
+                        .button("Open package…")
                         .on_hover_text(
-                            "Place a strike group on the next unused enemy target in the map area.  (Ctrl O)",
+                            "Open strike packages built in Template in the Air Support Library. Choose several and they open one after another.  (Ctrl O)",
                         )
                         .clicked();
                 }
                 AppMode::Map => {
                     create_mission = ui
-                        .button("Create Mission")
-                        .on_hover_text("Write a .mission for the package on the Mission tab, with this base map inside it.")
+                        .button("Save Mission As…")
+                        .on_hover_text("Write the complete .mission (Mission tab settings, with this base map inside it). Export Base Map writes the base map alone.")
                         .clicked();
                     load = ui
                         .button("Load base map…")
@@ -2487,7 +2582,7 @@ impl GroupGeneratorApp {
                 AppMode::Mission => {
                     load = ui
                         .button("Load mission…")
-                        .on_hover_text("Open a .mission this utility wrote. Title, type, time, weather, and briefing come back. The Map tab keeps its base map.  (Ctrl O)")
+                        .on_hover_text("Open a complete mission this utility wrote, replacing the current map, forces and mission settings.  (Ctrl O)")
                         .clicked();
                 }
             },
@@ -2502,7 +2597,7 @@ impl GroupGeneratorApp {
             self.bomber_in_forces = true;
             let n = self.bomber_slots.len();
             self.status = Status::Info(format!(
-                "Sent {n} plan{} to Forces. Generate Base Map writes them, one active at a time.",
+                "Sent {n} plan{} to Forces. Export Base Map writes them, one active at a time.",
                 if n == 1 { "" } else { "s" }
             ));
         }
@@ -2637,7 +2732,7 @@ impl GroupGeneratorApp {
             ),
             AppMode::Airfield => format!("{:?}{}", self.airfield_path, self.airfield_western),
             AppMode::Mission => {
-                let pkg = self.mission.package();
+                let pkg = &self.mission.package;
                 format!(
                     "{:?}{}{}{}{}{}{}{}{}{}{}{}{}",
                     self.mission.active as u8,
@@ -2818,8 +2913,14 @@ impl GroupGeneratorApp {
         match mode {
             AppMode::Template => self.tpl_saved = self.tpl_fingerprint(),
             AppMode::Map => self.map_saved = self.map_fingerprint(),
+            AppMode::Mission => self.mission_saved = self.mission_fingerprint(),
             _ => {}
         }
+    }
+
+    /// The whole mission: the map's state plus title, clock, weather and briefing.
+    fn mission_fingerprint(&self) -> String {
+        format!("{}|{:?}", self.map_fingerprint(), self.mission.package)
     }
 
     fn is_dirty(&self, mode: AppMode) -> bool {
@@ -2828,6 +2929,9 @@ impl GroupGeneratorApp {
                 !self.tpl_seats.is_empty() && self.tpl_fingerprint() != self.tpl_saved
             }
             AppMode::Map => self.map_fingerprint() != self.map_saved,
+            // Before the first save or load, the map's own state decides.
+            AppMode::Mission if self.mission_saved.is_empty() => self.is_dirty(AppMode::Map),
+            AppMode::Mission => self.mission_fingerprint() != self.mission_saved,
             _ => false,
         }
     }
@@ -2877,6 +2981,32 @@ impl GroupGeneratorApp {
                 "The map has changes that are not in a generated base map. Loading replaces the AO, front, arrows and placed forces.".to_string(),
                 "Load…",
             ),
+            Confirm::LoadMission => {
+                let mut open = true;
+                match shell::confirm_dialog3(
+                    ctx,
+                    &mut open,
+                    "Open another mission?",
+                    "This mission has changes that are not saved. Opening another replaces the map, forces, objectives, airfields and mission settings.",
+                    "Save mission first",
+                    "Open without saving",
+                ) {
+                    shell::Choice3::First => {
+                        self.status = Status::Idle;
+                        self.create_mission();
+                        if matches!(self.status, Status::Info(_) | Status::Warn { .. }) {
+                            self.mark_saved(AppMode::Mission);
+                            self.load_mission_now();
+                        }
+                    }
+                    shell::Choice3::Second => self.load_mission_now(),
+                    shell::Choice3::None => {}
+                }
+                if !open {
+                    self.confirm = None;
+                }
+                return;
+            }
             Confirm::ResetAll => (
                 "Clear everything?",
                 "This wipes the units, the map, missions, airfields, and everything else set for the current mission, as if the utility were restarted. Settings (folders and harvester options) are kept. You can then load a group or mission, or start from scratch.".to_string(),
@@ -2891,6 +3021,7 @@ impl GroupGeneratorApp {
                 Confirm::ResetAll => self.reset_utility(),
                 Confirm::LoadTemplate => self.load_template_now(),
                 Confirm::LoadBaseMap => self.run_io(AppMode::Map, |s| s.load_base_map()),
+                Confirm::LoadMission => {}
             }
         }
         if !open {
@@ -3077,7 +3208,7 @@ impl GroupGeneratorApp {
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
                 if !rework {
-                    ui.label("Templates to create");
+                    ui.label("Total copies");
                     ui.add(
                         egui::Slider::new(&mut self.recon_total, 1..=64).trailing_fill(true),
                     )
@@ -3085,7 +3216,17 @@ impl GroupGeneratorApp {
                     ui.end_row();
                 }
                 if !strip {
-                    ui.label("Activate ratio");
+                    // In Rework the slider sets every pack at once.
+                    let mixed = rework
+                        && self
+                            .recon_rework
+                            .iter()
+                            .any(|slot| slot.influence != self.recon_percent);
+                    ui.label(if rework {
+                        if mixed { "Set all packs to · now mixed" } else { "Set all packs to" }
+                    } else {
+                        "Activate ratio"
+                    });
                     let changed = ui
                         .add(
                             egui::Slider::new(&mut self.recon_percent, 1..=100)
@@ -3093,7 +3234,7 @@ impl GroupGeneratorApp {
                                 .trailing_fill(true),
                         )
                         .on_hover_text(if rework {
-                            "Sets every pack's Activate %. Adjust one pack in its row."
+                            "Moving it sets every pack's Activate % and replaces the ones set per pack. Adjust one pack in its row."
                         } else {
                             "Share of each type's copies that start."
                         })
@@ -3305,7 +3446,7 @@ impl GroupGeneratorApp {
 
     fn recon_settings_panel(&mut self, ui: &mut egui::Ui) {
         let rework = self.recon_submode == ReconSubmode::Rework;
-        shell::section_title(ui, "Army", None);
+        shell::section_title(ui, "Preview icons", None);
         shell::segmented(
             ui,
             &mut self.recon_eastern,
@@ -3313,7 +3454,7 @@ impl GroupGeneratorApp {
         );
         shell::hint(
             ui,
-            "Sets the icons on this page. Map › Place picks the side.",
+            "Sets the preview icons on this page only. The side sent to Forces comes from each template's vehicles.",
             false,
         );
         if !rework {
@@ -3354,7 +3495,7 @@ impl GroupGeneratorApp {
         }
         shell::hint(
             ui,
-            "Templates to create, Activate ratio and influence are in Army mix, in the middle.",
+            "Total copies, Activate ratio and influence are in Army mix, in the middle.",
             false,
         );
         recon_dserver_note(ui);
@@ -4236,7 +4377,7 @@ impl GroupGeneratorApp {
         shell::section_title(ui, "Build forces", None);
         shell::hint(
             ui,
-            "Build a unit on Template, multiply it on Army Generator or task it from the Air Support Library, then send it here. Generate Base Map writes everything listed on this page.",
+            "Build a unit on Template, multiply it on Army Generator or task it from the Air Support Library, then send it here. Export Base Map writes everything listed on this page.",
             false,
         );
         ui.add_space(8.0);
@@ -4328,8 +4469,8 @@ impl GroupGeneratorApp {
                         self.air_package_builder(ui);
                     } else if empty_state(
                         ui,
-                        "Choose a package from the folder on the left, or click a mission to change its sweep or strike. Set Activation Logic adds it to Forces and opens Activation.",
-                        "Load package…",
+                        "Choose a package from the folder on the left, or click a mission to change its sweep or strike. Picking its target on the map adds it to Forces and opens Activation.",
+                        "Open package…",
                     ) {
                         self.add_air_template();
                     }
@@ -4357,7 +4498,7 @@ impl GroupGeneratorApp {
     }
 
     /// Air Support Library, left: the strike packages in the library folder
-    /// and Load package…. The built-in packages are no longer listed here:
+    /// and Open package…. The built-in packages are no longer listed here:
     /// they did not fly as wanted in game.
     fn air_library_panel(&mut self, ui: &mut egui::Ui) {
         let files = self.folder_groups(&self.library_folder);
@@ -4390,9 +4531,9 @@ impl GroupGeneratorApp {
         if ui
             .add_sized(
                 [ui.available_width(), 28.0],
-                egui::Button::new("Load package…"),
+                egui::Button::new("Open package…"),
             )
-            .on_hover_text("Load a strike package built in Template  (Ctrl O)")
+            .on_hover_text("Open strike packages built in Template. Choose several and they open one after another.  (Ctrl O)")
             .clicked()
         {
             self.add_air_template();
@@ -4415,7 +4556,7 @@ impl GroupGeneratorApp {
         if self.map_missions.is_empty() {
             shell::hint(
                 ui,
-                "A package becomes a mission after Sweep or Strike is set and Set Activation Logic is clicked.",
+                "A package becomes a mission once Sweep or Strike is set and its target or CAP point is picked on the map.",
                 false,
             );
         }
@@ -4587,7 +4728,7 @@ impl GroupGeneratorApp {
         if self.map_missions.is_empty() {
             if empty_state(
                 ui,
-                "No missions yet. Set one up in the Air Support Library, then Set Activation Logic.",
+                "No missions yet. Set one up in the Air Support Library and pick its target on the map.",
                 "Open Air Support Library",
             ) {
                 self.go_page(Page::Library);
@@ -4600,6 +4741,7 @@ impl GroupGeneratorApp {
             .unwrap_or(0);
         let mut remove = false;
         let mut duplicate = false;
+        let mut retarget = false;
         let mut edit = false;
         let side = if self.map_missions[i].eastern {
             "DPRK"
@@ -4626,13 +4768,17 @@ impl GroupGeneratorApp {
             });
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 remove = ui.button("Remove").clicked();
+                retarget = ui
+                    .button("Duplicate and retarget…")
+                    .on_hover_text("Copy this sortie and pick the copy's target on the map. The original's target stays on the map as a reference. Esc drops the copy.")
+                    .clicked();
                 duplicate = ui
                     .button("Duplicate")
-                    .on_hover_text("Copy this sortie so the next one can aim somewhere else")
+                    .on_hover_text("Copy this sortie now, aimed 2 km from the original")
                     .clicked();
                 edit = ui
-                    .button("Edit")
-                    .on_hover_text("Change sweep or strike, the target, and the home base")
+                    .button("Edit route and target")
+                    .on_hover_text("Open it in the Air Support Library to change the target or the home base. Its launch settings and objective stay as they are.")
                     .clicked();
             });
         });
@@ -4640,11 +4786,30 @@ impl GroupGeneratorApp {
             self.duplicate_mission(i);
             return;
         }
+        if retarget {
+            self.duplicate_and_retarget(i);
+            return;
+        }
         if edit {
             self.edit_placed_mission(i);
+            self.air_view = AirView::Library;
             return;
         }
         ui.add_space(8.0);
+        let is_strike = self.map_missions[i].cap_minutes == 0
+            && self.map_missions[i].target_label != "Patrol";
+        if is_strike {
+            let side = if self.map_missions[i].eastern { "DPRK" } else { "NATO" };
+            let mut counts = self.strike_is_objective(i);
+            if ui
+                .checkbox(&mut counts, format!("Target counts toward the {side} objective"))
+                .on_hover_text("Untick for a diversion: its target comes off Objectives. Tick to list the map objects within 500 m of the target.")
+                .changed()
+            {
+                let note = self.set_strike_objective(i, counts);
+                self.status = Status::Info(note);
+            }
+        }
         let mut show = !self.map_missions[i].hidden;
         if ui
             .checkbox(&mut show, "Show on the map")
@@ -4700,7 +4865,7 @@ impl GroupGeneratorApp {
                         .color(c::NEUTRAL_700),
                 );
                 ui.add_space(8.0);
-                ui.label("Load the marks");
+                ui.label("Launch distribution");
                 ui.horizontal(|ui| {
                     ui.set_min_height(28.0);
                     for spread in airtask::AirSpread::ALL {
@@ -4759,20 +4924,32 @@ impl GroupGeneratorApp {
         self.add_air_paths(paths);
     }
 
-    /// Open strike packages from files in the middle, as Load package… does.
+    /// Open strike packages from files in the middle, as Open package… does.
+    /// Several files open one at a time: the first in the middle, the rest
+    /// wait and open as each one is placed or closed.
     fn add_air_paths(&mut self, paths: Vec<PathBuf>) {
-        let mut staged = 0usize;
+        self.air_queue = paths.into_iter().collect();
+        self.air_queue_total = self.air_queue.len();
+        self.air_view = AirView::Library;
+        if !self.open_next_air_package() && !matches!(self.status, Status::Error(_)) {
+            self.status = Status::Error("No package was opened.".into());
+        }
+    }
+
+    /// Open the next waiting package file in the middle. Files that are not
+    /// strike packages are skipped with a note. False when none opened.
+    fn open_next_air_package(&mut self) -> bool {
         let mut last_err = None;
-        for path in paths {
+        while let Some(path) = self.air_queue.pop_front() {
             match load_group(&path) {
                 Ok(root) => {
                     let named = airtask::inspect_air_plan(&root).ok();
                     let strike = crate::template::strike_side(&root).is_some();
                     if named.is_none() && !strike {
-                        last_err = Some(
-                            "That group is not a strike package. Apply Strike on the lead in Template first."
-                                .into(),
-                        );
+                        last_err = Some(format!(
+                            "{} is not a strike package. Apply Strike on the lead in Template first.",
+                            path.file_name().and_then(|n| n.to_str()).unwrap_or("That group")
+                        ));
                         continue;
                     }
                     let stem = path
@@ -4781,21 +4958,32 @@ impl GroupGeneratorApp {
                         .unwrap_or("Package");
                     let name = map::package_title(&root, stem);
                     self.stage_air_group(name, root, path);
-                    staged += 1;
+                    if let Some(err) = last_err {
+                        self.status = Status::Warn {
+                            lead: "Skipped a file.".into(),
+                            items: vec![err],
+                        };
+                    }
+                    return true;
                 }
                 Err(err) => last_err = Some(err),
             }
         }
-        if staged == 0 {
-            if !matches!(self.status, Status::Error(_)) {
-                self.status =
-                    Status::Error(last_err.unwrap_or_else(|| "No package was opened.".into()));
-            }
-        } else if staged > 1 {
-            self.status = Status::Info(
-                "The last package is in the middle. Set its mission, then load the others.".into(),
-            );
+        self.air_queue_total = 0;
+        if let Some(err) = last_err {
+            self.status = Status::Error(err);
         }
+        false
+    }
+
+    /// "Package 2 of 4" while files chosen together are still waiting.
+    fn air_queue_position(&self) -> Option<(usize, usize)> {
+        (self.air_queue_total > 1).then(|| {
+            (
+                self.air_queue_total - self.air_queue.len(),
+                self.air_queue_total,
+            )
+        })
     }
 
     /// Mission parameters for the package open in the center.
@@ -4808,6 +4996,24 @@ impl GroupGeneratorApp {
         };
         ui.label(RichText::new(side).small().color(c::NEUTRAL_700));
         ui.label(RichText::new(&name).font(FontId::new(24.0, theme::heading_family())));
+        let editing_placed = self.air_draft.as_ref().is_some_and(|d| d.editing.is_some());
+        if let Some((k, n)) = self.air_queue_position().filter(|_| !editing_placed) {
+            let mut skip = false;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Package {k} of {n}")).color(c::NEUTRAL_700));
+                if !self.air_queue.is_empty() {
+                    skip = ui
+                        .button("Next package")
+                        .on_hover_text("Leave this one unplaced and open the next file you chose")
+                        .clicked();
+                }
+            });
+            if skip {
+                self.air_draft = None;
+                self.open_next_air_package();
+                return;
+            }
+        }
         ui.add_space(8.0);
         ui.label("Mission");
         let (sweep, strike) = self
@@ -4821,12 +5027,13 @@ impl GroupGeneratorApp {
             })
             .unwrap_or((false, false));
         // Heavy bombers (B-29 raid) fly the strike only.
-        let strike_only = self
-            .air_draft
-            .as_ref()
-            .and_then(|draft| draft.library)
-            .and_then(|i| airtask::builtin_library().get(i))
-            .is_some_and(|def| def.strike_only());
+        let strike_only = self.air_draft.as_ref().is_some_and(|draft| {
+            draft
+                .library
+                .and_then(|i| airtask::builtin_library().get(i))
+                .is_some_and(|def| def.strike_only())
+                || draft.roots.iter().any(map::package_is_heavy)
+        });
         let ready = self
             .air_draft
             .as_ref()
@@ -4867,16 +5074,32 @@ impl GroupGeneratorApp {
                 }
             }
             ui.add_space(24.0);
+            let (commit_label, commit_w, commit_tip) = if placed {
+                (
+                    "Apply changes",
+                    140.0,
+                    "Apply the target and route to the sortie. Its launch settings and objective stay as they are.",
+                )
+            } else {
+                (
+                    "Add to mission and set timing",
+                    230.0,
+                    "Add this package to Forces and set when it may launch on Activation › Timer. Picking the target on the map does this for you.",
+                )
+            };
             commit = ui
                 .add_enabled_ui(ready, |ui| {
-                    ui.add_sized([180.0, 28.0], egui::Button::new("Set Activation Logic"))
-                        .on_hover_text("Add this package to Forces and set when it may launch on Activation › Timer")
+                    ui.add_sized([commit_w, 28.0], egui::Button::new(commit_label))
+                        .on_hover_text(commit_tip)
                         .on_disabled_hover_text("Choose Fighter Sweep or Strike and pick a target first.")
                 })
                 .inner
                 .clicked();
             remove = ui
-                .add_sized([100.0, 28.0], egui::Button::new("Remove"))
+                .add_sized(
+                    [150.0, 28.0],
+                    egui::Button::new(if placed { "Remove from mission" } else { "Close draft" }),
+                )
                 .on_hover_text(if placed {
                     "Remove this mission from the map and Forces (Ctrl Z brings it back)"
                 } else {
@@ -4886,10 +5109,21 @@ impl GroupGeneratorApp {
         });
         if remove {
             self.remove_air_package();
+            if !placed && !self.air_queue.is_empty() {
+                self.open_next_air_package();
+            }
             return;
         }
         if commit {
-            self.commit_air_package();
+            if self.commit_air_package() && !placed && !self.air_queue.is_empty() {
+                let done = std::mem::take(&mut self.status);
+                self.open_next_air_package();
+                self.status = match done {
+                    Status::Info(line) => Status::Info(format!("{line} The next package is open.")),
+                    other => other,
+                };
+                return;
+            }
             if self.air_draft.is_none() {
                 self.go_activation(ActivationView::Timer);
             }
@@ -4919,7 +5153,29 @@ impl GroupGeneratorApp {
         });
     }
 
+    /// No area drawn yet: say so before a target is picked, with the way there.
+    fn air_needs_area(&mut self, ui: &mut egui::Ui) -> bool {
+        if !self.ao_covers_the_whole_map() {
+            return false;
+        }
+        shell::warning(
+            ui,
+            "Draw the mission area on the Map first. The package is placed inside it.",
+        );
+        if ui
+            .add_sized([180.0, 28.0], egui::Button::new("Set mission area ›"))
+            .on_hover_text("Open the Map. Drag a box with Select AO, then come back here.")
+            .clicked()
+        {
+            self.go_page(Page::Map);
+        }
+        true
+    }
+
     fn air_strike_parameters(&mut self, ui: &mut egui::Ui) {
+        if self.air_needs_area(ui) {
+            return;
+        }
         if ui
             .add_sized([180.0, 28.0], egui::Button::new("Pick on the map"))
             .clicked()
@@ -4928,11 +5184,29 @@ impl GroupGeneratorApp {
         }
         shell::hint(
             ui,
-            "The map shows the area, the front, blocks, cities, airfields, and the ground forces. Click enemy ground to attack ground. Hold Shift to snap to a target, the same as on the map. Select more than one unit below and the attack circle grows to cover them.",
+            "The map shows the area, the front, blocks, cities, airfields, and the ground forces. Click enemy ground to attack ground. Hold Shift to snap to a target, the same as on the map. The click places the sortie and opens Activation › Timer. To cover several units, select them below and Add to mission.",
             false,
         );
+        self.air_objective_checkbox(ui);
         self.air_picked_targets(ui, "Target");
         self.air_unit_list(ui);
+    }
+
+    /// Strike only: whether the target goes on this side's objective. Off
+    /// for a diversion. New packages start on the last choice.
+    fn air_objective_checkbox(&mut self, ui: &mut egui::Ui) {
+        let Some(draft) = self.air_draft.as_mut() else {
+            return;
+        };
+        let side = if draft.eastern { "DPRK" } else { "NATO" };
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut draft.as_objective,
+            format!("Make the target a {side} objective"),
+        )
+        .on_hover_text(format!(
+            "Lists the map objects within 500 m of the target on Objectives › {side} targets, so destroying them counts toward {side}'s win. Untick it for a diversion."
+        ));
     }
 
     /// The target(s) picked for the open package, each with ×, and a small
@@ -5052,6 +5326,9 @@ impl GroupGeneratorApp {
             draft.altitude_m = altitude;
         }
         ui.add_space(6.0);
+        if self.air_needs_area(ui) {
+            return;
+        }
         if ui
             .add_sized([180.0, 28.0], egui::Button::new("Pick on the map"))
             .clicked()
@@ -5060,7 +5337,7 @@ impl GroupGeneratorApp {
         }
         shell::hint(
             ui,
-            "A CAP can patrol anywhere, over friendly or enemy ground. The map shows the front and the ground forces. Click the patrol point and you come back here. Shift and altitude can both be changed on the sortie after it is added. The shift is the gold bar on the timeline.",
+            "A CAP can patrol anywhere, over friendly or enemy ground. The map shows the front and the ground forces. Clicking the patrol point places the sortie and opens Activation › Timer. Shift and altitude can both be changed on the sortie after it is added. The shift is the gold bar on the timeline.",
             false,
         );
         self.air_picked_targets(ui, "CAP point");
@@ -5139,6 +5416,9 @@ impl GroupGeneratorApp {
             }
         };
         let terrain_note = self.apply_terrain(&mut generated);
+        crate::template::repair_home_prox(&mut generated);
+        crate::template::end_strikes_once(&mut generated);
+        crate::template::ground_ai_rtb(&mut generated);
         let text = serialize_group(&generated);
         let suggested = format!("Mission_Tasking_{}sortie.Group", inputs.len());
         let Some(save_path) = settings::in_folder(dialog::FileDialog::new(), &self.library_folder)
@@ -5385,7 +5665,22 @@ impl GroupGeneratorApp {
         });
         ui.add_space(12.0);
 
-        shell::section_title(ui, "Sequence", None);
+        // Whether these plans are in the mission yet, right where they are listed.
+        let n = self.bomber_slots.len();
+        let plans = format!("{n} plan{}", if n == 1 { "" } else { "s" });
+        if self.bomber_in_forces {
+            ui.label(
+                RichText::new(format!("✔ Included in mission · {plans}"))
+                    .font(FontId::new(13.0, theme::bold_family())),
+            );
+        } else {
+            shell::warning(
+                ui,
+                &format!("Ready to send · {plans}. Send to Forces (in the header) puts them in the mission; Export Exclusive Pack alone does not."),
+            );
+        }
+        ui.add_space(6.0);
+        shell::section_title(ui, "Mutually exclusive plans", Some("one runs, set off by its zones"));
         let mut pick = None;
         for (j, s) in self.bomber_slots.iter().enumerate() {
             let (rect, resp) =
@@ -5799,6 +6094,9 @@ impl GroupGeneratorApp {
             }
         };
         let terrain_note = self.apply_terrain(&mut generated);
+        crate::template::repair_home_prox(&mut generated);
+        crate::template::end_strikes_once(&mut generated);
+        crate::template::ground_ai_rtb(&mut generated);
         let text = serialize_group(&generated);
         let suggested = format!("Exclusive_Activation_{}plan.Group", self.bomber_slots.len());
         let Some(save_path) = dialog::FileDialog::new()
@@ -5963,6 +6261,7 @@ impl GroupGeneratorApp {
             },
         )?;
         let terrain_note = self.apply_terrain(&mut generated);
+        crate::template::ground_ai_rtb(&mut generated);
         let text = serialize_group(&generated);
         let mix = allocate_mix(&weights, self.recon_total as usize, self.recon_percent);
         let live: usize = mix.iter().map(|m| m.activate).sum();
@@ -6266,6 +6565,7 @@ impl GroupGeneratorApp {
             self.linked_groups as usize,
         ));
         let terrain_note = self.apply_terrain(&mut generated);
+        crate::template::ground_ai_rtb(&mut generated);
         let text = serialize_group(&generated);
 
         let suggested = fighter_pack_filename(self.country, self.linked_groups as usize);

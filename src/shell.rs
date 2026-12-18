@@ -1260,6 +1260,60 @@ pub fn confirm_dialog(
     confirmed
 }
 
+/// What a three-way confirmation returned this frame.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Choice3 {
+    None,
+    /// The highlighted button (Enter).
+    First,
+    /// The plain button beside it.
+    Second,
+}
+
+/// A confirmation with two ways forward and Cancel, e.g. Save first /
+/// Open without saving / Cancel. Enter takes the first, the safe one.
+pub fn confirm_dialog3(
+    ctx: &egui::Context,
+    open: &mut bool,
+    title: &str,
+    body: &str,
+    first: &str,
+    second: &str,
+) -> Choice3 {
+    if !*open {
+        return Choice3::None;
+    }
+    let mut choice = Choice3::None;
+    egui::Window::new(title)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_max_width(440.0);
+            ui.label(body);
+            ui.add_space(10.0);
+            let row = Vec2::new(ui.available_width(), 32.0);
+            ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+                let ok = primary_button(ui, first, "Enter", true);
+                let other = ui.button(second);
+                let cancel = ui.button("Cancel").on_hover_text("Esc");
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    && !cancel.has_focus()
+                    && !other.has_focus();
+                if cancel.clicked() {
+                    *open = false;
+                } else if other.clicked() {
+                    choice = Choice3::Second;
+                    *open = false;
+                } else if ok.clicked() || enter {
+                    choice = Choice3::First;
+                    *open = false;
+                }
+            });
+        });
+    choice
+}
+
 // ── Undo (one snapshot per tab, spec item 7) ────────────────────────────────
 pub struct Undo<T> {
     slot: Option<(String, T)>,

@@ -3,7 +3,8 @@
 //! Every generator names its first flight Red 11–14 (then Blue 21–24, …),
 //! so every sortie in every mission used to fly as Red 11. `shuffle_flight_marks`
 //! runs once over the finished base map and gives each AI flight its own
-//! colour and flight digit, different from every other flight in the file.
+//! colour and flight digit, different from every other flight in the file (a
+//! file with more than 54 flights has to repeat some).
 //! Name, `TCode` (the number painted on the aircraft) and `TCodeColor` change
 //! together; the seat digit and `NumberInFormation` stay, so a four-ship is
 //! still x1–x4 and a 16-ship B-29 box still runs x1 to (x+1)6.
@@ -54,6 +55,11 @@ fn generated_mark(name: &str) -> Option<(&'static str, u32)> {
     let color = COLORS.iter().copied().find(|c| *c == color)?;
     let number = number.trim().parse().ok()?;
     Some((color, number))
+}
+
+/// True for a name a generator or [`shuffle_flight_marks`] writes ("Red 12").
+pub fn is_generated_name(name: &str) -> bool {
+    generated_mark(name).is_some()
 }
 
 struct PlaneInfo {
@@ -184,56 +190,65 @@ pub fn repair_repeated_slots(root: &mut Il2Entity) -> usize {
     count
 }
 
-/// Give every generated AI flight in `root` its own random colour and flight
-/// digit. Returns how many flights were renamed.
+/// Give every generated AI flight in `root` a random colour and flight digit.
+/// Returns how many flights were renamed.
+///
+/// Six colours and nine digits make 54 flights. A full mission has more, so
+/// the biggest flights choose first, and once every mark is in use a flight
+/// takes the one the fewest aircraft already have.
 pub fn shuffle_flight_marks(root: &mut Il2Entity, seed: u64) -> usize {
     let (planes, flights) = collect_flights(root);
 
-    // Marks already on aircraft we leave alone stay taken.
     let mut rng = Mix(seed);
-    let mut taken: HashSet<(&'static str, u32)> = HashSet::new();
-    let mut used_digit: HashSet<(&'static str, u32)> = HashSet::new();
-    let mut renamed: HashMap<i32, (&'static str, u32)> = HashMap::new();
-    let mut eligible = Vec::new();
-    for (_, members) in &flights {
-        if members.iter().all(|p| planes[p].generated) {
-            eligible.push(members.clone());
-        }
-    }
+    let mut renamed: HashMap<i32, Mark> = HashMap::new();
+    let mut eligible: Vec<Vec<i32>> = flights
+        .into_iter()
+        .map(|(_, members)| members)
+        .filter(|members| members.iter().all(|p| planes[p].generated))
+        .collect();
+    eligible.sort_by_key(|members| std::cmp::Reverse(members.len()));
     let eligible_set: HashSet<i32> = eligible.iter().flatten().copied().collect();
+    // How many aircraft have each mark. Those we leave alone count too.
+    let mut used: HashMap<Mark, usize> = HashMap::new();
+    let mut used_digit: HashMap<Mark, usize> = HashMap::new();
     root.for_each(&mut |e| {
         if e.block_type == "Plane"
             && e.index.is_some_and(|i| !eligible_set.contains(&i))
             && let Some(mark) = e.name().and_then(generated_mark)
         {
-            taken.insert(mark);
+            *used.entry(mark).or_default() += 1;
         }
     });
 
-    let mut count = 0usize;
     for members in &eligible {
         let slots: Vec<u32> = members.iter().map(|p| planes[p].slot).collect();
-        let mut pick = None;
-        // Prefer a colour and digit no other flight has; then any free marks.
-        for attempt in 0..400 {
-            let color = COLORS[rng.below(COLORS.len())];
-            let digit = 1 + rng.below(9) as u32;
-            let numbers: Vec<u32> = slots.iter().map(|s| digit * 10 + s + 1).collect();
-            let fresh_digit = attempt >= 200 || !used_digit.contains(&(color, digit));
-            if fresh_digit && numbers.iter().all(|n| !taken.contains(&(color, *n))) {
-                pick = Some((color, digit, numbers));
-                break;
+        let number = |digit: u32, slot: u32| digit * 10 + slot + 1;
+        // (aircraft that share a number, flights that share the digit).
+        let mut best: Option<(usize, usize)> = None;
+        let mut free: Vec<Mark> = Vec::new();
+        for color in COLORS {
+            for digit in 1..=9 {
+                let shared = slots
+                    .iter()
+                    .filter_map(|s| used.get(&(color, number(digit, *s))))
+                    .sum();
+                let cost = (shared, used_digit.get(&(color, digit)).copied().unwrap_or(0));
+                if best.is_none_or(|low| cost < low) {
+                    best = Some(cost);
+                    free.clear();
+                }
+                if best == Some(cost) {
+                    free.push((color, digit));
+                }
             }
         }
-        let Some((color, digit, numbers)) = pick else {
-            continue;
-        };
-        used_digit.insert((color, digit));
-        for (plane, number) in members.iter().zip(numbers) {
-            taken.insert((color, number));
-            renamed.insert(planes[plane].index, (color, number));
+        let (color, digit) = free[rng.below(free.len())];
+        *used_digit.entry((color, digit)).or_default() += 1;
+        for (plane, slot) in members.iter().zip(slots) {
+            let mark = (color, number(digit, slot));
+            *used.entry(mark).or_default() += 1;
+            renamed.insert(planes[plane].index, mark);
         }
-        count += 1;
     }
 
     root.for_each_mut(&mut |e| {
@@ -250,7 +265,7 @@ pub fn shuffle_flight_marks(root: &mut Il2Entity, seed: u64) -> usize {
             format!("\"{}\"", encode_tcode_color(color, number)),
         );
     });
-    count
+    eligible.len()
 }
 
 #[cfg(test)]
@@ -417,5 +432,17 @@ mod tests {
             marks.iter().map(|m| m.1).collect::<Vec<_>>(),
             (first..first + 16).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn more_flights_than_marks_still_get_names() {
+        let mut root = four_ships(80);
+        assert_eq!(shuffle_flight_marks(&mut root, 5), 80);
+        let mut count: HashMap<String, usize> = HashMap::new();
+        for name in names(&root) {
+            *count.entry(name).or_default() += 1;
+        }
+        assert_eq!(count.len(), 54 * 4, "every mark is used");
+        assert!(count.values().all(|n| *n <= 2), "and shared evenly");
     }
 }

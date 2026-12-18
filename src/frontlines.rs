@@ -20,7 +20,7 @@
 //! * `ARROW_TAIL_WIDTH` / `PLACE_MARGIN` / `AOI_GAP` / `fn attack_arrow_points`
 //!
 //! ## Used by
-//! * ui.rs (Map) — slider, preview strokes, Generate Base Map
+//! * ui.rs (Map) — slider, preview strokes, Export Base Map
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -1448,8 +1448,15 @@ pub fn generate_front(opts: &FrontOptions) -> Result<FrontPack, String> {
     }
 
     if !opts.ref_groups.is_empty() {
-        let (landscape, airfields, n) = place_ref_groups(&opts.ref_groups, place, &mut next_id);
+        let (mut landscape, mut airfields, n) =
+            place_ref_groups(&opts.ref_groups, place, &mut next_id);
         icon_count += n;
+        let doubled = drop_doubled_scenery(landscape.as_mut(), airfields.as_mut());
+        if doubled > 0 {
+            notes.push(format!(
+                "{doubled} scenery objects were in two reference groups and are written once."
+            ));
+        }
         if let Some(group) = landscape {
             children.push(group);
         }
@@ -2273,6 +2280,140 @@ fn place_ref_groups(
     let airfields = (!airfields.children.is_empty()).then_some(airfields);
     (landscape, airfields, n)
 }
+
+/// Write each piece of scenery once. Returns how many copies were dropped.
+///
+/// A harvested airfield brings the town, rail and bridge pieces around it, and
+/// the landscape files hold the same ones; a mission can also carry two
+/// landscape groups with the same content. Two copies on one spot double the
+/// load, and a bridge dropped once still stands. Same block type and model
+/// within [`SAME_SPOT_M`] and the same heading is one object; pieces that only
+/// cross or overlap stay. The copy with a working `MCU_TR_Entity` is kept, then
+/// the airfield's, then the first. Call it before anything is hooked to them.
+///
+/// Also clears a `LinkTrId` that does not lead to an entity: in some landscape
+/// files every road bridge pointed at one that is not there, and the new
+/// numbering put another bridge on that Index.
+fn drop_doubled_scenery(
+    landscape: Option<&mut Il2Entity>,
+    airfields: Option<&mut Il2Entity>,
+) -> usize {
+    struct Piece {
+        id: i32,
+        x: f64,
+        z: f64,
+        yaw: f64,
+        /// Lower is kept first.
+        rank: (bool, bool, usize),
+        entity: Option<i32>,
+    }
+    let mut parts: Vec<(bool, &mut Il2Entity)> = Vec::new();
+    parts.extend(airfields.map(|e| (true, e)));
+    parts.extend(landscape.map(|e| (false, e)));
+    // Entity Index -> the object it belongs to.
+    let mut owners: HashMap<i32, i32> = HashMap::new();
+    for (_, part) in &parts {
+        part.for_each(&mut |e| {
+            if e.block_type == "MCU_TR_Entity" {
+                let object = e.property("MisObjID").and_then(|raw| raw.trim().parse().ok());
+                if let (Some(id), Some(object)) = (e.index, object) {
+                    owners.insert(id, object);
+                }
+            }
+        });
+    }
+    let mut kinds: HashMap<(String, String), Vec<Piece>> = HashMap::new();
+    let mut order = 0usize;
+    for (field, part) in &mut parts {
+        part.for_each_mut(&mut |e| {
+            if !matches!(e.block_type.as_str(), "Block" | "Bridge" | "Ground") {
+                return;
+            }
+            let (Some(id), Some((x, z))) = (e.index, e.pos_xz()) else {
+                return;
+            };
+            let link = e
+                .property("LinkTrId")
+                .and_then(|raw| raw.trim().parse::<i32>().ok())
+                .filter(|link| *link > 0);
+            let entity = link.filter(|link| owners.get(link) == Some(&id));
+            if link.is_some() && entity.is_none() {
+                e.set_property("LinkTrId", "0");
+            }
+            order += 1;
+            let text = |key: &str| e.property(key).unwrap_or("").to_ascii_lowercase();
+            if text("Model").is_empty() {
+                return;
+            }
+            kinds
+                .entry((e.block_type.clone(), text("Model")))
+                .or_default()
+                .push(Piece {
+                    id,
+                    x,
+                    z,
+                    yaw: text("YOri").parse().unwrap_or(0.0),
+                    rank: (entity.is_none(), !*field, order),
+                    entity,
+                });
+        });
+    }
+    /// X, Z and heading of a piece that stays.
+    type Spot = (f64, f64, f64);
+    let cell = |v: f64| v.floor() as i64;
+    let mut deleted: HashSet<i32> = HashSet::new();
+    let mut dropped = 0usize;
+    for pieces in kinds.values_mut() {
+        pieces.sort_by_key(|piece| piece.rank);
+        let mut kept: HashMap<(i64, i64), Vec<Spot>> = HashMap::new();
+        for piece in pieces.iter() {
+            let (cx, cz) = (cell(piece.x), cell(piece.z));
+            let twin = (-1..=1).any(|dx| {
+                (-1..=1).any(|dz| {
+                    kept.get(&(cx + dx, cz + dz)).is_some_and(|near| {
+                        near.iter().any(|(x, z, yaw)| {
+                            let turn = (piece.yaw - yaw + 180.0).rem_euclid(360.0) - 180.0;
+                            (piece.x - x).hypot(piece.z - z) <= SAME_SPOT_M && turn.abs() <= 2.0
+                        })
+                    })
+                })
+            });
+            if twin {
+                dropped += 1;
+                deleted.insert(piece.id);
+                deleted.extend(piece.entity);
+            } else {
+                kept.entry((cx, cz))
+                    .or_default()
+                    .push((piece.x, piece.z, piece.yaw));
+            }
+        }
+    }
+    if dropped == 0 {
+        return 0;
+    }
+    fn prune(node: &mut Il2Entity, deleted: &HashSet<i32>) {
+        node.children.retain_mut(|child| {
+            if child.index.is_some_and(|id| deleted.contains(&id)) {
+                return false;
+            }
+            let had = !child.children.is_empty();
+            prune(child, deleted);
+            // A group left with nothing in it goes too.
+            !(had && child.block_type == "Group" && child.children.is_empty())
+        });
+    }
+    for (_, part) in &mut parts {
+        prune(part, &deleted);
+        crate::airfield::scrub_deleted(part, &deleted);
+    }
+    dropped
+}
+
+/// Two copies of a static object sit this close. Measured on the BrokenProps
+/// missions: copies are within 0.5 m, the next nearest same-model neighbours
+/// (fences, parked trucks) start above 1 m.
+const SAME_SPOT_M: f64 = 0.5;
 
 /// An airfield group belongs at its `Airfield` position. Outside the area,
 /// the whole group stays out, including logic blocks that have no position.
@@ -3803,6 +3944,89 @@ mod tests {
         assert!(airfields.find_by_name("K-23_Pyongyang_AF").is_some());
         assert!(pack.root.find_by_name("K-13_Suwon_AF").is_none());
         assert!(airfields.find_by_name("DPRK").is_some());
+    }
+
+    #[test]
+    fn scenery_in_two_groups_is_written_once() {
+        fn piece(block: &str, id: i32, model: &str, x: f64, yaw: &str, link: &str) -> Il2Entity {
+            let mut e = Il2Entity::new(block);
+            e.index = Some(id);
+            e.set_property("Index", id.to_string());
+            e.set_property("Model", model);
+            e.set_property("XPos", format!("{x:.3}"));
+            e.set_property("ZPos", "2000.000");
+            e.set_property("YOri", yaw);
+            e.set_property("LinkTrId", link);
+            e
+        }
+        fn entity(id: i32, object: i32) -> Il2Entity {
+            let mut e = Il2Entity::new("MCU_TR_Entity");
+            e.index = Some(id);
+            e.set_property("MisObjID", object.to_string());
+            e
+        }
+        fn group(name: &str, children: Vec<Il2Entity>) -> Il2Entity {
+            let mut g = Il2Entity::new("Group");
+            g.set_name(name);
+            g.children = children;
+            g
+        }
+        let mut airfields = group(
+            "Airfields",
+            vec![group(
+                "Field",
+                vec![
+                    piece("Block", 1, "house", 1000.0, "90.0", "0"),
+                    piece("Bridge", 2, "bridge", 1500.0, "10.0", "0"),
+                    piece("Block", 3, "fence", 1800.0, "0.0", "0"),
+                ],
+            )],
+        );
+        let mut landscape = group(
+            "Reference groups",
+            vec![
+                group("Town", vec![piece("Block", 11, "house", 1000.3, "90.0", "0")]),
+                group(
+                    "Bridges",
+                    vec![
+                        // Linked, so this copy stays and the airfield's goes.
+                        piece("Bridge", 12, "bridge", 1500.01, "10.0", "13"),
+                        entity(13, 12),
+                        // Points at another object: cleared.
+                        piece("Bridge", 14, "bridge", 4000.0, "10.0", "12"),
+                        // Same spot, turned: a crossing, kept.
+                        piece("Block", 15, "fence", 1800.0, "90.0", "0"),
+                        // Same model 1.5 m on: a neighbour, kept.
+                        piece("Block", 16, "fence", 1801.5, "0.0", "0"),
+                    ],
+                ),
+                group("Second landscape", vec![piece("Bridge", 17, "bridge", 4000.0, "10.0", "0")]),
+            ],
+        );
+        assert_eq!(
+            super::drop_doubled_scenery(Some(&mut landscape), Some(&mut airfields)),
+            3
+        );
+        let ids = |root: &Il2Entity| {
+            let mut ids = Vec::new();
+            root.for_each(&mut |e| ids.extend(e.index));
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids(&airfields), [1, 3]);
+        assert_eq!(ids(&landscape), [12, 13, 14, 15, 16]);
+        assert!(landscape.find_by_name("Town").is_none(), "nothing left in it");
+        let mut links = Vec::new();
+        landscape.for_each(&mut |e| {
+            if e.block_type == "Bridge" {
+                links.push(e.property("LinkTrId").unwrap().to_string());
+            }
+        });
+        assert_eq!(links, ["13", "0"]);
+        assert_eq!(
+            super::drop_doubled_scenery(Some(&mut landscape), Some(&mut airfields)),
+            0
+        );
     }
 
     #[test]

@@ -30,22 +30,33 @@ pub enum HelpTopic {
     Airfield,
     Front,
     Mission,
+    Forces,
+    AirLibrary,
+    Activation,
+    Objectives,
+    Settings,
     Language,
     Import,
     Troubleshooting,
 }
 
 impl HelpTopic {
-    pub const ALL: [HelpTopic; 12] = [
+    /// In rail order, then the reference topics.
+    pub const ALL: [HelpTopic; 17] = [
         HelpTopic::Overview,
         HelpTopic::Shortcuts,
+        HelpTopic::Front,
+        HelpTopic::Airfield,
+        HelpTopic::Forces,
         HelpTopic::Template,
         HelpTopic::Recon,
         HelpTopic::Fighter,
+        HelpTopic::AirLibrary,
+        HelpTopic::Activation,
         HelpTopic::Exclusive,
-        HelpTopic::Airfield,
-        HelpTopic::Front,
         HelpTopic::Mission,
+        HelpTopic::Objectives,
+        HelpTopic::Settings,
         HelpTopic::Language,
         HelpTopic::Import,
         HelpTopic::Troubleshooting,
@@ -62,6 +73,11 @@ impl HelpTopic {
             HelpTopic::Airfield => "Airfields",
             HelpTopic::Front => "Map",
             HelpTopic::Mission => "Mission",
+            HelpTopic::Forces => "Forces",
+            HelpTopic::AirLibrary => "Air Support Library",
+            HelpTopic::Activation => "Activation",
+            HelpTopic::Objectives => "Mission objectives",
+            HelpTopic::Settings => "Settings",
             HelpTopic::Language => "Language files",
             HelpTopic::Import => "Importing into the mission editor",
             HelpTopic::Troubleshooting => "Troubleshooting",
@@ -433,7 +449,7 @@ mod tests {
     #[test]
     fn map_section_describes_base_map_export() {
         let s = section_for(HelpTopic::Front);
-        assert!(s.contains("Generate Base Map"));
+        assert!(s.contains("Export Base Map"));
         assert!(s.contains("Load base map"));
         assert!(s.contains("Reference groups"));
         assert!(s.contains("10 km"));

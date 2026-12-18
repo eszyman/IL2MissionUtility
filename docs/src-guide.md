@@ -74,6 +74,88 @@ exists but could not be read is never written over by a page change
 shows `release::ReleaseCheck` (this copy vs the latest GitHub release),
 the release link and Check again. **Settings.**
 
+### How a mission ends (`ending.rs`, 2026-12-16)
+`objectives::apply_objectives` wires kills to one counter per goal, each with
+its own 5 s `delay timer`, and hands the rest to `ending::build`. `find_strikes`
+lists every group with a bring-up timer, an end timer, planes and a ground
+attack (no CAP); a strike is tied to a goal by its planes or by an aim within
+`TIE_REACH_M`. Blocks, all in the Objectives group: `Goal n Entry` (the first to
+fire switches the other entries and the raid checks off, runs `Stop Advances`
+and closes Zone INs), `Goal n Check` → one `Goal n Clear k` per tied strike →
+`Air Clear`; `Strike Launched k` / `Strike Finished k` switch strike k's Clear
+timers and rerun the checks (the only blocks a sortie may link to);
+`NATO Raid …` for a failed raid; `NATO Goal Met`, `… Won`, `… Did Not` for the
+result; `Mission End Once` starts the 300 s countdown, `Mission Result` at 300 s,
+Translator Mission End at 305 s. **Rule:** never fire `MCU_TR_MissionObjective`
+before the end; the dedicated server ends the mission on it. Scenario tests run
+the blocks in `airtask::logic_sim`, which now counts `MCU_Counter`.
+2026-12-17: `hook_goals` lets a goal counter switch its side's `NATO Raid Failed`
+off at once (the goal itself counts 5 s later); a target that falls after the
+raid failed still counts, so both sides win. `Strike::zones` also holds what
+opens the zones again (`n Open Zones` and its `IN - ENABLE` timer in Exclusive
+Activation), so `No More Strikes` keeps exclusive plans closed. An
+`MCU_CMD_AttackTarget` aims at the object behind its target entity, not at its
+own icon, and never at a Plane.
+
+### Scenery is written once
+`generate_front` runs `drop_doubled_scenery` right after `place_ref_groups`,
+before objectives and hooks: same block type and model within 0.5 m and the
+same heading is one object, whichever groups the copies came from. It keeps
+the copy with a working `MCU_TR_Entity`, then the airfield's, and clears a
+`LinkTrId` that leads to anything but an entity.
+
+### Repairs on Generate (saved sorties keep their logic)
+`build_base_map` (`ui/map.rs`) ends with `template::repair_home_prox` (no
+`PlaneCoalitions` on `WP 2 Prox`; Distance is hypot(WP 2 Area + 100, height)),
+`template::end_strikes_once` (a single strike flight: `MISSION END` switches
+itself off through `End Once Off`, the bring-up timer switches it on through
+`End Once On`, so a failsafe that runs out after the flight is lost cannot end
+the sortie again; also in `generate_template` and the sortie and exclusive
+exports; several flights end once through `FLIGHTS HOME`),
+`template::ground_ai_rtb` (`AiRTBDecision` 0 on every Plane, and
+`AIRTBDecision` 0 in airfield and air start plane lists, unless the user ticked
+it; the sortie, exclusive, fighter, army and airfield exports call it too. A
+tick is marked in `Desc`: `AI RTB` on the Plane, `AI RTB 1,3` with the list
+positions on the Airfield. Files carry the setting on without the mark, so only
+marked aircraft load with it on: with it on, an
+aircraft that is hit or out of fuel or ammo drops its orders and lands at the
+nearest runway of either side, which for a strike is the field it just hit),
+`airtask::drop_stray_kills` (OnKilled links outside their own sortie or
+section, also run by `install_base_map` on load),
+`objectives::drop_foreign_links` (nothing outside the Objectives group reaches
+into it except a kill on a goal counter and the strike hooks; loading strips
+all of them with `drop_objective_links`) and
+`marks::repair_repeated_slots`. A fix in `generate_template` alone does not
+reach a sortie that was loaded from a mission or a package. **Rule for
+`MCU_Proximity`:** link two objects, or link one and set `PlaneCoalitions`;
+never both. With a coalition the game takes any aircraft of that side near
+either object.
+
+### The two strike methods (`template.rs`, 2026-12-16)
+`apply_mission_package(Strike)` → `strike_orders` picks by the lead:
+`is_heavy_bomber` → `heavy_strike_orders`, anything else →
+`light_strike_orders` (the recipe of the saved F-51D / Yak-9P / IL-10
+packages: IP → WP 3 on the target, Area 5 km, starts AttackArea and Time on
+Target → out of bombs / ammo or time → Force Complete → 6 s → re-form → WP 2).
+No light strike uses `Time on Target Prox`; that start is only an option in
+the Time on Target panel. `OrderSpec::leg_failsafes` (Time on Target) gives a
+waypoint-started strike FAILSAFE IP (off when WP 3 is reached, so it covers
+the whole way out), FAILSAFE WP2, `WP 2 Prox` and the FLIGHTS HOME gate. Load
+sets it from a FAILSAFE IP timer; the saved packages have none and are written
+back unchanged. Engage is never added by the package.
+
+### `richpaste.rs` — formatted paste into the briefing
+Turns a paste into a styled `mission::Briefing`, which the editor puts in with
+`Briefing::insert`. `from_tags`: tags written in the text (`<ul>` without
+`<li>` is underline; an unknown or unclosed tag stays text; None when there is
+no tag). `from_clipboard`: the `HTML Format` entry from Word or a browser, its
+styles laid onto the plain text so line breaks match a plain paste; falls back
+to the HTML's own text when the two differ. `clipboard_html` reads that entry
+(Windows only, `clipboard-win`; tests use `ui_tests::clipboard`). Called by
+`take_styled_paste` in `ui/mission.rs`, which rewrites the frame's `Paste`
+event before the TextEdit reads it. `MissionWork::copied` keeps the styles of
+text copied inside the briefing. **Mission.**
+
 ### `release.rs` — latest GitHub release (same check as Callsign)
 `ReleaseCheck` (`GroupGeneratorApp::release`, kept through Reset all):
 `start` GETs `api.github.com/repos/eszyman/il2missionutility/releases/latest`
@@ -94,6 +176,27 @@ Reset, and Send to (`send_template`). `ui.rs` calls `template_page`, `generate_u
 `load_template_now`, `reset_template_confirmed`, `tpl_fingerprint`,
 `tpl_restore`, and `sync_template_waypoint_speed`. Group text is still
 built by `template.rs`. **Template.**
+
+### Air Support Library packages (`ui/map.rs`, 2026-12-17 UI review)
+- **Pick places the package.** `take_map_target` ends in `place_picked_package`:
+  it calls `commit_air_package` at once. A new package goes to Activation ›
+  Timer with its sortie selected (or opens the next file in `air_queue`); an
+  edited one (`draft.editing`) reopens in the Library; a Duplicate and
+  retarget copy (`retarget_copy`) goes back to the Timer. A failed commit
+  shows the draft and the reason in the Library.
+- **Edit keeps launch settings.** `commit_air_package` rebuilds the sortie;
+  `KeptSortieSettings::of` / `apply` carry over `air_task`, weight, runs,
+  spread, start, enabled, sequence, hidden and `objective_mission`.
+- **Strike target as objective.** Not stored on the mission: `strike_is_objective`
+  reads whether the side's objective picks hold a block within
+  `OBJECTIVE_REACH_M` of `strike_aim_points`. `set_strike_objective(i, on)`
+  adds through `add_objective_blocks` (shared with the Objectives pick) or
+  removes those blocks. `AirPackageDraft::as_objective` (default from
+  `strike_as_objective`, the last choice) is applied on commit; a retarget moves it.
+- `stage_air_group` preselects Strike / Fighter Sweep (`package_is_heavy` →
+  strike only). `duplicate_and_retarget` copies, edits the copy and opens the pick.
+- `objective_summary(side)` gives the "wins when" lines on Objectives with
+  `objectives::destruction_count`.
 
 ### `ui/map.rs` — Map tab
 The Map page: Korea map drawing, the Period / Forces / References /
@@ -262,8 +365,8 @@ next set + open its gate). After OnPlaneTookOff: climb-out waypoint
 proxy plan (`Scramble NATO Gate k` / `Start k`) per request to Air Tasking's per-side
 credits (timer + launch while out) or to Hold/Release (one at a time);
 `link_activation` (base map, after `stamp_missions`) points each request at
-its proxy gate, the proxy start at the launch, and the releases at that side's
-Restore timers (or Release Launches); with no proxies it adds
+its proxy gate, the proxy start at the launch, and the releases at that proxy
+plan's own Return timers (or Release Launches); with no proxies it adds
 `airtask::scramble_activation` (a scramble-only pool, `nato_active` /
 `dprk_active`). `preview` gives the UI diagram. **Airfields › Scramble,
 Activation › Scramble, Map base map, Airfield export, base-map load.**
@@ -585,9 +688,12 @@ saved as `random_marks=` in settings.ini, default on): a flight is a lead
 Plane plus the Planes whose entity targets the lead's entity
 (`collect_flights`); only flights whose every plane has a generated name
 (`<Red|Blue|Yellow|Green|White|Black> <n>`) and CoopStart 0 are touched.
-Each draws a colour and flight digit 1–9 (SplitMix64 `Mix`) so that no
-(colour, number) repeats in the file, preferring a colour+digit no other
-flight has; number = digit × 10 + slot + 1; Name, TCode and TCodeColor are
+Each draws a colour and flight digit 1–9 (SplitMix64 `Mix`), the biggest
+flights first, from those that the fewest aircraft already have: nothing
+repeats until all 54 are in use, then they are shared evenly (before
+2026-12-17 the flights after the 54th, which were the strikes, kept Red 11).
+`is_generated_name` keeps these names out of `sortie_fingerprint` in
+`ui/map.rs`, so the copies of one sortie load as one row; number = digit × 10 + slot + 1; Name, TCode and TCodeColor are
 rewritten (`aircraft::encode_tcode`, `encode_tcode_color`). Callsign is
 left alone. Seed: `marks_seed` or the clock (`placement_seed`); the UI test
 harness pins `marks_seed = Some(1)` so two builds match. Only the written
@@ -768,7 +874,7 @@ on a Vehicle breaks mission-editor parsing); `Orders` = command MCUs
 (one MCU shared across `shared_with` seats; ground AttackArea sits at
 the group origin); `Waypoints` = `WP n` hops along +X at 4 km (300 m
 area for planes, 100 m ground, unclamped speed, 0 m altitude for
-ground, per-hop altitude/priority override, optional north/east offset and a `loop_to` back to an earlier WP). `apply_mission_package` fills a CAP diamond or a strike (formation by aircraft role, 8 km IP, 3 km AttackArea for 2 min, Time on Target in parallel for the same 2 min, home waypoint, Mission Complete). A B-29 lead (`is_heavy_bomber`: `b29` / `simpleb29`) gets the heavy raid (`heavy_strike_orders`, 2026-12-04): Combat box `AIR_COMBAT_BOX` = 26 at 8000 m for the whole flight, IP ≥ 10 km (`HEAVY_STRIKE_IP_M`, also enforced in `place_strike_at`, `sync_strike_flights` and the Map's `keep_ip_clear_m` via `strike_ip_min_m`), WP 1 IP (Area 1000) → WP 3 bomb run over the target (Area 10000; numbered after home so WP 1 / WP 2 keep their meaning) → AttackArea 1 km / 600 s / medium → Time on Target 3 s started by `Bombs Away Once` (Counter 1) from the `Bombs Away` Complex Trigger (5 km, DropedBombs, `Country` + `ObjectScript` of the flight, armed by the bomb-run WP), any bomber's OnPlaneBingoBombs, or `FAILSAFE TARGET` (attack time + 60 s) → WP 2 home as before. `TemplateSeat::abort_losses` (default half the flight on a B-29 strike, builder row "Abort" on strike leads) adds `wire_abort`: per-aircraft OnKilled/OnDamaged → `Abort Loss n` (1×) → `Abort Tick n` (50 ms stagger) → `Abort Losses` (N) → `ABORT` → `Emergency Ordnance Drop` (FC, EmergencyOrdnanceDrop 1) + `Scrub Route` + `Abort RTB` (3 s) → Goto WP 2; Time on Target starting turns it off. `generate_template` runs `sync_strike_flights` first (wingmen take the lead's height, start type and ALL DESTROYED hook). Load reads `wp_area_m`, `bombs_start`, `abort_losses` back and consumes those MCUs (`is_heavy_strike_logic`). Formation id 11 (old Combat box index) loads and writes as 26. The order tree shows the start as `OrderTreeNode::Trigger` (`insert_trigger_nodes`), the builder's TOT panel picks it (`TotStart`, readiness `tot_trigger_ready`), and abort is a chip in the strike lead's event column (on from + Event ▾ › Abort on losses). 2026-12-05: any `is_attack_route_lead` (Goto → AttackArea → TOT → Goto home + Mission Complete, any TOT start) also gets `bingo_exit` (tree `OrderTreeNode::Exit`, `wire_bingo_exit`) and abort options `abort_on_damage` / `abort_enemy_m` (`wire_flight_extras`, `wire_abort`); Goto `wp_area_m` and Force Complete `emergency_drop` have builder controls; formation 19 = Pairs (`AIR_PAIRS`). Activate / Deactivate link MCUs through Targets, entities and Complex Triggers through Objects. Leave early can count gun ammo (`bingo_guns`), and strike leads can engage enemy aircraft (`engage_enemy_m`, `engage_s`, `engage_area_m`; `wire_engage`, tree chip in the event column, + Event ▾ › Engage enemy aircraft); `is_engage_area` marks its Attack Air AttackArea so strike-aiming helpers (template and Map) skip it. Engage options `engage_dump` (drop ordnance on the break) and `engage_route_only` (watch only until the attack starts; `Engage Air Route` sized by `route_reach`, stretched by `place_strike_at`). Every special chip opens its own panel in the builder (`TplSelect::Special`, `TplSpecial`, `draw_template_special_fields`) with its settings: `bombs_radius_m`, `bombs_failsafe_s`, `bingo_count` on the Time on Target; `abort_drop`, `abort_rtb_s`, `engage_priority` on the lead (defaults are the former fixed values). A new aircraft with no prototype height starts at 1500 m airstart; strike forces that height. `zone_out_enabled` false keeps Zone Out from running MISSION END. An `All destroyed` event ticks one `ALL DESTROYED` counter (Dropcount 0) that pulses MISSION END once every such attacker is gone. CAP and Strike add `OnKilled` → All destroyed on each aircraft, and they do not abort on bingo fuel. Abort events that Then a Goto pulse `Go Home Once` (Counter 1, Dropcount 0), which pulses that Goto timer once per flight. An event-owned Goto also pulses Force Complete, unless arrival at that waypoint starts Mission Complete — then the Goto timer pulses only the waypoint, and Force Complete runs from MISSION END after the flight is home. A report or Time on Target may still chain into that same Goto. Goto WP
+ground, per-hop altitude/priority override, optional north/east offset and a `loop_to` back to an earlier WP). `apply_mission_package` fills a CAP diamond or a strike (formation by aircraft role, 8 km IP, see *The two strike methods*; before 2026-12-16: 3 km AttackArea for 2 min, Time on Target in parallel for the same 2 min, home waypoint, Mission Complete). A B-29 lead (`is_heavy_bomber`: `b29` / `simpleb29`) gets the heavy raid (`heavy_strike_orders`, 2026-12-04): Combat box `AIR_COMBAT_BOX` = 26 at 8000 m for the whole flight, IP ≥ 10 km (`HEAVY_STRIKE_IP_M`, also enforced in `place_strike_at`, `sync_strike_flights` and the Map's `keep_ip_clear_m` via `strike_ip_min_m`), WP 1 IP (Area 1000) → WP 3 bomb run over the target (Area 10000; numbered after home so WP 1 / WP 2 keep their meaning) → AttackArea 1 km / 600 s / medium → Time on Target 3 s started by `Bombs Away Once` (Counter 1) from the `Bombs Away` Complex Trigger (5 km, DropedBombs, `Country` + `ObjectScript` of the flight, armed by the bomb-run WP), any bomber's OnPlaneBingoBombs, or `FAILSAFE TARGET` (attack time + 60 s) → WP 2 home as before. `TemplateSeat::abort_losses` (default half the flight on a B-29 strike, builder row "Abort" on strike leads) adds `wire_abort`: per-aircraft OnKilled/OnDamaged → `Abort Loss n` (1×) → `Abort Tick n` (50 ms stagger) → `Abort Losses` (N) → `ABORT` → `Emergency Ordnance Drop` (FC, EmergencyOrdnanceDrop 1) + `Scrub Route` + `Abort RTB` (3 s) → Goto WP 2; Time on Target starting turns it off. `generate_template` runs `sync_strike_flights` first (wingmen take the lead's height, start type and ALL DESTROYED hook). Load reads `wp_area_m`, `bombs_start`, `abort_losses` back and consumes those MCUs (`is_heavy_strike_logic`). Formation id 11 (old Combat box index) loads and writes as 26. The order tree shows the start as `OrderTreeNode::Trigger` (`insert_trigger_nodes`), the builder's TOT panel picks it (`TotStart`, readiness `tot_trigger_ready`), and abort is a chip in the strike lead's event column (on from + Event ▾ › Abort on losses). 2026-12-05: any `is_attack_route_lead` (Goto → AttackArea → TOT → Goto home + Mission Complete, any TOT start) also gets `bingo_exit` (tree `OrderTreeNode::Exit`, `wire_bingo_exit`) and abort options `abort_on_damage` / `abort_enemy_m` (`wire_flight_extras`, `wire_abort`); Goto `wp_area_m` and Force Complete `emergency_drop` have builder controls; formation 19 = Pairs (`AIR_PAIRS`). Activate / Deactivate link MCUs through Targets, entities and Complex Triggers through Objects. Leave early can count gun ammo (`bingo_guns`), and strike leads can engage enemy aircraft (`engage_enemy_m`, `engage_s`, `engage_area_m`; `wire_engage`, tree chip in the event column, + Event ▾ › Engage enemy aircraft); `is_engage_area` marks its Attack Air AttackArea so strike-aiming helpers (template and Map) skip it. Engage options `engage_dump` (drop ordnance on the break) and `engage_route_only` (watch only until the attack starts; `Engage Air Route` sized by `route_reach`, stretched by `place_strike_at`). Every special chip opens its own panel in the builder (`TplSelect::Special`, `TplSpecial`, `draw_template_special_fields`) with its settings: `bombs_radius_m`, `bombs_failsafe_s`, `bingo_count` on the Time on Target; `abort_drop`, `abort_rtb_s`, `engage_priority` on the lead (defaults are the former fixed values). A new aircraft with no prototype height starts at 1500 m airstart; strike forces that height. `zone_out_enabled` false keeps Zone Out from running MISSION END. An `All destroyed` event ticks one `ALL DESTROYED` counter (Dropcount 0) that pulses MISSION END once every such attacker is gone. CAP and Strike add `OnKilled` → All destroyed on each aircraft, and they do not abort on bingo fuel. Abort events that Then a Goto pulse `Go Home Once` (Counter 1, Dropcount 0), which pulses that Goto timer once per flight. An event-owned Goto also pulses Force Complete, unless arrival at that waypoint starts Mission Complete — then the Goto timer pulses only the waypoint, and Force Complete runs from MISSION END after the flight is home. A report or Time on Target may still chain into that same Goto. Goto WP
 delays pulse only the WP MCU; on arrival the WP pulses Attack /
 AttackArea and Time on Target in parallel (list order doesn't matter,
 including a report stacked between them), and TOT expiry continues the
@@ -905,6 +1011,46 @@ Fighter Sweep button and makes `build_cap` refuse. Library entry
 **B-29 heavy raid** (`b29_raid`): 4 × 16 Simple B-29, USA 601, skill 2.
 Tests `b29_raid_*`, `placing_the_b29_raid_moves_every_box_route`.
 
+**CAP return home and formation (2026-12-15).** `cap_orders` starts with a
+Formation order (`CAP_FORMATION` = `AIR_V_FORM`, density from
+`formation_density`: loose for fighters), so a CAP has 6 orders and its RTB
+Goto is index 5. `ensure_cap_shift` writes `CAP Shift` / `CAP Head Home`
+with Random 100 (IL-2 reads Random as the chance to fire; 0 never fired);
+`Stop Patrol` deactivates `Return to WP 1` and `Goto WP 1`–`4`; every `Go
+Home Once …` counter that targeted `Goto WP 5` now targets the shift's
+three steps (Stop Patrol, Force Complete - High, CAP Head Home); `WP 5` gets
+`MISSION END`. The bring-up timer starts `CAP Shift`, so the shift runs on a
+timer, with a check zone and on an exclusive plan alike (until 2026-12-17 only
+`Plan N Start` did). On load `go_home_once_timer` follows `CAP Head Home` back
+to the Goto timer, so the abort events come back into the Builder. `template::with_flight_events(seats, seat, edit)` runs an
+edit of a lead's orders with the lead's and every follower's events in one
+slice; used by `insert_goto_waypoint_after`, the builder's tree add /
+normalize / remove, and `load_template`'s normalize (wingmen events index
+the lead's orders). Tests `an_order_added_to_a_lead_moves_its_wingmens_events_too`,
+`cap_diamond_loops_at_low_priority_until_abort`,
+`cap_on_a_timer_checks_the_other_side_and_cleans_up_with_the_window`.
+
+**Active-at-once credits (launch side 2026-12-14, return side 2026-12-17).**
+`wire_side_active` launches through a chain of if / else steps that never
+switches off a running timer (IL-2 pauses a deactivated timer and lets it finish
+when activated again). Gate → `Credit 1` (0 s) + `Pass 1` (`CHAIN_STEP_S` 0.1 s)
+→ `Pass 1 Go` → `Credit 2` + `Pass 2` … A free credit fires `Spend n` (off:
+itself and the idle `Pass n Go`), `Launch n` and `Rearm n` (`CHAIN_REARM_S`
+0.3 s, turns `Pass n Go` back on after `Pass n` fired into nothing). `Launch n`
+pulses `Plan p Starter n` of every plan; only the armed plan's are on. The
+starter starts the plan and, through `Plan p Took n`, switches on `Plan p
+Return n`: the plan remembers the credit it holds. `Plan p Cancel` is 0.1 ×
+credits + 0.3 s. A sortie's end (or a scramble's release) pulses all of that
+plan's `Return` timers; the one that is on fires `Give n` and switches itself
+off. So two ends in the same instant give back two credits, and a second end
+gives nothing. The return chain before this lost a credit when two sorties ended
+within 0.2 s, and scrambles bypassed it and got every credit back. The launch
+chain before 2026-12-14 spent every credit on one launch (TheNightShift, 2nd
+upload: the B-29 took both NATO credits, the F-86 never started).
+`airtask::logic_sim::Sim` (test only) models timers / Activate / Deactivate
+with both readings of Deactivate (`Off::Pause`, `Off::Cancel`) and both
+orders for pulses due at the same instant; `chain_tests` run all four.
+
 **Timer launches (2026-12-14).** `AirTaskInput::start_min` (map:
 `PlacedMission::air_start_min`, default `DEFAULT_START_MIN` = 1) replaces
 the first wait for that sortie (`sortie_marks_from`, `starting_at`).
@@ -919,8 +1065,9 @@ The UI uses the same staggered marks (`ui::timer_schedules`, timeline,
 `AirOptions::default().first_delay_min` is 1. **Reload hygiene:**
 `detach_from_pack` (called in `install_base_map` for every sortie taken
 out of an Air Tasking pack, with `objectives::strip_counter_events`) drops
-Targets / Objects / OnEvents that point into the rest of the pack, or at a
-non-MCU block in the sortie. Before this, a reloaded sortie kept its links
+every Target / Object / OnEvent that leaves the sortie, and those at a non-MCU
+block in it. `drop_objective_links` runs before `inspect_base_map` copies the
+sorties out. Before this, a reloaded sortie kept its links
 into the old logic; after the next Generate those Indexes belonged to
 something else (TheNightShift: the B-29 end timer fired the F-86's MISSION
 END and targeted Plane Red 13; every B-29's OnKilled activated the F-86's

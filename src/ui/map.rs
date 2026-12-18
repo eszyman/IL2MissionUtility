@@ -10,7 +10,7 @@
 //!
 //! Hooks `ui.rs` calls (keep these `pub(super)`):
 //! * `map_page` — the tab
-//! * `generate_front_file` — Generate Base Map / Ctrl G
+//! * `generate_front_file` — Export Base Map / Ctrl G
 //! * `load_base_map` — Load base map… / Ctrl O
 //! * `apply_terrain` / `add_terrain_note` — export heights, every mode except Airfield
 //! * `map_fingerprint` — unsaved-edit check
@@ -255,7 +255,7 @@ impl StrikeFocus {
 }
 
 /// Fighter sweep or strike, chosen after a package is in the center window.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum PackageKind {
     Sweep,
     Strike,
@@ -340,6 +340,9 @@ pub(super) struct AirPackageDraft {
     pub targets: Vec<StrikeObjective>,
     /// Set while Edit is changing a mission that is already on the map.
     pub editing: Option<usize>,
+    /// Strike: put the target on this side's objective when it is placed.
+    /// Off for a diversion.
+    pub as_objective: bool,
 }
 
 /// Where the flight starts. The rear of the area (NATO's south-east corner,
@@ -436,6 +439,63 @@ pub(super) struct PlacedMission {
     pub objective_mission: bool,
 }
 
+/// A package with a heavy bomber (B-29) in it. Those fly the strike only:
+/// the CAP builder refuses them.
+pub(super) fn package_is_heavy(root: &crate::ast::Il2Entity) -> bool {
+    let mut heavy = false;
+    root.for_each(&mut |e| {
+        if e.block_type == "Plane"
+            && e.property("Script").is_some_and(crate::template::is_heavy_bomber)
+        {
+            heavy = true;
+        }
+    });
+    heavy
+}
+
+/// What Edit carries over from the sortie it replaces: when and how often it
+/// launches, its place in the order, and whether it counts on Objectives.
+#[derive(Clone)]
+pub(super) struct KeptSortieSettings {
+    air_task: bool,
+    air_weight: i32,
+    air_runs: u32,
+    air_spread: crate::airtask::AirSpread,
+    air_start_min: u32,
+    air_enabled: bool,
+    sequence: u32,
+    hidden: bool,
+    objective_mission: bool,
+}
+
+impl KeptSortieSettings {
+    pub(super) fn of(mission: &PlacedMission) -> Self {
+        Self {
+            air_task: mission.air_task,
+            air_weight: mission.air_weight,
+            air_runs: mission.air_runs,
+            air_spread: mission.air_spread,
+            air_start_min: mission.air_start_min,
+            air_enabled: mission.air_enabled,
+            sequence: mission.sequence,
+            hidden: mission.hidden,
+            objective_mission: mission.objective_mission,
+        }
+    }
+
+    pub(super) fn apply(&self, mission: &mut PlacedMission) {
+        mission.air_task = self.air_task;
+        mission.air_weight = self.air_weight;
+        mission.air_runs = self.air_runs;
+        mission.air_spread = self.air_spread;
+        mission.air_start_min = self.air_start_min;
+        mission.air_enabled = self.air_enabled;
+        mission.sequence = self.sequence;
+        mission.hidden = self.hidden;
+        mission.objective_mission = self.objective_mission;
+    }
+}
+
 /// Map tools; keys 1–7 pick them (README §5.6). The palette shows the
 /// eraser (7) with the drawing tools (`MAP_PALETTE_ORDER`).
 /// (mode, icon, name, banner / status hint)
@@ -467,13 +527,13 @@ pub(super) const MAP_TOOLS: [(MapDrawingMode, shell::ToolIcon, &str, &str); 7] =
     (
         MapDrawingMode::PlaceEastObjective,
         shell::ToolIcon::Objective,
-        "DPRK objective",
+        "DPRK aiming point",
         "Click to place · Shift for more",
     ),
     (
         MapDrawingMode::PlaceNatoObjective,
         shell::ToolIcon::Objective,
-        "NATO objective",
+        "NATO aiming point",
         "Click to place · Shift for more",
     ),
     (
@@ -1840,7 +1900,8 @@ fn round_metre(text: &str) -> String {
 }
 
 /// Unit settings plus plane and waypoint XZ. Magazine copies match. A different
-/// route or aircraft does not.
+/// route or aircraft does not. A generated flight name ("Red 12") is left out:
+/// Random flight names gives every copy its own.
 fn sortie_fingerprint(root: &crate::ast::Il2Entity) -> Vec<String> {
     let mut rows = Vec::new();
     root.for_each(&mut |entity| {
@@ -1856,10 +1917,18 @@ fn sortie_fingerprint(root: &crate::ast::Il2Entity) -> Vec<String> {
         if !keep {
             return;
         }
+        let name = entity.name().unwrap_or("");
+        let plane = entity.block_type == "Plane";
+        let name = if plane && crate::marks::is_generated_name(name) {
+            ""
+        } else {
+            name
+        };
         rows.push(format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             entity.block_type,
-            entity.name().unwrap_or(""),
+            name,
+            plane && crate::template::ai_rtb_chosen(entity),
             entity.property("Script").unwrap_or(""),
             entity.property("Country").unwrap_or(""),
             entity.property("AILevel").unwrap_or(""),
@@ -4051,7 +4120,7 @@ impl super::GroupGeneratorApp {
                     self.objective_nato_aircraft,
                     self.objective_dprk_aircraft,
                     self.objective_nato_mission,
-                    self.objective_dprk_mission,
+                    (self.objective_dprk_mission, self.objective_defender_wins),
                     &self.objective_nato_picks,
                     &self.objective_dprk_picks,
                 ),
@@ -5166,7 +5235,7 @@ impl super::GroupGeneratorApp {
         self.route_focus = None;
     }
 
-    fn ao_covers_the_whole_map(&self) -> bool {
+    pub(super) fn ao_covers_the_whole_map(&self) -> bool {
         let full = WorldAabb::full_map();
         self.front_aabb.x_min == full.x_min
             && self.front_aabb.x_max == full.x_max
@@ -5278,6 +5347,7 @@ impl super::GroupGeneratorApp {
             duration_min: 20,
             targets: Vec::new(),
             editing: None,
+            as_objective: self.strike_as_objective,
         });
         self.status = Status::Info(if strike_only {
             format!("{} is in the middle. Set the strike target.", def.name)
@@ -5306,6 +5376,18 @@ impl super::GroupGeneratorApp {
             return;
         }
         let many = roots.len() > 1;
+        // A package that already flies a CAP or a strike opens on that
+        // mission; heavy bombers fly the strike only. Sweep stays a choice.
+        let kind = if roots.first().is_some_and(is_cap_group) {
+            Some(PackageKind::Sweep)
+        } else if roots
+            .first()
+            .is_some_and(|root| crate::template::strike_side(root).is_some() || package_is_heavy(root))
+        {
+            Some(PackageKind::Strike)
+        } else {
+            None
+        };
         self.air_selected = None;
         self.air_draft = Some(AirPackageDraft {
             name: name.clone(),
@@ -5313,7 +5395,7 @@ impl super::GroupGeneratorApp {
             library: None,
             roots,
             path: Some(path),
-            kind: None,
+            kind,
             static_kind: StaticTargetKind::Airfields,
             target: None,
             home: PackageHome::Rear,
@@ -5321,15 +5403,19 @@ impl super::GroupGeneratorApp {
             duration_min: 20,
             targets: Vec::new(),
             editing: None,
+            as_objective: self.strike_as_objective,
         });
         let extra = if many {
             " The file has more than one plan. This is the first."
         } else {
             ""
         };
-        self.status = Status::Info(format!(
-            "{name} is in the middle. Choose Fighter Sweep or Strike, then set the mission.{extra}"
-        ));
+        let next = match kind {
+            Some(PackageKind::Strike) => "It opens on Strike. Pick the target on the map.",
+            Some(PackageKind::Sweep) => "It opens on Fighter Sweep. Pick the CAP point on the map.",
+            None => "Choose Fighter Sweep or Strike, then set the mission.",
+        };
+        self.status = Status::Info(format!("{name} is in the middle. {next}{extra}"));
     }
 
     /// Open a placed mission in the center, on the same choices used to create it.
@@ -5362,6 +5448,7 @@ impl super::GroupGeneratorApp {
             (mission.start_x, mission.start_z)
         };
         let home = self.home_near(mission.eastern, home_x, home_z);
+        let as_objective = !sweep && self.strike_is_objective(index);
         self.air_selected = None;
         self.air_draft = Some(AirPackageDraft {
             name: mission.name,
@@ -5381,6 +5468,7 @@ impl super::GroupGeneratorApp {
             },
             targets: Vec::new(),
             editing: Some(index),
+            as_objective,
         });
     }
 
@@ -5400,6 +5488,30 @@ impl super::GroupGeneratorApp {
         self.air_draft = None;
         self.status = Status::Info(format!(
             "{name} is a copy. Edit it to aim it somewhere else."
+        ));
+    }
+
+    /// Duplicate and retarget: copy the sortie, then open the map to pick the
+    /// copy's target. The original stays drawn as a reference. The pick
+    /// returns to Activation › Timer with the copy selected; Esc drops it.
+    pub(super) fn duplicate_and_retarget(&mut self, index: usize) {
+        if index >= self.map_missions.len() {
+            return;
+        }
+        let sweep = self.map_missions[index].target_label == "Patrol"
+            && self.map_missions[index].target_class.is_none();
+        self.duplicate_mission(index);
+        let copy = self.map_missions.len() - 1;
+        self.edit_placed_mission(copy);
+        self.retarget_copy = Some(copy);
+        self.begin_target_pick(sweep);
+        if let Some(mission) = self.map_missions.get_mut(index) {
+            mission.hidden = false;
+        }
+        let name = self.map_missions[copy].name.clone();
+        let original = self.map_missions[index].name.clone();
+        self.status = Status::Info(format!(
+            "Click the target for {name}. {original}'s route stays on the map for reference. Esc drops the copy."
         ));
     }
 
@@ -5524,23 +5636,39 @@ impl super::GroupGeneratorApp {
         let Some(side) = self.objective_pick else {
             return;
         };
+        self.status = Status::Info(match self.add_objective_blocks(side, x, z) {
+            Err(why) => why,
+            Ok(0) => format!("Those blocks are already on the {} objective.", side.label()),
+            Ok(added) => format!(
+                "{added} blocks listed for the {} objective. Click another circle, or Esc to return.",
+                side.label()
+            ),
+        });
+    }
+
+    /// List every reference block within 500 m of `x`, `z` on `side`'s
+    /// objective. Returns how many were new, or why nothing could be listed.
+    pub(super) fn add_objective_blocks(
+        &mut self,
+        side: ObjectiveSide,
+        x: f64,
+        z: f64,
+    ) -> Result<usize, String> {
         let airfields_ready = self.airbases.iter().any(|slot| self.airbase_in_play(slot));
         if self.map_provisions.is_empty() && self.map_refs.is_empty() && !airfields_ready {
             let waiting = self.map_open_rx.is_some();
-            self.status = Status::Info(if waiting {
+            return Err(if waiting {
                 "Reference groups are still loading. Click the circle again in a moment.".into()
             } else {
                 "No reference groups or airfields are loaded.".into()
             });
-            return;
         }
         let blocks = self.reference_blocks_near(x, z);
         if blocks.is_empty() {
-            self.status = Status::Info(
+            return Err(
                 "Nothing inside the 500 m circle. Move it onto a bridge, mine, or other reference."
                     .into(),
             );
-            return;
         }
         let picks = match side {
             ObjectiveSide::Nato => &mut self.objective_nato_picks,
@@ -5564,17 +5692,109 @@ impl super::GroupGeneratorApp {
             });
             added += 1;
         }
-        if added == 0 {
-            self.status = Status::Info(format!(
-                "Those blocks are already on the {} objective.",
-                side.label()
-            ));
-            return;
+        Ok(added)
+    }
+
+    /// The side whose objective a strike's target goes on: the side flying it.
+    fn strike_objective_side(eastern: bool) -> ObjectiveSide {
+        if eastern {
+            ObjectiveSide::Dprk
+        } else {
+            ObjectiveSide::Nato
         }
-        self.status = Status::Info(format!(
-            "{added} blocks listed for the {} objective. Click another circle, or Esc to return.",
-            side.label()
-        ));
+    }
+
+    /// Where a strike aims: each unit its circle covers, or its target.
+    fn strike_aim_points(mission: &PlacedMission) -> Vec<(f64, f64)> {
+        if mission.strike_cover.is_empty() {
+            vec![(mission.target_x, mission.target_z)]
+        } else {
+            mission.strike_cover.clone()
+        }
+    }
+
+    /// A strike counts as an objective when its side's objective lists a
+    /// block within the 500 m pick circle of where it aims. Nothing extra is
+    /// stored, so it reads the same after a mission is saved and loaded.
+    pub(super) fn strike_is_objective(&self, index: usize) -> bool {
+        let Some(mission) = self.map_missions.get(index) else {
+            return false;
+        };
+        if mission.cap_minutes > 0 || mission.target_label == "Patrol" {
+            return false;
+        }
+        let picks = match Self::strike_objective_side(mission.eastern) {
+            ObjectiveSide::Nato => &self.objective_nato_picks,
+            ObjectiveSide::Dprk => &self.objective_dprk_picks,
+        };
+        let points = Self::strike_aim_points(mission);
+        picks.iter().any(|pick| {
+            pick.positions.iter().any(|(px, pz)| {
+                points
+                    .iter()
+                    .any(|(x, z)| (px - x).hypot(pz - z) <= OBJECTIVE_REACH_M + 1.0)
+            })
+        })
+    }
+
+    /// Put a strike's target on its side's objective, or take it off. Off
+    /// removes the listed blocks inside the pick circle round where it aims.
+    /// Returns a line for the status bar.
+    pub(super) fn set_strike_objective(&mut self, index: usize, on: bool) -> String {
+        let Some(mission) = self.map_missions.get(index) else {
+            return String::new();
+        };
+        let side = Self::strike_objective_side(mission.eastern);
+        let points = Self::strike_aim_points(mission);
+        let name = mission.name.clone();
+        if on {
+            let mut added = 0usize;
+            let mut why = None;
+            for (x, z) in points {
+                match self.add_objective_blocks(side, x, z) {
+                    Ok(n) => added += n,
+                    Err(err) => why = Some(err),
+                }
+            }
+            if added == 0 && !self.strike_is_objective(index) {
+                return format!(
+                    "{name}'s target is not on the {} objective. {} A unit target is set on Objectives › Placed units.",
+                    side.label(),
+                    why.unwrap_or_default()
+                );
+            }
+            let picks = match side {
+                ObjectiveSide::Nato => self.objective_nato_picks.len(),
+                ObjectiveSide::Dprk => self.objective_dprk_picks.len(),
+            };
+            let pct = match side {
+                ObjectiveSide::Nato => self.objective_nato_pct,
+                ObjectiveSide::Dprk => self.objective_dprk_pct,
+            };
+            let need = crate::objectives::destruction_count(picks, pct);
+            format!(
+                "{name}'s target is on the {} objective: {added} objects added, {need} of {picks} needed at {pct}%.",
+                side.label()
+            )
+        } else {
+            let picks = match side {
+                ObjectiveSide::Nato => &mut self.objective_nato_picks,
+                ObjectiveSide::Dprk => &mut self.objective_dprk_picks,
+            };
+            let before = picks.len();
+            picks.retain(|pick| {
+                !pick.positions.iter().all(|(px, pz)| {
+                    points
+                        .iter()
+                        .any(|(x, z)| (px - x).hypot(pz - z) <= OBJECTIVE_REACH_M + 1.0)
+                })
+            });
+            let removed = before - picks.len();
+            format!(
+                "{name} is a diversion: {removed} objects round its target taken off the {} objective.",
+                side.label()
+            )
+        }
     }
 
     fn reference_blocks_near(&self, x: f64, z: f64) -> Vec<(String, f64, f64)> {
@@ -5617,11 +5837,22 @@ impl super::GroupGeneratorApp {
     /// Esc, or leaving the map: restore the layers and go back to tasking.
     pub(super) fn cancel_target_pick(&mut self) {
         self.drop_target_pick();
+        if let Some(copy) = self.retarget_copy.take() {
+            // Duplicate and retarget abandoned: the copy goes, nothing else changes.
+            self.air_draft = None;
+            if copy < self.map_missions.len() {
+                let name = self.map_missions.remove(copy).name;
+                self.air_selected = copy.checked_sub(1).or((!self.map_missions.is_empty()).then_some(0));
+                self.go_activation(super::ActivationView::Timer);
+                self.status = Status::Info(format!("{name} was not added."));
+                return;
+            }
+        }
         self.set_mode(super::AppMode::AirTasking);
         self.status = Status::Info("Target pick cancelled.".into());
     }
 
-    fn point_is_friendly(&self, eastern: bool, x: f64, z: f64) -> bool {
+    pub(super) fn point_is_friendly(&self, eastern: bool, x: f64, z: f64) -> bool {
         let front = self.front_for_sides();
         let salients = self.salients_for_sides();
         crate::mapclip::on_dprk_side(&front, salients, x, z) == eastern
@@ -5684,7 +5915,7 @@ impl super::GroupGeneratorApp {
 
     /// One click while a target pick is open. Shift snaps a strike the same way
     /// a Shift-drag snaps a target already on the map. A plain click attacks ground.
-    fn take_map_target(&mut self, map_rect: Rect, pos: Pos2, x: f64, z: f64, shift: bool) {
+    pub(super) fn take_map_target(&mut self, map_rect: Rect, pos: Pos2, x: f64, z: f64, shift: bool) {
         let Some((sweep, home)) = self.target_pick.as_ref().map(|pick| (pick.sweep, pick.home)) else {
             return;
         };
@@ -5777,6 +6008,10 @@ impl super::GroupGeneratorApp {
                 return;
             };
             if let Some(draft) = self.air_draft.as_mut() {
+                // Editing a placed strike: the click is its new target.
+                if draft.editing.is_some() {
+                    draft.targets.clear();
+                }
                 if !draft.targets.iter().any(|picked| {
                     (picked.x - objective.x).abs() < 1.0 && (picked.z - objective.z).abs() < 1.0
                 }) {
@@ -5786,17 +6021,60 @@ impl super::GroupGeneratorApp {
             }
         }
         self.drop_target_pick();
-        self.set_mode(super::AppMode::AirTasking);
-        self.status = Status::Info(if sweep {
-            "CAP point set.".into()
-        } else {
-            "Target added. Select more units here if the attack circle should cover them.".into()
-        });
+        self.place_picked_package();
+    }
+
+    /// A target or CAP point was just picked: place the package at once, with
+    /// no separate Set Activation Logic click. A new package opens Activation ›
+    /// Timer with its sortie selected; an edited one opens again in the
+    /// Library with the change applied. If it cannot be placed, the Library
+    /// shows the package and the reason.
+    fn place_picked_package(&mut self) {
+        let editing = self.air_draft.as_ref().and_then(|draft| draft.editing);
+        if !self.commit_air_package() {
+            let why = std::mem::take(&mut self.status);
+            self.air_view = super::AirView::Library;
+            self.set_mode(super::AppMode::AirTasking);
+            self.status = why;
+            return;
+        }
+        let placed = std::mem::take(&mut self.status);
+        // Duplicate and retarget: back to the Timer with the copy selected.
+        if self.retarget_copy.take().is_some() {
+            let at = self.air_selected;
+            self.go_activation(super::ActivationView::Timer);
+            self.air_selected = at;
+            self.status = placed;
+            return;
+        }
+        // Files chosen together: the next one opens in the Library.
+        if editing.is_none() && !self.air_queue.is_empty() && self.open_next_air_package() {
+            self.set_mode(super::AppMode::AirTasking);
+            self.status = match placed {
+                Status::Info(line) => Status::Info(format!("{line} The next package is open.")),
+                other => other,
+            };
+            return;
+        }
+        match (editing, self.air_selected) {
+            (Some(_), Some(index)) => {
+                self.edit_placed_mission(index);
+                self.air_view = super::AirView::Library;
+                self.set_mode(super::AppMode::AirTasking);
+            }
+            _ => self.go_activation(super::ActivationView::Timer),
+        }
+        self.status = match placed {
+            Status::Info(line) if editing.is_none() => {
+                Status::Info(format!("{line} Set when it launches here."))
+            }
+            other => other,
+        };
     }
 
     /// Set the open package's home base. When the package is a mission
     /// already on the map, the mission moves with it at once (a CAP's RTB
-    /// point, a strike's start), so leaving without Set Activation Logic
+    /// point, a strike's start), so leaving without Apply changes
     /// keeps the change.
     pub(super) fn set_package_home(&mut self, home: PackageHome) {
         let Some(draft) = self.air_draft.as_mut() else {
@@ -6102,6 +6380,33 @@ impl super::GroupGeneratorApp {
             }
         }
         let label = target.label.clone();
+        // Edit keeps the sortie's launch settings and its objective tie.
+        // Only the package (route, target, home) changes.
+        let kept = draft
+            .editing
+            .and_then(|old| self.map_missions.get(old))
+            .map(KeptSortieSettings::of);
+        // A retargeted strike takes its old target off the objective; an
+        // unticked one stops counting.
+        let mut objective_note = None;
+        if let Some(old) = draft.editing.filter(|_| !cap) {
+            let moved = self.map_missions.get(old).is_some_and(|mission| {
+                let before = Self::strike_aim_points(mission);
+                let after = if strike_cover.is_empty() {
+                    vec![(target.x, target.z)]
+                } else {
+                    strike_cover.clone()
+                };
+                before.len() != after.len()
+                    || before
+                        .iter()
+                        .zip(&after)
+                        .any(|(a, b)| (a.0 - b.0).hypot(a.1 - b.1) > 1.0)
+            });
+            if self.strike_is_objective(old) && (moved || !draft.as_objective) {
+                objective_note = Some(self.set_strike_objective(old, false));
+            }
+        }
         if cap {
             self.place_cap_on(name.clone(), draft.eastern, root);
         } else {
@@ -6130,6 +6435,9 @@ impl super::GroupGeneratorApp {
                     mission.target_label = "Attack ground".into();
                 }
             }
+            if let Some(kept) = &kept {
+                kept.apply(mission);
+            }
         }
         let (hx, hz) = self.home_point(draft.eastern, &draft.home);
         if cap {
@@ -6151,6 +6459,15 @@ impl super::GroupGeneratorApp {
             self.air_selected = Some(index);
         }
         self.air_draft = None;
+        if !cap {
+            self.strike_as_objective = draft.as_objective;
+            if draft.as_objective {
+                let at = self.air_selected.unwrap_or(index);
+                if !self.strike_is_objective(at) {
+                    objective_note = Some(self.set_strike_objective(at, true));
+                }
+            }
+        }
         let side = if draft.eastern { "DPRK" } else { "NATO" };
         let what = match kind {
             PackageKind::Sweep => {
@@ -6172,7 +6489,10 @@ impl super::GroupGeneratorApp {
                 }
             }
         };
-        self.status = Status::Info(what);
+        self.status = Status::Info(match objective_note {
+            Some(note) => format!("{what} {note}"),
+            None => what,
+        });
         true
     }
 
@@ -6508,10 +6828,10 @@ impl super::GroupGeneratorApp {
     }
 
     fn map_layers(&mut self, ui: &mut egui::Ui) {
-        shell::section_title(ui, "Layers", Some("from Mission Tasking"));
+        shell::section_title(ui, "Layers", Some("from the Air Support Library"));
         shell::hint(
             ui,
-            "Each flight from Mission Tasking is a layer. Hide one to move the others. Hidden flights stay in the file.",
+            "Each flight from the Air Support Library is a layer. Hide one to move the others. Hidden flights stay in the file.",
             false,
         );
         if self.map_missions.is_empty() {
@@ -6619,7 +6939,7 @@ impl super::GroupGeneratorApp {
             if ui
                 .checkbox(&mut show_bullseye, "Show Bullseye")
                 .on_hover_text(
-                    "Hide both sides' Bullseye and range rings on the map. Generate Base Map still writes them.",
+                    "Hide both sides' Bullseye and range rings on the map. Export Base Map still writes them.",
                 )
                 .changed()
             {
@@ -6629,20 +6949,21 @@ impl super::GroupGeneratorApp {
         ui.add_space(6.0);
         ui.separator();
 
-        shell::section_title(ui, "Objectives", Some("one click each · Shift for more"));
+        // Preview markers only: the win conditions are on Mission › Objectives.
+        shell::section_title(ui, "Unit aiming markers", Some("Preview only"));
         ui.horizontal(|ui| {
             let e_active = self.map_drawing_mode == MapDrawingMode::PlaceEastObjective;
             let n_active = self.map_drawing_mode == MapDrawingMode::PlaceNatoObjective;
             if ui
                 .selectable_label(e_active, format!("DPRK · {}", self.east_objectives.len()))
-                .on_hover_text("DPRK objective tool (5): click the map to place one")
+                .on_hover_text("DPRK aiming point (5): click the map to place one. Shift for more.")
                 .clicked()
             {
                 self.pick_map_tool(MapDrawingMode::PlaceEastObjective);
             }
             if ui
                 .selectable_label(n_active, format!("NATO · {}", self.nato_objectives.len()))
-                .on_hover_text("NATO objective tool (6): click the map to place one")
+                .on_hover_text("NATO aiming point (6): click the map to place one. Shift for more.")
                 .clicked()
             {
                 self.pick_map_tool(MapDrawingMode::PlaceNatoObjective);
@@ -6655,7 +6976,7 @@ impl super::GroupGeneratorApp {
             ui.add_enabled_ui(clear_dprk_o, |ui| {
                 if ui
                     .button("Clear DPRK")
-                    .on_hover_text("Clear DPRK objectives. Ctrl Z brings them back.")
+                    .on_hover_text("Clear the DPRK aiming points. Ctrl Z brings them back.")
                     .clicked()
                 {
                     self.clear_side_objectives(true);
@@ -6664,7 +6985,7 @@ impl super::GroupGeneratorApp {
             ui.add_enabled_ui(clear_nato_o, |ui| {
                 if ui
                     .button("Clear NATO")
-                    .on_hover_text("Clear NATO objectives. Ctrl Z brings them back.")
+                    .on_hover_text("Clear the NATO aiming points. Ctrl Z brings them back.")
                     .clicked()
                 {
                     self.clear_side_objectives(false);
@@ -6673,9 +6994,16 @@ impl super::GroupGeneratorApp {
         });
         shell::hint(
             ui,
-            "Preview markers that aim placed units. Right-click one to remove it. Not exported.",
+            "Markers that aim placed units. Right-click one to remove it. Not exported, and not a win condition.",
             false,
         );
+        if ui
+            .button("Edit mission objectives ›")
+            .on_hover_text("What each side must destroy to win: Mission › Objectives")
+            .clicked()
+        {
+            self.go_page(super::Page::Objectives);
+        }
     }
 
     /// Placed automatic fighters, one row each. Placement controls sit above
@@ -6721,7 +7049,7 @@ impl super::GroupGeneratorApp {
                     && ui
                         .add_sized(
                             [ui.available_width(), 28.0],
-                            egui::Button::new("Reload position"),
+                            egui::Button::new("Reposition"),
                         )
                         .on_hover_text("Place this pack in its coalition zone again")
                         .clicked()
@@ -6746,14 +7074,14 @@ impl super::GroupGeneratorApp {
         ui.horizontal(|ui| {
             if ui
                 .button("Load DPRK…")
-                .on_hover_text("Load an Automatic Fighters .Group and place it in the DPRK zone")
+                .on_hover_text("Load an Automatic Fighters .Group and place it in the DPRK zone. It replaces the fighters placed now, of either side.")
                 .clicked()
             {
                 self.load_map_fighters(true);
             }
             if ui
                 .button("Load NATO…")
-                .on_hover_text("Load an Automatic Fighters .Group and place it in the NATO zone")
+                .on_hover_text("Load an Automatic Fighters .Group and place it in the NATO zone. It replaces the fighters placed now, of either side.")
                 .clicked()
             {
                 self.load_map_fighters(false);
@@ -6927,16 +7255,125 @@ impl super::GroupGeneratorApp {
     /// it can destroy (placed units, mission aircraft, automatic fighters)
     /// and how many of them must go.
     pub(super) fn objective_units_panel(&mut self, ui: &mut egui::Ui) {
+        // What wins, in plain numbers, before the lists that set it.
+        ui.columns(2, |cols| {
+            for (col, side) in cols.iter_mut().zip([ObjectiveSide::Nato, ObjectiveSide::Dprk]) {
+                col.label(
+                    RichText::new(format!("{} wins when any goal is met", side.label()))
+                        .font(FontId::new(13.0, theme::bold_family())),
+                );
+                let lines = self.objective_summary(side);
+                if lines.is_empty() {
+                    shell::warning(col, "No goal set: this side cannot win on objectives.");
+                }
+                for (k, line) in lines.iter().enumerate() {
+                    col.label(if k == 0 { line.clone() } else { format!("OR {line}") });
+                }
+            }
+        });
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("How the mission ends")
+                .font(FontId::new(16.0, theme::heading_family())),
+        );
         shell::hint(
             ui,
-            "A side completes its objective when it reaches any one goal: the other side's forces below, or its map targets on the right.",
+            "When a goal is met while a strike tied to it is in the air, the mission waits for that strike to leave, then counts down 5 minutes. With no such strike up, everyone gets a 10 minute warning. The first goal met sets the clock.",
             false,
         );
-        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.set_min_height(28.0);
+            ui.checkbox(
+                &mut self.objective_defender_wins,
+                "Defender wins if every raid fails",
+            )
+            .on_hover_text("A raid is every strike that attacks one of its own side's map targets or checked units. When the last one is over and the goal is not met, the other side wins and the 5 minute countdown starts.");
+        });
+        ui.add_space(8.0);
+        ui.separator();
         self.objective_forces(ui, ObjectiveSide::Nato);
         ui.add_space(8.0);
         ui.separator();
         self.objective_forces(ui, ObjectiveSide::Dprk);
+    }
+
+    /// Objects in one placed unit that count toward an objective.
+    fn objective_source_count(&self, source: &ObjectiveSource) -> usize {
+        match source {
+            ObjectiveSource::Army { eastern, stem } => self
+                .map_armies
+                .iter()
+                .filter(|army| army.eastern == *eastern && army.name.trim() == stem)
+                .map(army_scored_count)
+                .sum(),
+            ObjectiveSource::Ground { eastern } => {
+                let layout = if *eastern {
+                    self.map_ground_east.as_ref()
+                } else {
+                    self.map_ground_nato.as_ref()
+                };
+                layout.map_or(0, |layout| layout.spots.len())
+            }
+            ObjectiveSource::Ships { eastern } => self
+                .map_ships
+                .as_ref()
+                .filter(|layout| layout.eastern == *eastern)
+                .map_or(0, |layout| layout.spots.len()),
+        }
+    }
+
+    /// One line per goal a side can win by, with the numbers the generator
+    /// writes ("Destroy 56 of 170 DPRK units"). Empty when no goal is set.
+    pub(super) fn objective_summary(&self, side: ObjectiveSide) -> Vec<String> {
+        let enemy_eastern = side == ObjectiveSide::Nato;
+        let enemy = if enemy_eastern { "DPRK" } else { "NATO" };
+        let mut lines = Vec::new();
+        let units: usize = self
+            .objective_rows()
+            .into_iter()
+            .filter(|(source, _)| source.eastern() == enemy_eastern)
+            .filter(|(source, _)| self.objective_checked.iter().any(|kept| kept == source))
+            .map(|(source, _)| self.objective_source_count(&source))
+            .sum();
+        if units > 0 {
+            let pct = match side {
+                ObjectiveSide::Nato => self.objective_nato_unit_pct,
+                ObjectiveSide::Dprk => self.objective_dprk_unit_pct,
+            };
+            let need = crate::objectives::destruction_count(units, pct);
+            lines.push(format!("Destroy {need} of {units} {enemy} units ({pct}%)"));
+        }
+        let (picks, pct) = match side {
+            ObjectiveSide::Nato => (self.objective_nato_picks.len(), self.objective_nato_pct),
+            ObjectiveSide::Dprk => (self.objective_dprk_picks.len(), self.objective_dprk_pct),
+        };
+        if picks > 0 {
+            let need = crate::objectives::destruction_count(picks, pct);
+            lines.push(format!("destroy {need} of {picks} map targets ({pct}%)"));
+        }
+        let mission = match side {
+            ObjectiveSide::Nato => self.objective_nato_mission,
+            ObjectiveSide::Dprk => self.objective_dprk_mission,
+        };
+        if mission > 0 {
+            lines.push(format!("shoot down {mission} {enemy} mission aircraft"));
+        }
+        let fighters = match side {
+            ObjectiveSide::Nato => self.objective_nato_aircraft,
+            ObjectiveSide::Dprk => self.objective_dprk_aircraft,
+        };
+        let any_fighters = self.fighter_cards().iter().any(|card| card.eastern == enemy_eastern);
+        if fighters > 0 && any_fighters {
+            lines.push(format!("shoot down {fighters} {enemy} automatic fighters"));
+        }
+        if let Some(first) = lines.first_mut() {
+            // The first line starts the sentence.
+            let mut chars = first.chars();
+            if let Some(c0) = chars.next() {
+                *first = c0.to_uppercase().collect::<String>() + chars.as_str();
+            }
+        }
+        lines
     }
 
     /// One side's objective: each kind of enemy force, with the slider that
@@ -6962,12 +7399,27 @@ impl super::GroupGeneratorApp {
         ui.add_space(4.0);
 
         // Placed units, then their share.
-        ui.label(bold("Placed units"));
         let rows: Vec<_> = self
             .objective_rows()
             .into_iter()
             .filter(|(source, _)| source.eastern() == enemy_eastern)
             .collect();
+        ui.horizontal(|ui| {
+            ui.label(bold("Placed units"));
+            if !rows.is_empty() {
+                if ui.button("Select all").clicked() {
+                    for (source, _) in &rows {
+                        if !self.objective_checked.iter().any(|kept| kept == source) {
+                            self.objective_checked.push(source.clone());
+                        }
+                    }
+                }
+                if ui.button("Clear selection").clicked() {
+                    self.objective_checked
+                        .retain(|kept| !rows.iter().any(|(source, _)| source == kept));
+                }
+            }
+        });
         if rows.is_empty() {
             shell::hint(ui, &format!("No {enemy} units placed."), false);
         }
@@ -7322,6 +7774,7 @@ impl super::GroupGeneratorApp {
                     eastern: mission.eastern,
                 })
                 .collect(),
+            defender_wins: self.objective_defender_wins,
         }
     }
 
@@ -7334,6 +7787,7 @@ impl super::GroupGeneratorApp {
         self.objective_dprk_aircraft = saved.dprk_aircraft;
         self.objective_nato_mission = saved.nato_mission;
         self.objective_dprk_mission = saved.dprk_mission;
+        self.objective_defender_wins = saved.defender_wins;
         for flight in saved.flights {
             for mission in &mut self.map_missions {
                 if mission.eastern == flight.eastern
@@ -7375,7 +7829,7 @@ impl super::GroupGeneratorApp {
         shell::section_title(ui, "Ground units", None);
         if !self.recon_slots.is_empty() {
             ui.label(
-                RichText::new("In the Army Generator mix (Map › Place DPRK / NATO):")
+                RichText::new("In the Army Generator mix (Army Generator › Send to Forces):")
                     .small()
                     .color(c::NEUTRAL_700),
             );
@@ -7506,7 +7960,7 @@ impl super::GroupGeneratorApp {
                         if ui
                             .add_sized(
                                 [ui.available_width(), 28.0],
-                                egui::Button::new("Reload position"),
+                                egui::Button::new("Reposition"),
                             )
                             .on_hover_text(
                                 "Park this group again: at a bridge with Choke point on, otherwise along the front for its unit type",
@@ -12322,7 +12776,7 @@ impl super::GroupGeneratorApp {
             };
         }
         self.status = Status::Info(format!(
-            "{n} {side} groups kept at authored positions. Reload position parks them along the front."
+            "{n} {side} groups kept at authored positions. Reposition parks them along the front."
         ));
     }
 
@@ -13909,7 +14363,7 @@ impl super::GroupGeneratorApp {
         }
     }
 
-    /// The group text Generate Base Map writes, before the save dialog.
+    /// The group text Export Base Map writes, before the save dialog.
     pub(in crate::ui) fn build_base_map(&mut self) -> Result<BaseMapBuilt, String> {
         let fighter_packs = self.build_map_fighter_packs()?;
         let mut ship_packs = self.build_map_ship_packs()?;
@@ -13974,6 +14428,17 @@ impl super::GroupGeneratorApp {
         let recce_lc = pack.locale.max_id().unwrap_or(0).max(lc) + 1;
         crate::recce::assign_text(&mut pack.root, &mut pack.locale, &recce_text, recce_lc);
         pack.notes.extend(self.stamp_warden(&mut pack.root, &mut pack.locale, recce_lc));
+        // Sorties keep their saved logic: put right what older versions wrote.
+        crate::template::repair_home_prox(&mut pack.root);
+        crate::template::end_strikes_once(&mut pack.root);
+        let (_, kept) = crate::template::ground_ai_rtb(&mut pack.root);
+        if kept > 0 {
+            pack.notes.push(format!(
+                "AI return to base is on for {kept} aircraft, as ticked. They can land at the nearest runway of either side."
+            ));
+        }
+        crate::airtask::drop_stray_kills(&mut pack.root);
+        crate::objectives::drop_foreign_links(&mut pack.root);
         // Sorties saved before 2026-12-14 can repeat a formation slot.
         crate::marks::repair_repeated_slots(&mut pack.root);
         if self.random_marks {
@@ -14112,12 +14577,8 @@ impl super::GroupGeneratorApp {
             // AI RTB off, as configured packs write it: with it on, a fighter
             // can head home by itself (light damage raises no event), skip
             // the cleanup's delete and land at the nearest runway of either
-            // side.
-            root.for_each_mut(&mut |e| {
-                if e.block_type == "Plane" {
-                    e.set_existing_property("AiRTBDecision", "0");
-                }
-            });
+            // side. A tick in the Builder stays.
+            crate::template::ground_ai_rtb(&mut root);
             out.push(MapFighterPack { root });
         }
         Ok(out)
@@ -14154,15 +14615,21 @@ impl super::GroupGeneratorApp {
     /// beside it. Load base map and Load mission both use this.
     pub(in crate::ui) fn install_base_map(
         &mut self,
-        entity: crate::ast::Il2Entity,
+        mut entity: crate::ast::Il2Entity,
         path: &Path,
     ) -> Result<String, String> {
+        // Before anything is taken apart: a stray link still names the wrong
+        // object here, and after Generate numbers again it names another.
+        crate::airtask::drop_stray_kills(&mut entity);
+        // The goals are read first. Their links go before anything is copied
+        // out of the file, or the copies keep the old Indexes.
+        let saved_objectives = crate::objectives::recall_objectives(&entity);
+        crate::objectives::drop_objective_links(&mut entity);
         let imported = inspect_base_map(&entity)?;
         self.record_map_undo(format!(
             "Loaded {}",
             path.file_stem().and_then(|n| n.to_str()).unwrap_or("base map")
         ));
-        let saved_objectives = crate::objectives::recall_objectives(&entity);
         let counter_ids = saved_objectives
             .as_ref()
             .map(|saved| saved.counter_ids.clone())
@@ -14244,11 +14711,10 @@ impl super::GroupGeneratorApp {
             }
             // Links into the old Air Tasking Logic, the other sorties and the
             // objective counters are rebuilt by Generate with new Indexes.
-            let pack_ids = crate::airtask::index_set(&entity);
             let mut entity = match take_strike_missions(entity) {
                 Ok(taken) => {
                     for mut group in taken.groups {
-                        crate::airtask::detach_from_pack(&mut group, &pack_ids);
+                        crate::airtask::detach_from_pack(&mut group);
                         crate::objectives::strip_counter_events(&mut group, &counter_ids);
                         self.adopt_strike_group(group, taken.packed);
                     }
@@ -14359,6 +14825,7 @@ impl super::GroupGeneratorApp {
         self.objective_dprk_aircraft = 0;
         self.objective_nato_mission = 0;
         self.objective_dprk_mission = 0;
+        self.objective_defender_wins = true;
         self.objective_pick = None;
         let restored_objectives = saved_objectives.is_some();
         if let Some(saved) = saved_objectives {
@@ -16483,7 +16950,7 @@ mod tests {
             "Sorties per side",
             "Extra minutes on target",
             "Preference",
-            "Times in the order",
+            "Scheduled launches",
             "Mission length, minutes",
             "Zone stays open, minutes",
             "Out at once",
@@ -16541,6 +17008,7 @@ mod tests {
             duration_min: 20,
             targets: Vec::new(),
             editing: None,
+            as_objective: false,
         });
         app.begin_home_pick();
         assert!(app.target_pick.as_ref().is_some_and(|pick| pick.home));
@@ -16584,6 +17052,7 @@ mod tests {
                 duration_min: 20,
                 targets: Vec::new(),
                 editing: None,
+                as_objective: false,
             });
             // Find a point on each side of the front for this package's side.
             let probe = |friendly: bool| {
@@ -16601,9 +17070,11 @@ mod tests {
                 assert_eq!(targets.len(), 1);
                 assert_eq!(targets[0].label, label);
                 assert_eq!((targets[0].x, targets[0].z), (x, 175_000.0));
+                // The pick then places the package; this draft has no
+                // aircraft, so placing stops there. The pick itself is fine.
                 assert!(
-                    matches!(&app.status, super::super::Status::Info(text) if text == "CAP point set."),
-                    "no error for {label}"
+                    !matches!(&app.status, super::super::Status::Error(text) if text.contains("Click") || text.contains("friendly")),
+                    "no pick error for {label}"
                 );
             }
         }
@@ -16843,5 +17314,114 @@ mod tests {
         let rows = app.objective_rows();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].1.contains("2 units"), "{}", rows[0].1);
+    }
+
+    fn placed_strike(name: &str, runs: u32) -> super::PlacedMission {
+        let def = crate::airtask::builtin_library()
+            .iter()
+            .find(|d| d.nato && d.boxes == 1)
+            .unwrap();
+        super::PlacedMission {
+            name: name.into(),
+            eastern: false,
+            root: crate::airtask::build_sortie(def, (200_000.0, 150_000.0)).unwrap(),
+            target_x: 200_000.0,
+            target_z: 150_000.0,
+            start_x: 140_000.0,
+            start_z: 150_000.0,
+            ip_x: 188_000.0,
+            ip_z: 150_000.0,
+            target_label: "Custom".into(),
+            target_class: None,
+            attacks: Vec::new(),
+            keep_template_attack: true,
+            sequence: 0,
+            air_task: true,
+            air_weight: 5,
+            air_runs: runs,
+            air_spread: crate::airtask::AirSpread::Even,
+            air_start_min: 1,
+            air_enabled: true,
+            air_path: None,
+            hidden: false,
+            cap_minutes: 0,
+            strike_cover: Vec::new(),
+            objective_mission: false,
+        }
+    }
+
+    fn map_app(missions: Vec<super::PlacedMission>) -> super::super::GroupGeneratorApp {
+        let mut app = super::super::GroupGeneratorApp::default();
+        app.terrain_apply = false;
+        app.marks_seed = Some(1);
+        app.harvest_db_dir = String::new();
+        app.front_aabb = crate::mapclip::WorldAabb::from_corners(100_000.0, 100_000.0, 300_000.0, 300_000.0);
+        app.map_missions = missions;
+        app
+    }
+
+    fn reload(text: &str) -> super::super::GroupGeneratorApp {
+        let mut app = map_app(Vec::new());
+        app.install_base_map(
+            crate::parser::parse_group_file(text).unwrap(),
+            std::path::Path::new("Korea.Group"),
+        )
+        .expect("load");
+        app
+    }
+
+    /// Random flight names gives every copy its own name. They came back as
+    /// three sorties, all starting in the first two minutes.
+    #[test]
+    fn a_sortie_that_flies_three_times_loads_as_one() {
+        let marks = |text: &str| {
+            let root = crate::parser::parse_group_file(text).unwrap();
+            let mut times = Vec::new();
+            root.for_each(&mut |e| {
+                if e.block_type == "MCU_Timer" && e.name().is_some_and(|n| n.starts_with("Mark ")) {
+                    times.push(e.property("Time").unwrap().to_string());
+                }
+            });
+            times
+        };
+        let mut app = map_app(vec![placed_strike("Raid", 3)]);
+        assert!(app.random_marks, "on by default");
+        let first = app.build_base_map().unwrap();
+        assert!(!first.text.contains("\"Red 11\""), "the flights were renamed");
+        let mut back = reload(&first.text);
+        let rows: Vec<_> = back.map_missions.iter().map(|m| (m.name.as_str(), m.air_runs)).collect();
+        assert_eq!(rows, [("Raid", 3)]);
+        assert_eq!(marks(&back.build_base_map().unwrap().text), marks(&first.text));
+        // Two sorties that differ only in AI RTB stay two.
+        let mut ticked = placed_strike("Raid", 1);
+        ticked.root.for_each_mut(&mut |e| {
+            if e.block_type == "Plane" {
+                crate::template::set_ai_rtb(e, true);
+            }
+        });
+        let mut both = vec![placed_strike("Raid", 1), ticked];
+        super::merge_matching_sorties(&mut both);
+        assert_eq!(both.len(), 2);
+    }
+
+    /// The sorties were copied out of the file before its objective links were
+    /// dropped, and Generate then gave the old Indexes to other objects.
+    #[test]
+    fn a_loaded_sortie_has_no_links_into_the_old_objectives() {
+        let mut strike = placed_strike("Raid", 1);
+        strike.objective_mission = true;
+        let mut app = map_app(vec![strike]);
+        app.objective_dprk_mission = 2;
+        let built = app.build_base_map().unwrap();
+        assert!(built.text.contains("\"Strike Finished 1\""), "the strike is tied to a goal");
+        let back = reload(&built.text);
+        assert_eq!(back.objective_dprk_mission, 2, "the goal itself is kept");
+        let root = &back.map_missions[0].root;
+        let own = crate::airtask::index_set(root);
+        root.for_each(&mut |e| {
+            for id in e.targets.iter().chain(&e.objects) {
+                assert!(own.contains(id), "{:?} -> {id}", e.name());
+            }
+        });
     }
 }

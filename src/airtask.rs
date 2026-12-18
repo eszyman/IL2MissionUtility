@@ -43,6 +43,10 @@ use crate::template::{
 };
 
 const LOGIC_GROUP: &str = "Air Tasking Logic";
+/// The base map section that holds the sorties, one group each.
+pub(crate) const PACKAGE_GROUP: &str = "Air Tasking";
+/// The base map section that counts kills from every other one.
+const OBJECTIVES_GROUP: &str = "Objectives";
 const BEGIN_NAME: &str = "Air Tasking Mission Begin";
 pub const WINDOW_NAME: &str = "PACKAGE WINDOW";
 pub const CLOCK_FIRST: &str = "Clock First";
@@ -1004,22 +1008,23 @@ pub fn index_set(root: &Il2Entity) -> std::collections::HashSet<i32> {
 /// of that with new Indexes. Links left over from the old file keep their old
 /// numbers, and once the mission is written again those numbers belong to
 /// something else: a B-29 end timer that fires another sortie's MISSION END,
-/// or targets a Plane. Links to anything in `pack` that is not in `group`
-/// are dropped (Targets, Objects and OnEvents), and so are Targets and
-/// Objects that land on something in the group that is not an MCU: logic
-/// reaches a plane or vehicle through its entity, never the object itself.
+/// or targets a Plane. Links to anything that is not in `group` are dropped
+/// (Targets, Objects and OnEvents), and so are Targets and Objects that land
+/// on something in the group that is not an MCU: logic reaches a plane or
+/// vehicle through its entity, never the object itself.
 /// Returns how many links were dropped.
-pub fn detach_from_pack(group: &mut Il2Entity, pack: &std::collections::HashSet<i32>) -> usize {
+pub fn detach_from_pack(group: &mut Il2Entity) -> usize {
     let own = index_set(group);
     let mut not_logic = std::collections::HashSet::new();
     group.for_each(&mut |entity| {
-        if let Some(index) = entity.index {
-            if !entity.block_type.starts_with("MCU_") && entity.block_type != "Group" {
-                not_logic.insert(index);
-            }
+        if let Some(index) = entity.index
+            && !entity.block_type.starts_with("MCU_")
+            && entity.block_type != "Group"
+        {
+            not_logic.insert(index);
         }
     });
-    let foreign = |id: &i32| (pack.contains(id) && !own.contains(id)) || not_logic.contains(id);
+    let foreign = |id: &i32| !own.contains(id) || not_logic.contains(id);
     let mut dropped = 0usize;
     group.for_each_mut(&mut |entity| {
         if entity.targets.iter().any(foreign) {
@@ -1064,6 +1069,95 @@ pub fn detach_from_pack(group: &mut Il2Entity, pack: &std::collections::HashSet<
             .retain(|child| !(child.block_type == "OnEvents" && child.children.is_empty()));
     });
     dropped
+}
+
+/// Drop OnKilled links that leave their own part of a base map.
+///
+/// Files written before 2026-12-14 kept old objective links on reloaded
+/// aircraft. Once the mission was numbered again they landed on whatever had
+/// that Index: a lost B-29 sent another box back to its first waypoint, and a
+/// shot-down MiG counted as a loss of a B-29 box. An aircraft's kill may
+/// reach the logic of its own sortie or section, and a counter in Objectives.
+/// Anything else is dropped: an Index that is not in the file, an object that
+/// is not logic, and a sortie's own waypoint, which only a Goto timer gives.
+/// Returns how many.
+pub fn drop_stray_kills(root: &mut Il2Entity) -> usize {
+    use std::collections::HashSet;
+    let sections = || root.children.iter().filter(|c| c.block_type == "Group");
+    let mut counters: HashSet<i32> = HashSet::new();
+    for section in sections().filter(|s| s.name() == Some(OBJECTIVES_GROUP)) {
+        section.for_each(&mut |e| {
+            if e.block_type == "MCU_Counter" {
+                counters.extend(e.index);
+            }
+        });
+    }
+    let mut dropped = 0usize;
+    let mut clean = |part: &mut Il2Entity, sortie: bool| {
+        let mut own: HashSet<i32> = HashSet::new();
+        part.for_each(&mut |e| {
+            if e.block_type.starts_with("MCU_") && !(sortie && e.block_type == "MCU_Waypoint") {
+                own.extend(e.index);
+            }
+        });
+        part.for_each_mut(&mut |entity| {
+            for events in entity
+                .children
+                .iter_mut()
+                .filter(|child| child.block_type == "OnEvents")
+            {
+                let before = events.children.len();
+                events.children.retain(|event| {
+                    let target = event
+                        .property("TarId")
+                        .and_then(|raw| raw.trim().parse::<i32>().ok());
+                    event.property("Type").map(str::trim) != Some("13")
+                        || target.is_none_or(|id| own.contains(&id) || counters.contains(&id))
+                });
+                dropped += before - events.children.len();
+            }
+            entity
+                .children
+                .retain(|child| !(child.block_type == "OnEvents" && child.children.is_empty()));
+        });
+    };
+    for section in &mut root.children {
+        if section.block_type != "Group" {
+            continue;
+        }
+        if section.name() == Some(PACKAGE_GROUP) {
+            section
+                .children
+                .iter_mut()
+                .filter(|child| child.block_type == "Group")
+                .for_each(|sortie| clean(sortie, true));
+        } else {
+            clean(section, false);
+        }
+    }
+    dropped
+}
+
+/// Seconds into the mission after which Air Tasking launches nothing more, and
+/// the block that stops every launch. `section` is the Air Tasking group. On a
+/// timer that is the last mark, otherwise the end of the mission window.
+pub(crate) fn last_launch(section: &Il2Entity) -> Option<(f64, Option<i32>)> {
+    let logic = section.find_by_name(LOGIC_GROUP)?;
+    let stop = logic.find_by_name(STOP_NAME).and_then(|e| e.index);
+    let window = timer_seconds(logic, WINDOW_NAME)?;
+    if logic.find_by_name(CLOCK_FIRST).is_some() {
+        return Some((window, stop));
+    }
+    let begin = logic.find_by_name(BEGIN_NAME)?;
+    let last = begin
+        .targets
+        .iter()
+        .filter_map(|id| find_ref(logic, *id))
+        .filter(|e| e.block_type == "MCU_Timer")
+        .filter(|e| !matches!(e.name(), Some(WINDOW_NAME) | Some(TRACE_NAME)))
+        .filter_map(|e| e.property("Time")?.trim().parse::<f64>().ok())
+        .fold(0.0, f64::max);
+    Some((if last > 0.0 { last.min(window) } else { window }, stop))
 }
 
 /// The start minute a timer-mode file asked for this sortie, read from the
@@ -1472,9 +1566,35 @@ fn wire_draw(
     stash(logic, draw)
 }
 
+/// Delay of each "else" step in a credit chain.
+const CHAIN_STEP_S: f64 = 0.1;
+/// When a taken step's `Go` is switched back on: after its `Pass` has fired.
+const CHAIN_REARM_S: f64 = 0.3;
+
 /// Credits for one side. A launch spends the first free credit and starts that
-/// plan 0.1 s later. The plan's end gives one credit back. While every credit
-/// is spent, the next mark arms nothing and the flight stays on the ground.
+/// plan 0.1 s later. The plan's end gives that same credit back. While every
+/// credit is spent, the next mark arms nothing and the flight stays on the
+/// ground.
+///
+/// Each launch step is an if / else. The gate fires `Credit 1` (0 s) and
+/// `Pass 1` (0.1 s) together. A free `Credit 1` launches and switches off
+/// `Pass 1 Go`; `Pass 1` then fires into nothing, and `Rearm 1` turns `Pass 1
+/// Go` back on 0.3 s later. A spent `Credit 1` ignores the pulse, so `Pass 1` →
+/// `Pass 1 Go` tries `Credit 2` (and `Pass 2`), and so on. Nothing is switched
+/// off while it is counting down: IL-2 only pauses a running timer that is
+/// deactivated, and activating it again lets it fire. The old chain switched
+/// off a running `Pass` and back on 0.1 s later, so one launch spent every
+/// credit (TheNightShift: the B-29 took both NATO credits and the F-86 found
+/// none).
+///
+/// `Credit n` pulses `Launch n`, which pulses every plan's `Starter n`. Only
+/// the plan the gate armed has its starters on. That starter starts the plan
+/// and switches on the plan's `Return n`, so the plan remembers which credit
+/// it holds. The plan's end pulses all of its `Return` timers; the one that is
+/// on gives its credit back and switches itself off. Two plans can end in the
+/// same instant, and an end that comes twice gives nothing the second time.
+///
+/// Returns what Stop Advances switches off, and each plan's `Return` timers.
 fn wire_side_active(
     logic: &mut Vec<Il2Entity>,
     next_id: &mut i32,
@@ -1486,237 +1606,235 @@ fn wire_side_active(
     slots: u32,
     gates: &[i32],
     starts: &[i32],
-) -> (Vec<i32>, Vec<i32>) {
+) -> (Vec<i32>, HashMap<usize, Vec<i32>>) {
     let mut stop = Vec::new();
+    let mut give_back = HashMap::new();
     if plans.is_empty() {
-        return (stop, Vec::new());
+        return (stop, give_back);
     }
     let slots = (slots.max(1) as usize).min(plans.len());
+    let row = |i: usize| z + i as f64 * 12.0;
     let mut credits = Vec::with_capacity(slots);
-    let mut passes = Vec::new();
-    let mut restores = Vec::with_capacity(slots);
+    let mut gives = Vec::with_capacity(slots);
+    // Per step except the last: (Pass, Pass Go).
+    let mut steps: Vec<(i32, i32)> = Vec::new();
     for i in 0..slots {
+        let n = i + 1;
         let credit = timer(
-            &format!("{side} Credit {}", i + 1),
+            &format!("{side} Credit {n}"),
             0.0,
             100,
             true,
             next_id,
             x,
             y,
-            z + i as f64 * 12.0,
+            row(i),
         );
-        credits.push(stash(logic, credit));
-        let restore = timer(
-            &format!("{side} Restore {}", i + 1),
-            0.0,
-            100,
-            false,
-            next_id,
-            x + 20.0,
-            y,
-            z + i as f64 * 12.0,
-        );
-        restores.push(stash(logic, restore));
-        if i + 1 < slots {
+        let credit = stash(logic, credit);
+        credits.push(credit);
+        let mut give = activate(&format!("{side} Give {n}"), next_id, x + 140.0, y, row(i));
+        affect(&mut give, vec![credit]);
+        gives.push(stash(logic, give));
+        if n < slots {
             let pass = timer(
-                &format!("{side} Pass {}", i + 1),
-                0.0,
+                &format!("{side} Pass {n}"),
+                CHAIN_STEP_S,
                 100,
                 true,
                 next_id,
                 x + 40.0,
                 y,
-                z + i as f64 * 12.0,
+                row(i),
             );
-            passes.push(stash(logic, pass));
+            let pass = stash(logic, pass);
+            let go = timer(
+                &format!("{side} Pass {n} Go"),
+                0.0,
+                100,
+                true,
+                next_id,
+                x + 50.0,
+                y,
+                row(i),
+            );
+            let go = stash(logic, go);
+            steps.push((pass, go));
         }
     }
-    let mut launch = timer(
-        &format!("{side} Launch"),
-        0.1,
-        100,
-        true,
-        next_id,
-        x,
-        y,
-        z + 80.0,
-    );
-    let mut starters = Vec::with_capacity(plans.len());
-    for &p in plans {
-        let starter = timer(
-            &format!("Plan {} Starter", p + 1),
-            0.0,
-            100,
-            false,
-            next_id,
-            x + 60.0,
-            y,
-            z + p as f64 * 12.0,
-        );
-        starters.push(stash(logic, starter));
+    // starters[plan][slot], each off until the plan's gate arms them.
+    let mut starters: Vec<Vec<i32>> = Vec::with_capacity(plans.len());
+    for (nth, &p) in plans.iter().enumerate() {
+        let col = |k: usize| x + 60.0 + k as f64 * 4.0;
+        let n = p + 1;
+        let mut own = Vec::with_capacity(slots);
+        let mut returns = Vec::with_capacity(slots);
+        for (i, &give) in gives.iter().enumerate() {
+            let slot = i + 1;
+            let mut back = timer(
+                &format!("Plan {n} Return {slot}"),
+                0.0,
+                100,
+                false,
+                next_id,
+                col(i),
+                y,
+                row(nth) + 4.0,
+            );
+            let back_id = back.index.expect("mcu index");
+            let mut shut = deactivate(
+                &format!("Plan {n} Close Return {slot}"),
+                next_id,
+                col(i),
+                y,
+                row(nth) + 8.0,
+            );
+            affect(&mut shut, vec![back_id]);
+            let shut = stash(logic, shut);
+            back.set_targets(vec![shut, give]);
+            returns.push(stash(logic, back));
+            let mut took = activate(
+                &format!("Plan {n} Took {slot}"),
+                next_id,
+                col(i) + 2.0,
+                y,
+                row(nth) + 8.0,
+            );
+            affect(&mut took, vec![back_id]);
+            let took = stash(logic, took);
+            let mut starter = timer(
+                &format!("Plan {n} Starter {slot}"),
+                0.0,
+                100,
+                false,
+                next_id,
+                col(i),
+                y,
+                row(nth),
+            );
+            starter.set_targets(vec![took]);
+            own.push(stash(logic, starter));
+            stop.extend([shut, took]);
+        }
+        stop.extend(own.iter().copied());
+        starters.push(own);
+        give_back.insert(p, returns);
     }
-    launch.set_targets(starters.clone());
-    let launch_id = stash(logic, launch);
     stop.extend(credits.iter().copied());
-    stop.extend(passes.iter().copied());
-    stop.extend(restores.iter().copied());
-    stop.push(launch_id);
-    stop.extend(starters.iter().copied());
+    stop.extend(gives.iter().copied());
+    for &(pass, go) in &steps {
+        stop.extend([pass, go]);
+    }
 
     for i in 0..slots {
-        let mut off = vec![credits[i]];
-        if i < passes.len() {
-            off.push(passes[i]);
-        }
-        let mut spend = deactivate(
-            &format!("{side} Spend {}", i + 1),
+        let n = i + 1;
+        let step = steps.get(i).copied();
+        let mut launch = timer(
+            &format!("{side} Launch {n}"),
+            0.1,
+            100,
+            true,
             next_id,
-            x + 120.0,
+            x + 20.0,
             y,
-            z + i as f64 * 12.0,
+            row(i),
         );
+        launch.set_targets(starters.iter().map(|own| own[i]).collect());
+        let launch_id = stash(logic, launch);
+        stop.push(launch_id);
+        let mut off = vec![credits[i]];
+        if let Some((_, go)) = step {
+            off.push(go);
+        }
+        let mut spend = deactivate(&format!("{side} Spend {n}"), next_id, x + 120.0, y, row(i));
         affect(&mut spend, off);
         let spend_id = stash(logic, spend);
-        let mut arm_restore = activate(
-            &format!("{side} Arm Restore {}", i + 1),
-            next_id,
-            x + 130.0,
-            y,
-            z + i as f64 * 12.0,
-        );
-        affect(&mut arm_restore, vec![restores[i]]);
-        let arm_restore_id = stash(logic, arm_restore);
-        let mut credit_targets = vec![spend_id, arm_restore_id, launch_id];
-        if i < passes.len() {
+        let mut credit_targets = vec![spend_id, launch_id];
+        stop.push(spend_id);
+        if let Some((pass, go)) = step {
+            let mut on = activate(
+                &format!("{side} Rearm Pass {n}"),
+                next_id,
+                x + 100.0,
+                y,
+                row(i),
+            );
+            affect(&mut on, vec![go]);
+            let on_id = stash(logic, on);
             let mut rearm = timer(
-                &format!("{side} Rearm {}", i + 1),
-                0.1,
+                &format!("{side} Rearm {n}"),
+                CHAIN_REARM_S,
                 100,
                 true,
                 next_id,
                 x + 80.0,
                 y,
-                z + i as f64 * 12.0,
+                row(i),
             );
-            let mut on = activate(
-                &format!("{side} Rearm Pass {}", i + 1),
-                next_id,
-                x + 100.0,
-                y,
-                z + i as f64 * 12.0,
-            );
-            affect(&mut on, vec![passes[i]]);
-            let on_id = stash(logic, on);
             rearm.set_targets(vec![on_id]);
             let rearm_id = stash(logic, rearm);
             credit_targets.push(rearm_id);
             stop.push(rearm_id);
             stop.push(on_id);
+            set_targets_on(logic, pass, vec![go]);
             let mut hop = vec![credits[i + 1]];
-            if i + 1 < passes.len() {
-                hop.push(passes[i + 1]);
+            if let Some((next_pass, _)) = steps.get(i + 1) {
+                hop.push(*next_pass);
             }
-            set_targets_on(logic, passes[i], hop);
+            set_targets_on(logic, go, hop);
         }
         set_targets_on(logic, credits[i], credit_targets);
-        stop.push(spend_id);
-        stop.push(arm_restore_id);
-
-        let mut spent = vec![restores[i]];
-        spent.extend(restores[i + 1..].iter().copied());
-        let mut close_restore = deactivate(
-            &format!("{side} Close Restore {}", i + 1),
-            next_id,
-            x + 150.0,
-            y,
-            z + i as f64 * 12.0,
-        );
-        affect(&mut close_restore, spent);
-        let close_id = stash(logic, close_restore);
-        let mut give = activate(
-            &format!("{side} Give {}", i + 1),
-            next_id,
-            x + 140.0,
-            y,
-            z + i as f64 * 12.0,
-        );
-        affect(&mut give, vec![credits[i]]);
-        let give_id = stash(logic, give);
-        let mut restore_targets = vec![close_id, give_id];
-        if i + 1 < slots {
-            let mut rearm_restore = timer(
-                &format!("{side} Rearm Restore {}", i + 1),
-                0.1,
-                100,
-                true,
-                next_id,
-                x + 160.0,
-                y,
-                z + i as f64 * 12.0,
-            );
-            let mut on = activate(
-                &format!("{side} Rearm Restore On {}", i + 1),
-                next_id,
-                x + 180.0,
-                y,
-                z + i as f64 * 12.0,
-            );
-            affect(&mut on, restores[i + 1..].to_vec());
-            let on_id = stash(logic, on);
-            rearm_restore.set_targets(vec![on_id]);
-            let rearm_id = stash(logic, rearm_restore);
-            restore_targets.push(rearm_id);
-            stop.push(rearm_id);
-            stop.push(on_id);
-        }
-        set_targets_on(logic, restores[i], restore_targets);
-        stop.push(close_id);
-        stop.push(give_id);
     }
 
+    // The deepest credit launches after one step per credit, plus the launch
+    // delay. The starters stay armed until then.
+    let cancel_s = CHAIN_STEP_S * slots as f64 + 0.3;
     for (nth, &p) in plans.iter().enumerate() {
         let mut arm = activate(
             &format!("Arm Plan {}", p + 1),
             next_id,
             x + 200.0,
             y,
-            z + nth as f64 * 12.0,
+            row(nth),
         );
-        affect(&mut arm, vec![starters[nth]]);
+        affect(&mut arm, starters[nth].clone());
         let arm_id = stash(logic, arm);
         let mut cancel = timer(
             &format!("Plan {} Cancel", p + 1),
-            0.2,
+            cancel_s,
             100,
             true,
             next_id,
             x + 220.0,
             y,
-            z + nth as f64 * 12.0,
+            row(nth),
         );
         let mut clear = deactivate(
             &format!("Plan {} Clear", p + 1),
             next_id,
             x + 240.0,
             y,
-            z + nth as f64 * 12.0,
+            row(nth),
         );
-        affect(&mut clear, vec![starters[nth]]);
+        affect(&mut clear, starters[nth].clone());
         let clear_id = stash(logic, clear);
         cancel.set_targets(vec![clear_id]);
         let cancel_id = stash(logic, cancel);
-        set_targets_on(logic, starters[nth], vec![starts[p], clear_id]);
-        let mut entry = vec![arm_id, credits[0], cancel_id];
-        if !passes.is_empty() {
-            entry.insert(2, passes[0]);
+        for &starter in &starters[nth] {
+            let mut targets = entity_targets(logic, starter);
+            targets.extend([starts[p], clear_id]);
+            set_targets_on(logic, starter, targets);
         }
+        let mut entry = vec![arm_id, credits[0]];
+        if let Some((pass, _)) = steps.first() {
+            entry.push(*pass);
+        }
+        entry.push(cancel_id);
         set_targets_on(logic, gates[p], entry);
         stop.push(arm_id);
         stop.push(cancel_id);
         stop.push(clear_id);
     }
-    (stop, restores)
+    (stop, give_back)
 }
 
 /// On a timer only. Each mark is an absolute time. A mark that arrives while
@@ -1839,7 +1957,6 @@ fn link_timer_only(
                 "MCU_Activate",
                 "Zone In ReActivate",
             ));
-            start_targets.extend(ids_named(&copies[p].root, "MCU_Timer", "CAP Shift"));
         } else {
             // Time on Target is armed by PULSE OUT, not by the bring-up timer.
             // Without it the flight attacks until a failsafe, and the home
@@ -1935,7 +2052,7 @@ fn link_timer_only(
         let nato: Vec<usize> = (0..total).filter(|&p| is_nato(p)).collect();
         let dprk: Vec<usize> = (0..total).filter(|&p| !is_nato(p)).collect();
         let (nx, ny, nz) = at(0, 6);
-        let (nato_stop, nato_restore) = wire_side_active(
+        let (nato_stop, nato_returns) = wire_side_active(
             &mut logic,
             &mut next_id,
             nx,
@@ -1948,7 +2065,7 @@ fn link_timer_only(
             &start,
         );
         let (dx, dy, dz) = at(4, 6);
-        let (dprk_stop, dprk_restore) = wire_side_active(
+        let (dprk_stop, dprk_returns) = wire_side_active(
             &mut logic,
             &mut next_id,
             dx,
@@ -1960,13 +2077,14 @@ fn link_timer_only(
             &gate,
             &start,
         );
-        for (plans, restores) in [(&nato, &nato_restore), (&dprk, &dprk_restore)] {
-            for &p in plans.iter().filter(|&&p| p < n) {
-                let end = copies[p].end;
-                if let Some(node) = find_mut(&mut copies[p].root, end) {
-                    for id in restores {
-                        node.append_target(*id);
-                    }
+        for (&p, returns) in nato_returns.iter().chain(&dprk_returns) {
+            if p >= n {
+                continue;
+            }
+            let end = copies[p].end;
+            if let Some(node) = find_mut(&mut copies[p].root, end) {
+                for id in returns {
+                    node.append_target(*id);
                 }
             }
         }
@@ -2107,7 +2225,7 @@ fn zone_out_ids(root: &Il2Entity) -> Vec<i32> {
     ids_named(root, "MCU_CheckZone", "Zone Out")
 }
 
-fn bring_up_ids(root: &Il2Entity) -> Vec<i32> {
+pub(crate) fn bring_up_ids(root: &Il2Entity) -> Vec<i32> {
     let mut ids = Vec::new();
     root.for_each(&mut |e| {
         if e.block_type == "MCU_Timer"
@@ -3169,7 +3287,7 @@ fn catalog_plane(script_part: &str) -> Result<crate::template::CatalogUnit, Stri
 
 static CATALOG: OnceLock<Vec<crate::template::CatalogUnit>> = OnceLock::new();
 
-fn plan_is_nato(root: &Il2Entity) -> bool {
+pub(crate) fn plan_is_nato(root: &Il2Entity) -> bool {
     let mut country = None;
     root.for_each(&mut |e| {
         if e.block_type == "Plane" && country.is_none() {
@@ -3233,7 +3351,7 @@ fn append_affected(entity: &mut Il2Entity, id: i32) {
     entity.set_objects(ids);
 }
 
-fn zone_in_ids(root: &Il2Entity) -> Vec<i32> {
+pub(crate) fn zone_in_ids(root: &Il2Entity) -> Vec<i32> {
     let mut ids = Vec::new();
     root.for_each(&mut |e| {
         if e.block_type != "MCU_CheckZone" {
@@ -3254,7 +3372,7 @@ fn is_zone_in_name(name: &str) -> bool {
 }
 
 /// `MISSION END`, then a timer named `END`, then `Mission Complete`.
-fn end_timer_id(root: &Il2Entity) -> Option<i32> {
+pub(crate) fn end_timer_id(root: &Il2Entity) -> Option<i32> {
     let mut mission_end = None;
     let mut end = None;
     let mut complete = None;
@@ -3344,8 +3462,8 @@ fn mcu(kind: &str, name: &str, next_id: &mut i32, x: f64, y: f64, z: f64) -> Il2
 pub struct ScrambleProxy {
     pub gate: i32,
     pub start: i32,
-    /// What hands the credit back: that side's Restore timers, or Release
-    /// Launches when one sortie at a time holds every launch.
+    /// What hands the credit back: the proxy plan's own Return timers, or
+    /// Release Launches when one sortie at a time holds every launch.
     pub release: Vec<i32>,
 }
 
@@ -3372,18 +3490,29 @@ pub fn scramble_proxies(root: &Il2Entity, nato: bool) -> Vec<ScrambleProxy> {
                 .find(|c| c.name() == Some(name))
                 .and_then(|c| c.index)
         };
-        let mut release: Vec<i32> = (1..)
-            .map_while(|i| named(&format!("{side} Restore {i}")))
-            .collect();
-        if release.is_empty() {
-            release.extend(named("Release Launches"));
-        }
+        // The gate arms its own plan (`Arm Plan N`), whose Return timers are
+        // `Plan N Return 1`, `Plan N Return 2` and so on.
+        let release = |gate: i32| -> Vec<i32> {
+            let plan = find_ref(g, gate).and_then(|e| {
+                e.targets
+                    .iter()
+                    .filter_map(|id| find_ref(g, *id)?.name()?.strip_prefix("Arm Plan "))
+                    .next()
+            });
+            match plan {
+                Some(plan) => (1..)
+                    .map_while(|i| named(&format!("Plan {plan} Return {i}")))
+                    .collect(),
+                None => named("Release Launches").into_iter().collect(),
+            }
+        };
         let found: Vec<ScrambleProxy> = (1..)
             .map_while(|k| {
+                let gate = named(&format!("{SCRAMBLE_PROXY} {side} Gate {k}"))?;
                 Some(ScrambleProxy {
-                    gate: named(&format!("{SCRAMBLE_PROXY} {side} Gate {k}"))?,
+                    gate,
                     start: named(&format!("{SCRAMBLE_PROXY} {side} Start {k}"))?,
-                    release: release.clone(),
+                    release: release(gate),
                 })
             })
             .collect();
@@ -3396,7 +3525,7 @@ pub fn scramble_proxies(root: &Il2Entity, nato: bool) -> Vec<ScrambleProxy> {
 
 /// A credit pool for scrambles alone (no Air Tasking on a timer in the
 /// mission): `nato_active` / `dprk_active` credits per side, a proxy plan per
-/// request. Starters and restores begin switched off, as in Air Tasking.
+/// request. Starters and returns begin switched off, as in Air Tasking.
 pub fn scramble_activation(
     options: &AirOptions,
     nato_n: usize,
@@ -4132,7 +4261,7 @@ mod tests {
         let group = build_sortie(&one("NATO strike", true), default_target(0)).unwrap();
         for name in [
             "WP 2 Prox",
-            "Time on Target Prox",
+            "Time on Target 1",
             "FAILSAFE IP",
             "FAILSAFE WP2",
             "MISSION END",
@@ -4306,7 +4435,7 @@ mod tests {
 
         for name in [
             "WP 2 Prox",
-            "Time on Target Prox",
+            "Time on Target 1",
             "FAILSAFE IP",
             "FAILSAFE WP2",
         ] {
@@ -4335,25 +4464,16 @@ mod tests {
         assert!(started.iter().any(|n| n == "MISSION BEGIN"));
         assert!(started.iter().any(|n| n == "PULSE OUT"));
         assert!(!started.iter().any(|n| n == "Self Deactivate"));
-        let pulse = only(&group, "PULSE OUT");
-        let tot = only(&group, "Time on Target Prox");
+        assert!(many(&group, "Time on Target Prox").is_empty());
+        let run = names_of(&group, &only(&group, "WP 3").targets);
         assert!(
-            pulse.targets.contains(&tot.index.unwrap()),
-            "PULSE OUT arms Time on Target"
+            run.iter().any(|n| n == "Time on Target 1"),
+            "the waypoint on the target starts the time: {run:?}"
         );
+        let timer = names_of(&group, &only(&group, "Time on Target 1").targets);
         assert!(
-            tot.targets
-                .iter()
-                .any(|id| find_id(&group, *id).and_then(|e| e.name()) == Some("Time on Target 1")),
-            "the proximity starts the 8 minute timer"
-        );
-        let timer = only(&group, "Time on Target 1");
-        assert!(
-            timer
-                .targets
-                .iter()
-                .any(|id| { find_id(&group, *id).and_then(|e| e.name()) == Some("Goto WP 2") }),
-            "Time on Target orders the home waypoint"
+            timer.iter().any(|n| n == "Force Complete 1"),
+            "Time on Target breaks off the attack: {timer:?}"
         );
         let gate = names_of(&group, &only(&group, "Plan 1 Gate").targets);
         assert!(gate.iter().any(|n| n == "Plan 1 Start"));
@@ -4412,11 +4532,13 @@ mod tests {
         let started = names_of(&group, &only(&group, "Plan 1 Start").targets);
         assert!(started.iter().any(|n| n == "MISSION BEGIN"));
         assert!(started.iter().any(|n| n == "Zone In ReActivate"));
-        assert!(started.iter().any(|n| n == "CAP Shift"));
         assert!(!started.iter().any(|n| n == "PULSE OUT"));
+        let brought = names_of(&group, &only(&group, "MISSION BEGIN").targets);
+        assert!(brought.iter().any(|n| n == "CAP Shift"));
         let shift = only(&group, "CAP Shift");
         assert_eq!(shift.property("Time"), Some("1500"));
-        assert_eq!(shift.property("Random"), Some("0"));
+        // Random is the chance to fire: 0 never ended the shift.
+        assert_eq!(shift.property("Random"), Some("100"));
         let shift_names = names_of(&group, &shift.targets);
         assert!(shift_names.iter().any(|n| n == "Stop Patrol"));
         assert!(shift_names.iter().any(|n| n == "Force Complete - High"));
@@ -4440,6 +4562,22 @@ mod tests {
             }),
             "the loop cannot order another lap"
         );
+        assert_eq!(home.property("Random"), Some("100"));
+        let stopped = names_of(&group, &stop.objects);
+        for n in 1..=4 {
+            assert!(
+                stopped.iter().any(|s| *s == format!("Goto WP {n}")),
+                "{stopped:?}"
+            );
+        }
+        // Reaching home ends the sortie there.
+        let wp5 = names_of(&group, &only(&group, "WP 5").targets);
+        assert!(wp5.iter().any(|n| n == "MISSION END"), "{wp5:?}");
+        // An abort takes the same three steps, not Goto WP 5.
+        let once = names_of(&group, &only(&group, "Go Home Once 1").targets);
+        assert!(once.iter().any(|n| n == "Stop Patrol"), "{once:?}");
+        assert!(once.iter().any(|n| n == "CAP Head Home"), "{once:?}");
+        assert!(!once.iter().any(|n| n == "Goto WP 5"), "{once:?}");
 
         let zone_in = only(&group, "Zone IN");
         let zone_in_names = names_of(&group, &zone_in.targets);
@@ -4544,7 +4682,7 @@ mod tests {
         let dprk_gate = names_of(&group, &only(&group, "Plan 2 Gate").targets);
         assert!(dprk_gate.iter().any(|n| n == "DPRK Credit 1"));
         assert!(
-            only(&group, "Plan 1 Starter")
+            only(&group, "Plan 1 Starter 1")
                 .targets
                 .iter()
                 .any(|id| find_id(&group, *id).and_then(|e| e.name()) == Some("Plan 1 Start"))
@@ -4554,13 +4692,13 @@ mod tests {
             .find(|e| {
                 names_of(&group, &e.targets)
                     .iter()
-                    .any(|n| n == "NATO Restore 1")
+                    .any(|n| n == "Plan 1 Return 1")
             })
             .expect("the NATO sortie returns a NATO credit");
         assert!(
             !names_of(&group, &nato_end.targets)
                 .iter()
-                .any(|n| n.starts_with("DPRK"))
+                .any(|n| n == "Plan 2 Return 1")
         );
         assert!(
             many(&group, "DPRK Credit 2").is_empty(),
@@ -4780,7 +4918,6 @@ mod tests {
             input(&one("DPRK strike", false), 1, 1),
         ];
         let pack = link_air_task(&plans, &AirOptions::default()).unwrap();
-        let ids = index_set(&pack);
         let logic = pack.find_by_name(LOGIC_GROUP).unwrap();
         let restore = logic.children.iter().find_map(|e| e.index).unwrap();
         let mut sortie = pack.children[0].clone();
@@ -4812,7 +4949,7 @@ mod tests {
                 hooked = e.index;
             }
         });
-        let dropped = detach_from_pack(&mut sortie, &ids);
+        let dropped = detach_from_pack(&mut sortie);
         assert!(dropped >= 4, "{dropped}");
         let own = index_set(&sortie);
         let end_targets = &find_ref(&sortie, end).unwrap().targets;
@@ -4917,5 +5054,531 @@ mod tests {
         assert_eq!(got.budget, 3);
         assert_eq!(got.extension_min, 4);
         assert_eq!(got.zone_open_min, 2);
+    }
+}
+
+/// A small model of the IL-2 MCU logic, for checking the generated chains
+/// without the game: Timers count `Time` and then fire their targets
+/// (`Random` 0 never fires), Activate / Deactivate act at once on their
+/// Targets and Objects, a deactivated MCU ignores pulses, and a second pulse
+/// restarts a running timer. What Deactivate does to a running timer, and in
+/// which order pulses due at the same instant run, are left open: tests run
+/// every combination.
+#[cfg(test)]
+mod stray_kill_tests {
+    use super::*;
+
+    fn group(name: &str, children: Vec<Il2Entity>) -> Il2Entity {
+        let mut g = Il2Entity::new("Group");
+        g.set_name(name);
+        g.children = children;
+        g
+    }
+
+    fn node(block: &str, index: i32) -> Il2Entity {
+        let mut e = Il2Entity::new(block);
+        e.index = Some(index);
+        e
+    }
+
+    fn plane_entity(index: i32, events: &[(i32, i32)]) -> Il2Entity {
+        let mut e = node("MCU_TR_Entity", index);
+        let mut list = Il2Entity::new("OnEvents");
+        for (kind, target) in events {
+            let mut event = Il2Entity::new("OnEvent");
+            event.set_property("Type", kind.to_string());
+            event.set_property("TarId", target.to_string());
+            list.children.push(event);
+        }
+        e.children.push(list);
+        e
+    }
+
+    fn kills(root: &Il2Entity, index: i32) -> Vec<i32> {
+        let mut out = Vec::new();
+        root.for_each(&mut |e| {
+            if e.index == Some(index) {
+                for list in &e.children {
+                    for event in &list.children {
+                        out.push(event.property("TarId").unwrap().parse().unwrap());
+                    }
+                }
+            }
+        });
+        out
+    }
+
+    /// Iron Canopy and HomeBy, as written before 2026-12-14.
+    #[test]
+    fn a_kill_stays_in_its_own_sortie_or_reaches_an_objective() {
+        let raid = |base: i32, events: &[(i32, i32)]| {
+            group(
+                "B29",
+                vec![
+                    plane_entity(base, events),
+                    node("MCU_Counter", base + 1),
+                    node("MCU_Waypoint", base + 2),
+                ],
+            )
+        };
+        let mut root = group(
+            "Korea Base Map",
+            vec![
+                group(
+                    PACKAGE_GROUP,
+                    vec![
+                        // Own counter, own waypoint, one of the other raid,
+                        // the objective, its end warning, an Index that is gone.
+                        raid(
+                            10,
+                            &[(13, 11), (13, 12), (13, 22), (13, 41), (13, 42), (13, 999), (9, 22)],
+                        ),
+                        raid(20, &[(13, 21)]),
+                    ],
+                ),
+                group(
+                    "Eastern Fighters",
+                    vec![plane_entity(30, &[(13, 21), (13, 31), (13, 41)]), node("MCU_Counter", 31)],
+                ),
+                group(
+                    OBJECTIVES_GROUP,
+                    vec![node("MCU_Counter", 41), node("MCU_Timer", 42)],
+                ),
+            ],
+        );
+        assert_eq!(drop_stray_kills(&mut root), 5);
+        assert_eq!(kills(&root, 10), vec![11, 41, 22], "only kills are judged");
+        assert_eq!(kills(&root, 20), vec![21]);
+        assert_eq!(kills(&root, 30), vec![31, 41]);
+        assert_eq!(drop_stray_kills(&mut root), 0);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod logic_sim {
+    use std::collections::HashMap;
+
+    use crate::ast::Il2Entity;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum Off {
+        /// The countdown is held and continues when activated again
+        /// (reported on the IL-2 forum).
+        Pause,
+        /// The countdown is dropped.
+        Cancel,
+    }
+
+    pub struct Sim {
+        kind: HashMap<i32, String>,
+        name: HashMap<i32, String>,
+        time: HashMap<i32, f64>,
+        random: HashMap<i32, i32>,
+        targets: HashMap<i32, Vec<i32>>,
+        objects: HashMap<i32, Vec<i32>>,
+        /// (pulses needed, starts over afterwards) and the pulses so far.
+        count: HashMap<i32, (u32, bool)>,
+        seen: HashMap<i32, u32>,
+        enabled: HashMap<i32, bool>,
+        due: Vec<(f64, u64, i32)>,
+        held: HashMap<i32, f64>,
+        seq: u64,
+        now: f64,
+        off: Off,
+        newest_first: bool,
+        /// (time, Index) of every timer that fired and every pulse that left
+        /// the modelled group.
+        pub log: Vec<(f64, i32)>,
+    }
+
+    impl Sim {
+        pub fn new(root: &Il2Entity, off: Off, newest_first: bool) -> Self {
+            let mut sim = Sim {
+                kind: HashMap::new(),
+                name: HashMap::new(),
+                time: HashMap::new(),
+                random: HashMap::new(),
+                targets: HashMap::new(),
+                objects: HashMap::new(),
+                count: HashMap::new(),
+                seen: HashMap::new(),
+                enabled: HashMap::new(),
+                due: Vec::new(),
+                held: HashMap::new(),
+                seq: 0,
+                now: 0.0,
+                off,
+                newest_first,
+                log: Vec::new(),
+            };
+            root.for_each(&mut |e| {
+                let Some(i) = e.index else { return };
+                if !e.block_type.starts_with("MCU_") {
+                    return;
+                }
+                sim.kind.insert(i, e.block_type.clone());
+                sim.name.insert(i, e.name().unwrap_or("").to_string());
+                let num = |k: &str| e.property(k).and_then(|v| v.trim().parse::<f64>().ok());
+                sim.time.insert(i, num("Time").unwrap_or(0.0));
+                sim.random.insert(i, num("Random").unwrap_or(100.0) as i32);
+                sim.targets.insert(i, e.targets.clone());
+                sim.objects.insert(i, e.objects.clone());
+                if e.block_type == "MCU_Counter" {
+                    let need = num("Counter").unwrap_or(1.0).max(1.0) as u32;
+                    sim.count.insert(i, (need, num("Dropcount") == Some(1.0)));
+                }
+                sim.enabled
+                    .insert(i, e.property("Enabled").map(str::trim) != Some("0"));
+            });
+            sim
+        }
+
+        pub fn id(&self, name: &str) -> i32 {
+            let mut ids: Vec<i32> = self
+                .name
+                .iter()
+                .filter(|(_, n)| n.as_str() == name)
+                .map(|(i, _)| *i)
+                .collect();
+            assert_eq!(ids.len(), 1, "{name}");
+            ids.pop().unwrap()
+        }
+
+        /// True when `id` is an MCU of the modelled group.
+        pub fn id_known(&self, id: i32) -> bool {
+            self.kind.contains_key(&id)
+        }
+
+        pub fn is_on(&self, id: i32) -> bool {
+            self.enabled.get(&id).copied().unwrap_or(false)
+        }
+
+        /// How often the MCU called `name` fired.
+        pub fn fired(&self, name: &str) -> usize {
+            let id = self.id(name);
+            self.log.iter().filter(|(_, i)| *i == id).count()
+        }
+
+        pub fn pulse(&mut self, id: i32) {
+            let Some(kind) = self.kind.get(&id).cloned() else {
+                self.log.push((self.now, id));
+                return;
+            };
+            if !self.is_on(id) {
+                return;
+            }
+            match kind.as_str() {
+                "MCU_Timer" => {
+                    if self.random[&id] <= 0 {
+                        return;
+                    }
+                    self.due.retain(|d| d.2 != id);
+                    self.held.remove(&id);
+                    self.seq += 1;
+                    self.due.push((self.now + self.time[&id], self.seq, id));
+                }
+                "MCU_Activate" | "MCU_Deactivate" => {
+                    let on = kind == "MCU_Activate";
+                    let mut hit = self.targets[&id].clone();
+                    hit.extend(self.objects[&id].iter().copied());
+                    for t in hit {
+                        self.switch(t, on);
+                    }
+                }
+                "MCU_Counter" => {
+                    let (need, again) = self.count[&id];
+                    let seen = self.seen.entry(id).or_insert(0);
+                    *seen += 1;
+                    if *seen != need {
+                        return;
+                    }
+                    if again {
+                        *seen = 0;
+                    }
+                    self.log.push((self.now, id));
+                    for t in self.targets[&id].clone() {
+                        self.pulse(t);
+                    }
+                }
+                _ => {
+                    self.log.push((self.now, id));
+                    for t in self.targets[&id].clone() {
+                        self.pulse(t);
+                    }
+                }
+            }
+        }
+
+        fn switch(&mut self, id: i32, on: bool) {
+            let was = self.is_on(id);
+            self.enabled.insert(id, on);
+            if on && !was {
+                if let Some(left) = self.held.remove(&id) {
+                    self.seq += 1;
+                    self.due.push((self.now + left, self.seq, id));
+                }
+            } else if !on
+                && was
+                && let Some(at) = self.due.iter().position(|d| d.2 == id)
+            {
+                let (when, _, _) = self.due.remove(at);
+                if self.off == Off::Pause {
+                    self.held.insert(id, (when - self.now).max(0.0));
+                }
+            }
+        }
+
+        /// Run every countdown that ends at or before `until`.
+        pub fn run(&mut self, until: f64) {
+            loop {
+                let newest = self.newest_first;
+                let pick = self
+                    .due
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, d)| d.0 <= until + 1e-9)
+                    .min_by(|a, b| {
+                        a.1.0.partial_cmp(&b.1.0).unwrap().then(if newest {
+                            b.1.1.cmp(&a.1.1)
+                        } else {
+                            a.1.1.cmp(&b.1.1)
+                        })
+                    })
+                    .map(|(i, _)| i);
+                let Some(at) = pick else { break };
+                let (when, _, id) = self.due.remove(at);
+                self.now = when;
+                self.log.push((when, id));
+                for t in self.targets[&id].clone() {
+                    self.pulse(t);
+                }
+            }
+            self.now = until;
+        }
+    }
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::logic_sim::{Off, Sim};
+    use super::*;
+
+    const WAYS: [(Off, bool); 4] = [
+        (Off::Pause, false),
+        (Off::Pause, true),
+        (Off::Cancel, false),
+        (Off::Cancel, true),
+    ];
+
+    fn nato_package(n: usize, active: u32) -> Il2Entity {
+        let plans: Vec<AirTaskInput> = (0..n)
+            .map(|i| {
+                let def = SortieDef {
+                    id: "test",
+                    name: "NATO strike",
+                    side: "NATO",
+                    script_part: "f80c10",
+                    ships: 1,
+                    boxes: 1,
+                    country: 601,
+                    skill: 2,
+                    nato: true,
+                };
+                let root = build_sortie(&def, default_target(i)).expect("sortie");
+                AirTaskInput {
+                    label: format!("NATO {}", i + 1),
+                    root,
+                    weight: 5,
+                    duration_s: 0.0,
+                    runs: 1,
+                    spread: AirSpread::Even,
+                    start_min: Some(1),
+                }
+            })
+            .collect();
+        let options = AirOptions {
+            nato_active: active,
+            launch_while_active: true,
+            ..AirOptions::default()
+        };
+        link_air_task(&plans, &options).unwrap()
+    }
+
+    fn started(root: &Il2Entity, off: Off, newest: bool, until: f64) -> Sim {
+        let mut sim = Sim::new(root, off, newest);
+        let begin = sim.id(BEGIN_NAME);
+        sim.pulse(begin);
+        sim.run(until);
+        sim
+    }
+
+    #[test]
+    fn two_nato_sorties_a_gap_apart_both_launch() {
+        // TheNightShift: B-29 at 1:00, F-86 at 1:30, NATO Active at Once 2.
+        let root = nato_package(2, 2);
+        for (off, newest) in WAYS {
+            let sim = started(&root, off, newest, 300.0);
+            assert_eq!(sim.fired("Plan 1 Start"), 1, "{off:?} newest={newest}");
+            assert_eq!(sim.fired("Plan 2 Start"), 1, "{off:?} newest={newest}");
+            // One launch spends one credit.
+            assert_eq!(sim.fired("NATO Launch 1"), 1, "{off:?} newest={newest}");
+            assert_eq!(sim.fired("NATO Launch 2"), 1, "{off:?} newest={newest}");
+        }
+    }
+
+    #[test]
+    fn a_full_cap_keeps_the_next_sortie_on_the_ground() {
+        let root = nato_package(3, 2);
+        for (off, newest) in WAYS {
+            let sim = started(&root, off, newest, 300.0);
+            assert_eq!(sim.fired("Plan 1 Start"), 1);
+            assert_eq!(sim.fired("Plan 2 Start"), 1);
+            assert_eq!(sim.fired("Plan 3 Start"), 0, "{off:?} newest={newest}");
+        }
+    }
+
+    #[test]
+    fn a_sortie_that_ends_gives_back_one_credit() {
+        let root = nato_package(2, 2);
+        for (off, newest) in WAYS {
+            let mut sim = started(&root, off, newest, 300.0);
+            let credits = [sim.id("NATO Credit 1"), sim.id("NATO Credit 2")];
+            assert!(credits.iter().all(|c| !sim.is_on(*c)), "both spent");
+            // The first sortie's MISSION END pulses the restore chain.
+            let end = end_timer_id(&root.children[0]).unwrap();
+            let entry: Vec<i32> = find_ref(&root, end)
+                .unwrap()
+                .targets
+                .iter()
+                .copied()
+                .filter(|t| sim.id_known(*t))
+                .collect();
+            for t in entry {
+                sim.pulse(t);
+            }
+            sim.run(320.0);
+            let free = credits.iter().filter(|c| sim.is_on(**c)).count();
+            assert_eq!(free, 1, "{off:?} newest={newest}");
+        }
+    }
+
+    /// The flights arrive nowhere by themselves; the test says when they end.
+    fn parked(mut root: Il2Entity) -> Il2Entity {
+        root.for_each_mut(&mut |e| {
+            if e.block_type == "MCU_Waypoint" || e.block_type == "MCU_Proximity" {
+                e.set_targets(Vec::new());
+            }
+        });
+        root
+    }
+
+    fn free(sim: &Sim, slots: usize) -> usize {
+        (1..=slots)
+            .filter(|n| sim.is_on(sim.id(&format!("NATO Credit {n}"))))
+            .count()
+    }
+
+    #[test]
+    fn two_sorties_that_end_together_give_back_two_credits() {
+        let root = parked(nato_package(3, 2));
+        let ends: Vec<i32> = (0..2)
+            .map(|k| end_timer_id(&root.children[k]).unwrap())
+            .collect();
+        for (off, newest) in WAYS {
+            for gap in [0.0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.5, 2.0] {
+                let mut sim = started(&root, off, newest, 300.0);
+                assert_eq!(free(&sim, 2), 0);
+                sim.pulse(ends[0]);
+                sim.run(300.0 + gap);
+                sim.pulse(ends[1]);
+                sim.run(320.0);
+                assert_eq!(free(&sim, 2), 2, "{off:?} newest={newest} gap={gap}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_strike_shot_down_on_the_way_home_ends_once() {
+        let mut root = parked(nato_package(2, 1));
+        // The second flight starts well after the first is lost.
+        root.for_each_mut(&mut |e| {
+            if e.name() == Some("Mark 2") {
+                e.set_property("Time", "400");
+            }
+        });
+        let own = |name: &str| root.children[0].find_by_name(name).and_then(|e| e.index).unwrap();
+        for (off, newest) in WAYS {
+            let mut sim = started(&root, off, newest, 200.0);
+            sim.pulse(own("Goto WP 2"));
+            sim.run(300.0);
+            sim.pulse(own(crate::template::ALL_DESTROYED));
+            sim.run(500.0);
+            assert_eq!(sim.fired("Plan 2 Start"), 1, "{off:?}");
+            assert_eq!(free(&sim, 1), 0, "the second flight holds the credit");
+            sim.run(1_500.0);
+            let ended = |id: i32| sim.log.iter().filter(|(_, i)| *i == id).count();
+            assert_eq!(ended(own("FAILSAFE WP2")), 1, "the long failsafe still runs out");
+            assert_eq!(ended(own("MISSION END")), 1, "{off:?} newest={newest}");
+            let second = end_timer_id(&root.children[1]).unwrap();
+            assert_eq!(free(&sim, 1), ended(second), "{off:?}: and gives no second credit");
+        }
+    }
+
+    #[test]
+    fn a_cap_shift_starts_however_the_cap_is_launched() {
+        let def = builtin_library()
+            .iter()
+            .find(|d| d.nato && !d.strike_only())
+            .unwrap();
+        let mut cap = build_cap(def, default_target(0)).unwrap();
+        crate::template::ensure_cap_shift(&mut cap, 20);
+        crate::template::ensure_cap_shift(&mut cap, 20);
+        for trigger in AirTrigger::ALL {
+            let plan = AirTaskInput {
+                label: "CAP".into(),
+                root: cap.clone(),
+                weight: 1,
+                duration_s: 1_200.0,
+                runs: 1,
+                spread: AirSpread::Even,
+                start_min: None,
+            };
+            let options = AirOptions {
+                trigger,
+                ..AirOptions::default()
+            };
+            let root = link_air_task(&[plan], &options).unwrap();
+            let shift = root.find_by_name("CAP Shift").unwrap().index.unwrap();
+            let mut from = Vec::new();
+            root.for_each(&mut |e| {
+                let links = e.targets.iter().filter(|id| **id == shift).count();
+                from.extend(vec![e.name().unwrap_or("").to_string(); links]);
+            });
+            assert_eq!(from, ["MISSION BEGIN"], "{trigger:?}");
+            let begin = root.find_by_name("MISSION BEGIN").unwrap().index.unwrap();
+            let zone = root.find_by_name("Zone IN").unwrap();
+            assert_eq!(zone.targets.contains(&begin), trigger == AirTrigger::Zone);
+        }
+    }
+
+    #[test]
+    fn a_cap_with_a_shift_loads_into_the_builder_with_its_aborts() {
+        let def = builtin_library()
+            .iter()
+            .find(|d| d.nato && !d.strike_only())
+            .unwrap();
+        let cap = build_cap(def, default_target(0)).unwrap();
+        let mut shifted = cap.clone();
+        crate::template::ensure_cap_shift(&mut shifted, 20);
+        let load = |g: &Il2Entity| {
+            crate::template::load_template(g, &crate::template::bundled_catalog()).unwrap()
+        };
+        let (plain, back) = (load(&cap), load(&shifted));
+        assert_eq!(back.warnings, plain.warnings);
+        for (a, b) in plain.options.seats.iter().zip(&back.options.seats) {
+            assert!(a.events.len() > 1);
+            assert_eq!(format!("{:?}", a.events), format!("{:?}", b.events));
+            assert_eq!(a.orders.len(), b.orders.len());
+        }
     }
 }

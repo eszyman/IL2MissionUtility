@@ -122,7 +122,7 @@ pub fn default_plane(type_id: &str) -> AirStartPlane {
         limit_ammo: true,
         engageable: true,
         vulnerable: true,
-        rtb: true,
+        rtb: false,
         number: -1,
         parking_snap: false,
         name: String::new(),
@@ -270,6 +270,7 @@ fn append_field(
         planes.children.push(plane_block(plane, 36 + i as i32));
     }
     air.children.push(planes);
+    mark_rtb(&mut air, &field.planes);
 
     let mut entity = Il2Entity::new("MCU_TR_Entity");
     entity.index = Some(ent_id);
@@ -732,8 +733,21 @@ fn planes_of(air: &Il2Entity) -> Vec<AirStartPlane> {
     air.children
         .iter()
         .filter(|child| child.block_type == "Planes")
-        .flat_map(|list| list.children.iter().filter_map(plane_from_entry))
+        .flat_map(|list| list.children.iter())
+        .enumerate()
+        .filter_map(|(i, entry)| {
+            let mut plane = plane_from_entry(entry)?;
+            // Harvested lists all carry `AIRTBDecision` on; only a tick counts.
+            plane.rtb = crate::template::field_rtb_chosen(air, i);
+            Some(plane)
+        })
         .collect()
+}
+
+/// Write on the airfield which of its `planes` have AI return to base ticked.
+pub fn mark_rtb(air: &mut Il2Entity, planes: &[AirStartPlane]) {
+    let chosen: Vec<bool> = planes.iter().map(|plane| plane.rtb).collect();
+    crate::template::mark_field_rtb(air, &chosen);
 }
 
 fn plane_from_entry(entry: &Il2Entity) -> Option<AirStartPlane> {
@@ -778,9 +792,7 @@ fn plane_from_entry(entry: &Il2Entity) -> Option<AirStartPlane> {
     if let Some(on) = prop_bit(entry, "Vulnerable") {
         plane.vulnerable = on;
     }
-    if let Some(on) = prop_bit(entry, "AIRTBDecision") {
-        plane.rtb = on;
-    }
+    // `AIRTBDecision` is read in `planes_of`, where the tick is known.
     let start = prop_int(entry, "StartType").unwrap_or(0);
     let snap = prop_int(entry, "SnapTo").unwrap_or(0);
     plane.parking_snap = snap == 2 || start == 2 || start == 3;
@@ -939,7 +951,8 @@ mod tests {
         assert_eq!(planes.children[0].property("StartType"), Some("0"));
         assert_eq!(planes.children[0].property("Altitude"), Some("1500"));
         assert_eq!(planes.children[0].property("AILevel"), Some("2"));
-        assert_eq!(planes.children[0].property("AIRTBDecision"), Some("1"));
+        // The template has it on; ours are off.
+        assert_eq!(planes.children[0].property("AIRTBDecision"), Some("0"));
         assert!(
             planes.children[0]
                 .property("Script")

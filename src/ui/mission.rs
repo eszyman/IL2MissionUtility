@@ -1,7 +1,8 @@
 //! # mission.rs — Mission mode
 //!
-//! The last rail item. It keeps three packages (single-player, co-op,
-//! deathmatch). The summary (Mission) has the package type, date,
+//! The last rail item. The mission type (single-player, co-op, deathmatch)
+//! is a switch: everything else set here stays when it changes. The summary
+//! (Mission) has the type, date,
 //! precipitation and sea state, the editable title and the briefing as the
 //! file will hold it. Weather has time, clouds and season air, with the
 //! captured cloud type and an altitude scale from sea level to the highest
@@ -24,6 +25,10 @@
 //! the strip, so the front stays as drawn. Loading a mission sets the strip
 //! to the last mark on or before the file's date and keeps the file's date.
 //!
+//! **Paste.** The briefing editor keeps bold, italic, underline, and mono
+//! from pasted HTML tags, from text copied in Word or a browser, and from its
+//! own text ([`crate::richpaste`]).
+//!
 //! Presentation only. The file text is built by [`crate::mission`]. The base
 //! map group is built by Map (`build_base_map`) and embedded unchanged.
 
@@ -31,21 +36,20 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, RichText, Sense, S
 
 use crate::frontlines::{Season, TIMELINE, mark_on_or_before};
 use crate::locale::{decode_locale_bytes, parse_locale, write_sidecars};
-use crate::mission::{self, CloudPreset, MissionKind, MissionScene, Precip, StyleBit};
+use crate::mission::{self, Briefing, CloudPreset, MissionKind, MissionScene, Precip, StyleBit};
 use crate::parser::{parse_group_file, parse_il2_document};
+use crate::richpaste;
 use crate::shell;
 use crate::theme::{self, c};
 
-use super::{MissionView, Status, dialog, group_digits, labeled_slider, section_heading, side_panel};
+use super::{MissionView, Status, clipboard, dialog, group_digits, labeled_slider, section_heading, side_panel};
 
 const LEFT_W: f32 = 300.0;
 
 impl super::GroupGeneratorApp {
     pub(super) fn mission_page(&mut self, ctx: &egui::Context) {
         let scene = self.mission_scene();
-        for package in &mut self.mission.packages {
-            package.follow_season(scene);
-        }
+        self.mission.package.follow_season(scene);
         match self.mission_view {
             MissionView::Objectives => {
                 side_panel(ctx, "objective_left", true, 380.0, |ui| {
@@ -98,12 +102,12 @@ impl super::GroupGeneratorApp {
         }
     }
 
-    /// Write the active package and the current base map as a `.mission`.
+    /// Write the mission and the current base map as a `.mission`.
     pub(super) fn create_mission(&mut self) {
         let kind = self.mission.active;
         let scene = self.mission_scene();
-        self.mission.packages[kind.index()].follow_season(scene);
-        let package = self.mission.packages[kind.index()].clone();
+        self.mission.package.follow_season(scene);
+        let package = self.mission.package.clone();
         if package.title.trim().is_empty() {
             self.status = Status::Error("Give the mission a title.".into());
             return;
@@ -168,8 +172,7 @@ impl super::GroupGeneratorApp {
         self.add_terrain_note(built.terrain_note);
     }
 
-    /// Read a `.mission` this utility wrote into the package of that type,
-    /// and put the group after the header onto the Map tab.
+    /// Read a `.mission` this utility wrote, switch to its type, and put the group after the header onto the Map tab.
     pub(super) fn load_mission(&mut self) {
         let Some(path) = dialog::FileDialog::new()
             .add_filter("IL-2 Mission", &["mission"])
@@ -209,7 +212,7 @@ impl super::GroupGeneratorApp {
             Ok(loaded) => {
                 let kind = loaded.kind;
                 self.mission.active = kind;
-                self.mission.packages[kind.index()] = loaded.package;
+                self.mission.package = loaded.package;
                 self.mission.sel = None;
                 self.mission.dragging_clouds = false;
                 let file_date = mission::parse_file_date(&loaded.date);
@@ -252,20 +255,20 @@ impl super::GroupGeneratorApp {
                     "Loaded {file} ({}, {}, {}). {summary}",
                     kind.label(),
                     self.mission_scene().long_date(),
-                    self.mission.package().clock(),
+                    self.mission.package.clock(),
                 ));
             }
             Err(err) => self.status = Status::Error(err),
         }
     }
 
-    /// Into-wind heading for the active package, in degrees. Wind from 200
+    /// Into-wind heading for the mission, in degrees. Wind from 200
     /// means takeoff heading 200. Calm wind returns `None`, and the ramp
     /// stays at the end nearer the buildings.
     pub(in crate::ui) fn mission_takeoff_heading(&mut self) -> Option<f64> {
         let scene = self.mission_scene();
-        self.mission.package_mut().follow_season(scene);
-        let pkg = self.mission.package();
+        self.mission.package.follow_season(scene);
+        let pkg = &self.mission.package;
         if pkg.wind_speed_mps == 0 {
             None
         } else {
@@ -318,13 +321,13 @@ impl super::GroupGeneratorApp {
         self.mission.date_override = Some((day, month, year));
     }
 
-    /// Mission summary, left: the package type, the date, precipitation and
+    /// Mission summary, left: the mission type, the date, precipitation and
     /// haze, and the sea state.
     fn mission_summary_controls(&mut self, ui: &mut egui::Ui) {
-        ui.label(section_heading("Package"));
+        ui.label(section_heading("Mission type"));
         shell::hint(
             ui,
-            "Each type keeps its own title, time, weather, and briefing.",
+            "Changing the type keeps the title, date, time, weather, and briefing.",
             false,
         );
         ui.add_space(4.0);
@@ -336,13 +339,11 @@ impl super::GroupGeneratorApp {
                     Vec2::new(ui.available_width(), 28.0),
                     egui::Button::selectable(on, kind.label()),
                 )
-                .on_hover_text("Show this package. The others stay as you left them.")
+                .on_hover_text("The type the file is written as. Nothing else changes.")
                 .clicked()
                 && !on
             {
                 self.mission.active = kind;
-                self.mission.sel = None;
-                self.mission.dragging_clouds = false;
             }
         }
         ui.add_space(8.0);
@@ -350,7 +351,7 @@ impl super::GroupGeneratorApp {
         self.mission_date(ui);
         ui.add_space(6.0);
         ui.separator();
-        let pkg = self.mission.package_mut();
+        let pkg = &mut self.mission.package;
         pkg.clamp_weather();
         ui.label(section_heading("Precipitation"));
         let mut precip = pkg.precip;
@@ -405,7 +406,7 @@ impl super::GroupGeneratorApp {
     /// Weather, left: time, clouds and season air.
     fn mission_weather_controls(&mut self, ui: &mut egui::Ui) {
         let scene = self.mission_scene();
-        let pkg = self.mission.package_mut();
+        let pkg = &mut self.mission.package;
         pkg.clamp_weather();
         ui.label(section_heading("Time"));
         labeled_slider(ui, "Hour", &mut pkg.hour, 0..=23);
@@ -570,7 +571,11 @@ impl super::GroupGeneratorApp {
 
     fn mission_briefing(&mut self, ui: &mut egui::Ui) {
         ui.label(section_heading("Briefing"));
-        shell::hint(ui, "Select words, then a style. The entry shows it.", false);
+        shell::hint(
+            ui,
+            "Select words, then a style. Pasted formatting and HTML tags (<b>, <i>, <u>) become styles.",
+            false,
+        );
         ui.add_space(4.0);
         let mut action = None;
         ui.horizontal(|ui| {
@@ -599,8 +604,7 @@ impl super::GroupGeneratorApp {
             self.apply_brief_action(action);
         }
         ui.add_space(8.0);
-        let kind = self.mission.active.index();
-        self.edit_brief(ui, ("mission_brief", kind), 20, "Briefing");
+        self.edit_brief(ui, "mission_brief", 20, "Briefing");
         ui.add_space(4.0);
         shell::hint(
             ui,
@@ -619,8 +623,7 @@ impl super::GroupGeneratorApp {
                 Status::Info("Select briefing text, then Bold, Italic, Underline, or Mono.".into());
             return;
         }
-        let index = self.mission.active.index();
-        let brief = &mut self.mission.packages[index].briefing;
+        let brief = &mut self.mission.package.briefing;
         let (start, end) = (a.min(b), a.max(b));
         let BriefAction::Bit(bit) = action;
         brief.toggle(start, end, bit);
@@ -628,8 +631,8 @@ impl super::GroupGeneratorApp {
 
     fn preview_mission_brief(&self, ui: &mut egui::Ui) {
         let scene = self.mission_scene();
-        let weather = mission::weather_brief(self.mission.package(), &scene);
-        let body = self.mission.package().briefing.preview_lines();
+        let weather = mission::weather_brief(&self.mission.package, &scene);
+        let body = self.mission.package.briefing.preview_lines();
         paint_underlined_lead(ui, "Date:", &format!(" {}", weather.date));
         paint_underlined_lead(ui, "Weather:", &format!(" {}", weather.weather));
         ui.label(weather.wind);
@@ -686,7 +689,7 @@ impl super::GroupGeneratorApp {
     /// The line under the title: clouds, landscape, season, date and time.
     fn mission_scene_line(&self, ui: &mut egui::Ui) {
         let scene = self.mission_scene();
-        let preset = self.mission.package().clouds;
+        let preset = self.mission.package.clouds;
         ui.label(
             RichText::new(format!(
                 "{}    landscape_korea_{}    {}    {}    {}",
@@ -694,7 +697,7 @@ impl super::GroupGeneratorApp {
                 scene.prefix(),
                 scene.season.label(),
                 scene.long_date(),
-                self.mission.package().clock()
+                self.mission.package.clock()
             ))
             .color(c::NEUTRAL_700),
         );
@@ -703,7 +706,7 @@ impl super::GroupGeneratorApp {
     /// Mission summary, middle: the editable title and the briefing as the
     /// file will hold it.
     fn mission_summary_center(&mut self, ui: &mut egui::Ui) {
-        let mut title = self.mission.package().title.clone();
+        let mut title = self.mission.package.title.clone();
         ui.horizontal(|ui| {
             ui.label(section_heading("Title"));
             let edit = egui::TextEdit::singleline(&mut title)
@@ -714,8 +717,8 @@ impl super::GroupGeneratorApp {
                 .hint_text("Mission title");
             ui.add(edit);
         });
-        if title != self.mission.package().title {
-            self.mission.package_mut().title = title;
+        if title != self.mission.package.title {
+            self.mission.package.title = title;
         }
         ui.add_space(4.0);
         self.mission_scene_line(ui);
@@ -731,8 +734,8 @@ impl super::GroupGeneratorApp {
     /// cloud line to drag.
     fn mission_weather_center(&mut self, ui: &mut egui::Ui) {
         self.mission_scene_line(ui);
-        let preset = self.mission.package().clouds;
-        let hour = self.mission.package().hour;
+        let preset = self.mission.package.clouds;
+        let hour = self.mission.package.hour;
         ui.add_space(6.0);
         show_cloud_type(ui, preset, hour);
         ui.add_space(8.0);
@@ -740,7 +743,7 @@ impl super::GroupGeneratorApp {
         let width = ui.available_width();
         let (rect, response) =
             ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
-        let base = self.mission.package().cloud_base_m;
+        let base = self.mission.package.cloud_base_m;
         let grabbed = paint_scale(
             ui,
             rect,
@@ -750,12 +753,59 @@ impl super::GroupGeneratorApp {
             &mut self.mission.cloud_grab_m,
         );
         if let Some(next) = grabbed {
-            self.mission.package_mut().cloud_base_m = next;
+            self.mission.package.cloud_base_m = next;
         }
     }
 
+    /// Before the editor reads its input: remember the styles of a copy, and
+    /// turn a formatted paste into the text it stands for. Returns the byte
+    /// range the paste replaces and the styled text.
+    fn take_styled_paste(
+        &mut self,
+        ui: &egui::Ui,
+        id: egui::Id,
+    ) -> Option<(usize, usize, Briefing)> {
+        if !ui.memory(|memory| memory.has_focus(id)) {
+            return None;
+        }
+        let range = egui::text_edit::TextEditState::load(ui.ctx(), id)?
+            .cursor
+            .char_range()?;
+        let brief = &self.mission.package.briefing;
+        let [a, b] = range
+            .sorted_cursors()
+            .map(|cursor| byte_at(&brief.text, cursor.index));
+        let copying = ui.input(|input| {
+            input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Copy | egui::Event::Cut))
+        });
+        if copying && a < b {
+            self.mission.copied = Some(brief.slice(a, b));
+        }
+        let text = ui.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Paste(text) => Some(text.clone()),
+                _ => None,
+            })
+        })?;
+        let clip = styled_clip(&text, self.mission.copied.as_ref())?;
+        ui.input_mut(|input| {
+            for event in &mut input.events {
+                if let egui::Event::Paste(text) = event {
+                    text.clone_from(&clip.text);
+                    break;
+                }
+            }
+        });
+        Some((a, b, clip))
+    }
+
     fn edit_brief(&mut self, ui: &mut egui::Ui, id: impl std::hash::Hash, rows: usize, hint: &str) {
-        let snapshot = self.mission.package().briefing.clone();
+        let id = egui::Id::new(id);
+        let pasted = self.take_styled_paste(ui, id);
+        let snapshot = self.mission.package.briefing.clone();
         let mut text = snapshot.text.clone();
         let mut layouter = move |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
             let mut styled = snapshot.clone();
@@ -763,25 +813,52 @@ impl super::GroupGeneratorApp {
             brief_galley(ui, &styled, wrap)
         };
         let output = egui::TextEdit::multiline(&mut text)
-            .id(egui::Id::new(id))
+            .id(id)
             .desired_width(f32::INFINITY)
             .desired_rows(rows)
             .hint_text(hint)
             .layouter(&mut layouter)
             .show(ui);
-        if output.response.changed() {
-            self.mission.package_mut().briefing.rebase(&text);
+        let brief = &mut self.mission.package.briefing;
+        let styled = pasted.map(|(start, end, clip)| {
+            let mut next = brief.clone();
+            next.insert(start, end, &clip);
+            next
+        });
+        match styled {
+            // Typing in the same frame as the paste leaves another text.
+            Some(next) if next.text == text => {
+                *brief = next;
+                ui.ctx().request_repaint();
+            }
+            _ if output.response.changed() => brief.rebase(&text),
+            _ => {}
         }
         if output.response.has_focus()
             && let Some(range) = output.cursor_range
         {
             let cursors = range.sorted_cursors();
-            let text_now = &self.mission.package().briefing.text;
+            let text_now = &self.mission.package.briefing.text;
             let a = byte_at(text_now, cursors[0].index);
             let b = byte_at(text_now, cursors[1].index);
             self.mission.sel = Some((a, b));
         }
     }
+}
+
+/// The formatted version of pasted text, or None for a plain paste. Tags in
+/// the text come first, then the formatting another program put beside it,
+/// then the styles of text copied from the briefing itself.
+fn styled_clip(text: &str, copied: Option<&Briefing>) -> Option<Briefing> {
+    if let Some(clip) = richpaste::from_tags(text) {
+        return Some(clip);
+    }
+    if let Some(html) = clipboard::html() {
+        return richpaste::from_clipboard(text, &html);
+    }
+    copied
+        .filter(|clip| clip.text == text && clip.has_style())
+        .cloned()
 }
 
 fn byte_at(text: &str, chars: usize) -> usize {

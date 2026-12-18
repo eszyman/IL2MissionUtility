@@ -75,6 +75,23 @@ pub mod dialog {
     }
 }
 
+/// Test stand-in for the formatted text on the Windows clipboard.
+pub mod clipboard {
+    use super::*;
+
+    thread_local! {
+        static HTML: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    pub fn set_html(html: Option<&str>) {
+        HTML.with(|slot| *slot.borrow_mut() = html.map(str::to_owned));
+    }
+
+    pub fn html() -> Option<String> {
+        HTML.with(|slot| slot.borrow().clone())
+    }
+}
+
 const SCREEN: Vec2 = Vec2::new(1400.0, 1280.0);
 const CTRL: Modifiers = Modifiers {
     alt: false,
@@ -438,9 +455,9 @@ fn every_tab_has_a_primary_button_with_its_shortcut() {
     for (mode, label) in MODES {
         h.tab(label);
         let primary = match h.app.work_mode() {
-            AppMode::Map | AppMode::Forces => "Generate Base Map",
-            AppMode::Settings => "Save Settings",
-            AppMode::Mission => "Create Mission",
+            AppMode::Map | AppMode::Forces => "Export Base Map",
+            AppMode::Settings => "Saved automatically",
+            AppMode::Mission => "Save Mission As…",
             AppMode::Template | AppMode::Recon => "Export Group",
             _ => "Generate File",
         };
@@ -455,35 +472,115 @@ fn every_tab_has_a_primary_button_with_its_shortcut() {
 }
 
 #[test]
-fn mission_packages_keep_their_own_title_and_map_can_create_one() {
+fn the_mission_type_is_only_a_switch_and_map_can_create_one() {
+    use crate::frontlines::Season;
+    use crate::mission::{CloudPreset, MissionKind};
+
     let mut h = Harness::new("missionpkg");
     h.tab("Map");
-    let create = h.find("Create Mission");
+    let create = h.find("Save Mission As…");
     assert!(create.rect.height() >= 28.0);
     h.tab("Mission");
     assert!(h.app.mode == AppMode::Mission);
-    assert_eq!(h.app.mission.package().title, "Korea");
-    h.app.mission.package_mut().title = "Dawn strike".into();
-    h.click("Co-op");
-    assert_eq!(h.app.mission.active, crate::mission::MissionKind::Coop);
-    assert_eq!(h.app.mission.package().title, "Korea co-op");
-    h.click("Single-player");
-    assert_eq!(h.app.mission.package().title, "Dawn strike");
+    assert_eq!(h.app.mission.package.title, "Korea");
+    // A winter dawn with its own wind and briefing.
+    h.app.mission.date_override = Some((12, 1, 1951));
+    let pkg = &mut h.app.mission.package;
+    pkg.title = "Dawn strike".into();
+    pkg.hour = 5;
+    pkg.minute = 40;
+    pkg.clouds = CloudPreset::new(40);
+    pkg.climate_custom = true;
+    pkg.wind_from_deg = 75;
+    pkg.briefing.rebase("Hit the bridge");
+    pkg.briefing.toggle(0, 3, crate::mission::StyleBit::Bold);
+    h.settle();
+    let package = h.app.mission.package.clone();
+    for (label, kind) in [
+        ("Co-op", MissionKind::Coop),
+        ("Deathmatch", MissionKind::Deathmatch),
+        ("Single-player", MissionKind::Single),
+    ] {
+        h.click(label);
+        assert_eq!(h.app.mission.active, kind);
+        assert_eq!(h.app.mission.package, package, "{label}");
+        assert_eq!(h.app.mission.date_override, Some((12, 1, 1951)), "{label}");
+        assert_eq!(h.app.mission_scene().season, Season::Winter, "{label}");
+    }
     assert!(h.find("SEA STATE").rect.height() > 0.0);
     assert!(h.find("BRIEFING").rect.width() > 0.0);
     assert!(h.find("Load mission…").rect.height() >= 28.0);
 }
 
+/// The Briefing page with `text` in the editor and all of it selected.
+fn briefing_editor(name: &str, text: &str) -> Harness {
+    clipboard::set_html(None);
+    let mut h = Harness::new(name);
+    h.app.mission.package.briefing = crate::mission::Briefing::empty();
+    h.app.mission.package.briefing.rebase(text);
+    h.tab("Briefing");
+    let editor = h
+        .nodes
+        .iter()
+        .find(|n| n.role == Role::MultilineTextInput)
+        .expect("the briefing editor")
+        .rect;
+    h.click_at(editor.min + Vec2::new(12.0, 10.0));
+    h.key_with(Key::A, CTRL);
+    h
+}
+
+#[test]
+fn pasted_tags_become_styles_in_the_briefing() {
+    let mut h = briefing_editor("pastetags", "old");
+    h.step(vec![Event::Paste("<b>bold words</b> and <ul>underlined words</ul>".into())]);
+    h.settle();
+    let brief = &h.app.mission.package.briefing;
+    assert_eq!(brief.text, "bold words and underlined words");
+    assert_eq!(brief.to_html(), "<b>bold words</b> and <u>underlined words</u>");
+    // The cursor is after the paste, and typing there goes on as usual.
+    h.step(vec![Event::Text("!".into())]);
+    h.settle();
+    assert!(h.app.mission.package.briefing.text.ends_with("words!"));
+    // A plain paste stays plain, also one with a loose angle bracket.
+    h.key_with(Key::A, CTRL);
+    h.step(vec![Event::Paste("alt < 500 m".into())]);
+    h.settle();
+    assert_eq!(h.app.mission.package.briefing.to_html(), "alt &lt; 500 m");
+}
+
+#[test]
+fn formatted_clipboard_text_keeps_its_styles_in_the_briefing() {
+    let mut h = briefing_editor("pastehtml", "old");
+    clipboard::set_html(Some("<p><b>Primary</b> hit <u>the bridge</u></p>"));
+    h.step(vec![Event::Paste("Primary hit the bridge".into())]);
+    h.settle();
+    clipboard::set_html(None);
+    let html = "<b>Primary</b> hit <u>the bridge</u>";
+    assert_eq!(h.app.mission.package.briefing.to_html(), html);
+    // Copy in the briefing, then paste after it: only the text is on the
+    // clipboard, and the styles come from the copy.
+    h.key_with(Key::A, CTRL);
+    h.step(vec![Event::Copy]);
+    h.settle();
+    h.key(Key::ArrowRight);
+    h.step(vec![Event::Text(" ".into())]);
+    h.step(vec![Event::Paste("Primary hit the bridge".into())]);
+    h.settle();
+    let twice = h.app.mission.package.briefing.to_html();
+    assert_eq!(twice.matches("<b>Primary</b>").count(), 2, "{twice}");
+}
+
 #[test]
 fn mission_wind_is_the_takeoff_heading() {
     let mut app = GroupGeneratorApp::default();
-    app.mission.package_mut().climate_custom = true;
-    app.mission.package_mut().wind_from_deg = 90;
-    app.mission.package_mut().wind_speed_mps = 12;
+    app.mission.package.climate_custom = true;
+    app.mission.package.wind_from_deg = 90;
+    app.mission.package.wind_speed_mps = 12;
     assert_eq!(app.mission_takeoff_heading(), Some(90.0));
-    app.mission.package_mut().wind_from_deg = -10;
+    app.mission.package.wind_from_deg = -10;
     assert_eq!(app.mission_takeoff_heading(), Some(350.0));
-    app.mission.package_mut().wind_speed_mps = 0;
+    app.mission.package.wind_speed_mps = 0;
     assert_eq!(app.mission_takeoff_heading(), None);
 }
 
@@ -496,8 +593,10 @@ fn load_mission_button_restores_a_utility_file() {
     };
 
     let mut h = Harness::new("missionload");
-    let mut package = MissionPackage::for_kind(MissionKind::Deathmatch);
-    package.title = "Furball".into();
+    let mut package = MissionPackage {
+        title: "Furball".into(),
+        ..Default::default()
+    };
     package.hour = 16;
     package.briefing.rebase("Meet over the river");
     let scene = MissionScene {
@@ -527,10 +626,16 @@ fn load_mission_button_restores_a_utility_file() {
     h.tab("Mission");
     dialog::answer(vec![path]);
     h.click("Load mission…");
+    // The front just drawn is not saved: it asks first.
+    assert!(h.app.confirm == Some(Confirm::LoadMission), "asks before replacing");
+    assert!(h.has("Save mission first") && h.has("Open without saving"));
+    assert_eq!(dialog::pending(), 1, "nothing opened yet");
+    h.click("Open without saving");
     assert_eq!(h.app.mission.active, MissionKind::Deathmatch);
-    assert_eq!(h.app.mission.package().title, "Furball");
-    assert_eq!(h.app.mission.package().hour, 16);
-    assert_eq!(h.app.mission.package().wind_speed_mps, 5);
+    assert_eq!(h.app.mission.package.title, "Furball");
+    assert!(!h.app.is_dirty(AppMode::Mission), "the loaded mission counts as saved");
+    assert_eq!(h.app.mission.package.hour, 16);
+    assert_eq!(h.app.mission.package.wind_speed_mps, 5);
     assert!(
         h.app.custom_front_xz.is_empty(),
         "the group in the mission replaces the map front"
@@ -1390,7 +1495,7 @@ fn army_cards_mix_block_import_row_and_settings() {
     let mix = h.find("ARMY MIX").rect;
     assert!(mix.bottom() < grid.top(), "ARMY MIX sits above the grid");
     let ratio = h.find("Activate ratio").rect;
-    let total = h.find("Templates to create").rect;
+    let total = h.find("Total copies").rect;
     let influence = h.find("Influence").rect;
     for (name, r) in [("ratio", ratio), ("total", total), ("influence", influence)] {
         assert!(
@@ -1486,7 +1591,7 @@ fn fighter_types_reset_confirm_and_generate() {
 
     let out = h.out("fighter.Group");
     dialog::answer(vec![out.clone()]);
-    h.click("Generate File");
+    h.click("Export Fighter Pack");
     assert_group_file(&out);
 }
 
@@ -1590,7 +1695,7 @@ fn fighter_preview_sentence_table_and_empty_state() {
     assert!(h.has("Select at least one aircraft type to preview the pack."));
     assert!(!h.has("GROUP 1 · FLIGHTS"));
     assert!(!h.has("Red 11"));
-    assert!(h.find("Generate File").disabled);
+    assert!(h.find("Export Fighter Pack").disabled);
 }
 
 #[test]
@@ -1770,7 +1875,7 @@ fn exclusive_header_tags_kicker_and_idle_problem() {
         vec![("⚠ Checkzone", false), ("⚠ End timer", false)]
     );
     assert!(h.has("Plan 2 has no start checkzone"));
-    assert!(h.find("Generate File").disabled);
+    assert!(h.find("Export Exclusive Pack").disabled);
 
     // A plan with a wiring warning is not Ready.
     let mut warned = h.app.bomber_slots[0].clone();
@@ -1806,7 +1911,7 @@ fn exclusive_editing_clears_on_generate_and_when_emptied() {
     assert!(h.has("Editing Exclusive_Activation_6plan"));
     let out = h.out("exclusive.Group");
     dialog::answer(vec![out.clone()]);
-    h.click("Generate File");
+    h.click("Export Exclusive Pack");
     assert_group_file(&out);
     assert!(h.app.bomber_loaded_path.is_none());
     assert!(!h.has("Editing Exclusive_Activation_6plan"));
@@ -1873,7 +1978,7 @@ fn map_imports_landscape_and_harvested_airfields() {
 
     let out = h.out("provisioned.Group");
     dialog::answer(vec![out.clone()]);
-    h.click("Generate Base Map");
+    h.click("Export Base Map");
     let text = std::fs::read_to_string(&out).unwrap();
     assert!(text.contains("CitiesProvision"), "{text}");
     assert_eq!(
@@ -1921,7 +2026,7 @@ fn map_export_places_only_airfields_kept_on_the_airfield_tab() {
     h.tab("Map");
     let out = h.out("once.Group");
     dialog::answer(vec![out.clone()]);
-    h.click("Generate Base Map");
+    h.click("Export Base Map");
     let text = std::fs::read_to_string(&out).unwrap();
     assert!(text.contains("CitiesProvision"), "{text}");
     assert_eq!(text.matches("Name = \"Suwon\";").count(), 2, "{text}");
@@ -1959,7 +2064,7 @@ fn map_export_places_only_airfields_kept_on_the_airfield_tab() {
     h.tab("Map");
     let out = h.out("removed.Group");
     dialog::answer(vec![out.clone()]);
-    h.click("Generate Base Map");
+    h.click("Export Base Map");
     let text = std::fs::read_to_string(&out).unwrap();
     assert!(text.contains("CitiesProvision"), "{text}");
     assert!(
@@ -2044,7 +2149,7 @@ fn airfield_scramble_has_its_own_page_shows_on_activation_and_reaches_the_base_m
     h.tab("Map");
     let out = h.out("scramble.Group");
     dialog::answer(vec![out.clone()]);
-    h.click("Generate Base Map");
+    h.click("Export Base Map");
     let text = std::fs::read_to_string(&out).unwrap_or_else(|_| panic!("{}", h.status()));
     assert!(
         text.contains("Name = \"Scramble alert zone\";"),
@@ -2133,7 +2238,7 @@ fn a_dprk_field_harvested_with_us_objects_turns_soviet_in_the_base_map() {
     h.tab("Map");
     let out = h.out("converted.Group");
     dialog::answer(vec![out.clone()]);
-    h.click("Generate Base Map");
+    h.click("Export Base Map");
     let text = std::fs::read_to_string(&out).unwrap_or_else(|_| panic!("{}", h.status()));
     let written = crate::parser::parse_il2_document(&text).unwrap();
     let mut us_objects = 0;
@@ -2918,7 +3023,7 @@ fn airfield_load_side_and_generate() {
     let mut h = Harness::new("airfield");
     h.tab("Airfield");
     assert!(
-        h.find("Generate File").disabled,
+        h.find("Export Clean Airfield").disabled,
         "Generate waits for a file"
     );
     dialog::answer(vec![repo("TemplateExamples/Airfield_Mess.Group")]);
@@ -2933,7 +3038,7 @@ fn airfield_load_side_and_generate() {
     assert!(h.has("RELINKED TO DPRK [1]"));
     let out = h.out("airfield.Group");
     dialog::answer(vec![out.clone()]);
-    h.click("Generate File");
+    h.click("Export Clean Airfield");
     assert_group_file(&out);
 }
 
@@ -3020,7 +3125,7 @@ fn airfield_panels_order_and_wording() {
     }
     // Airbases sub-mode: the coalition sits above the field's spawn aircraft.
     h.click("Airbases");
-    let side = h.find("Friendly plane coalition").rect.top();
+    let side = h.find("Friendly checkzones").rect.top();
     let spawn = h.find("FIELD SPAWN").rect.top();
     assert!(side < spawn, "coalition, then field spawn");
     assert!(!h.has("GET THE FILE"), "the harvester has its own sub-mode");
@@ -3413,7 +3518,7 @@ fn map_arrow_undo_redo_and_clear_undo() {
     let clear = h
         .all("Clear DPRK")
         .into_iter()
-        .find(|n| !n.disabled && n.rect.top() > h.find("OBJECTIVES").rect.top())
+        .find(|n| !n.disabled && n.rect.top() > h.find("UNIT AIMING MARKERS").rect.top())
         .expect("objectives Clear DPRK");
     h.click_at(clear.rect.center());
     assert!(h.app.east_objectives.is_empty());
@@ -3764,12 +3869,17 @@ fn map_places_fighters_from_the_forces_dock() {
         "Groups at once sits in Pack, and the settings follow under it"
     );
     assert!((pack.left() - types.left()).abs() < 1.0, "one column");
-    h.click("Add to Forces");
+    let label = if crate::aircraft::country_is_nato(h.app.country) == Some(false) {
+        "Add DPRK fighters"
+    } else {
+        "Add NATO fighters"
+    };
+    h.click(label);
     let n = h.app.map_fighters.as_ref().map_or(0, |l| l.spots.len());
     assert!(n > 0, "no fighters placed: {}", h.status());
     h.tab("Forces");
     assert!(h.has_prefix("DPRK · "), "card meta: {:?}", h.labels());
-    assert!(h.has("Reload position"));
+    assert!(h.has("Reposition"));
     let card_title = h
         .all("Automatic Fighters")
         .into_iter()
@@ -3788,7 +3898,7 @@ fn map_places_fighters_from_the_forces_dock() {
     assert!(h.app.map_fighters.is_none());
     h.key_with(Key::Z, CTRL);
     assert_eq!(h.app.map_fighters.as_ref().map_or(0, |l| l.spots.len()), n);
-    h.click("Reload position");
+    h.click("Reposition");
     assert!(h.app.map_fighters.is_some(), "{}", h.status());
 }
 
@@ -3844,7 +3954,7 @@ fn tasking_library_opens_in_the_center() {
     h.tab("Air Support Library");
     assert!(h.has("MISSIONS"), "the library lists the missions it set up");
     assert!(h.has("FROM THE FOLDER"));
-    assert!(h.has("Load package…"));
+    assert!(h.has("Open package…"));
     for def in crate::airtask::builtin_library() {
         assert!(!h.has(def.name), "{} is not listed", def.name);
     }
@@ -3858,10 +3968,15 @@ fn tasking_library_opens_in_the_center() {
     assert!(h.has("Fighter Sweep"));
     assert!(h.has("Strike"));
     h.click("Strike");
+    assert!(h.has("Set mission area ›"), "no area drawn yet");
+    h.app.front_aabb =
+        crate::mapclip::WorldAabb::from_corners(100_000.0, 100_000.0, 200_000.0, 200_000.0);
+    h.settle();
     assert!(h.has("Pick on the map"));
     assert!(h.has("Imported units"));
     assert!(h.has("Home base"));
-    assert!(h.has("Set Activation Logic"));
+    assert!(h.has("Add to mission and set timing"));
+    assert!(h.has("Make the target a NATO objective"), "strike targets can count on Objectives");
 }
 
 #[test]
@@ -3884,10 +3999,10 @@ fn library_folder_strike_package_flies_a_cap_and_can_be_removed() {
     h.click("Folder F51");
     assert!(h.app.air_draft.is_some(), "{}", h.status());
     h.click("Fighter Sweep");
-    // Set Activation Logic and Remove sit on the mission row, right of Strike.
+    // Add to mission and Close draft sit on the mission row, right of Strike.
     let strike = h.find("Strike").rect;
-    let set = h.find("Set Activation Logic");
-    let remove = h.find("Remove").rect;
+    let set = h.find("Add to mission and set timing");
+    let remove = h.find("Close draft").rect;
     assert!((set.rect.center().y - strike.center().y).abs() < 4.0, "same row");
     assert!(set.rect.left() > strike.right() && remove.left() > set.rect.right());
     assert!(set.disabled, "waits for a CAP point");
@@ -3902,7 +4017,7 @@ fn library_folder_strike_package_flies_a_cap_and_can_be_removed() {
     h.settle();
     assert!(h.has("CAP point"), "the picked point is listed");
     assert!(h.has("Friendly ground · 120.0, 150.0 km"), "{:?}", h.labels());
-    h.click("Set Activation Logic");
+    h.click("Add to mission and set timing");
     assert_eq!(h.app.map_missions.len(), 1, "{}", h.status());
     let mission = &h.app.map_missions[0];
     assert!(crate::template::is_cap_group(&mission.root), "built as a CAP");
@@ -3920,7 +4035,7 @@ fn library_folder_strike_package_flies_a_cap_and_can_be_removed() {
     let card = h.find(&title).rect;
     h.click_at(card.center());
     assert_eq!(h.app.air_draft.as_ref().and_then(|d| d.editing), Some(0));
-    h.click("Remove");
+    h.click("Remove from mission");
     assert!(h.app.map_missions.is_empty(), "{}", h.status());
     assert!(h.app.air_draft.is_none());
     h.key_with(Key::Z, CTRL);
@@ -3953,7 +4068,7 @@ fn two_folder_caps(h: &mut Harness) {
             may_not_spawn: false,
         }];
         h.settle();
-        h.click("Set Activation Logic");
+        h.click("Add to mission and set timing");
     }
     assert_eq!(h.app.map_missions.len(), 2, "{}", h.status());
 }
@@ -4001,17 +4116,28 @@ fn clicking_a_timeline_bar_selects_its_mission() {
     h.app.air_selected = Some(0);
     h.settle();
     let title = h.find("TIMELINE").rect;
-    // Rows are 14 px apart, 4 px under the top of the timeline.
+    // Rows are 28 px apart (the minimum click target), 4 px under the top.
     let mut picked = None;
-    for dy in 0..30 {
+    for dy in 0..60 {
         let y = title.bottom() + dy as f32;
-        h.click_at(Pos2::new(title.left() + 60.0, y + 14.0));
+        h.click_at(Pos2::new(title.left() + 60.0, y + 28.0));
         if h.app.air_selected == Some(1) {
             picked = Some(y);
             break;
         }
     }
     assert!(picked.is_some(), "a click on the second bar selects mission 2");
+    // The whole 28 px row selects it, not only the bar.
+    let y = picked.unwrap();
+    let mut hits = 0;
+    for dy in 0..28 {
+        h.app.air_selected = Some(0);
+        h.click_at(Pos2::new(title.left() + 60.0, y + 28.0 + dy as f32));
+        if h.app.air_selected == Some(1) {
+            hits += 1;
+        }
+    }
+    assert!(hits >= 20, "the row is a tall target ({hits} of 28 px)");
 }
 
 #[test]
@@ -4090,7 +4216,7 @@ fn remove_closes_a_package_that_is_not_placed() {
     h.tab("Air Support Library");
     h.click("Folder Strike");
     assert!(h.app.air_draft.is_some());
-    h.click("Remove");
+    h.click("Close draft");
     assert!(h.app.air_draft.is_none());
     assert!(h.status().contains("not placed"), "{}", h.status());
 }
@@ -4125,6 +4251,11 @@ fn tasking_objectives_list_placed_units() {
     assert!(h.has("Pick NATO targets"));
     assert!(h.has("Pick DPRK targets"));
     assert!(h.has("Clear all"));
+    assert!(h.has("How the mission ends"));
+    assert!(h.app.objective_defender_wins, "on by default");
+    h.click("Defender wins if every raid fails");
+    assert!(!h.app.objective_defender_wins);
+    h.click("Defender wins if every raid fails");
     h.app.objective_nato_picks.push(crate::objectives::ObjectivePick {
         label: "Bridge".into(),
         x: 1.0,
@@ -4590,7 +4721,7 @@ fn map_undo_label_matches_what_ctrl_z_undoes() {
     );
     // Clear the objective, then draw: the drawing is undone first, then the Clear.
     h.click("Layers");
-    let top = h.find("OBJECTIVES").rect.top();
+    let top = h.find("UNIT AIMING MARKERS").rect.top();
     let clear = h
         .all("Clear DPRK")
         .into_iter()
@@ -4641,12 +4772,12 @@ fn map_objective_tool_hint_is_short() {
     h.key(Key::Num5);
     assert_eq!(
         h.app.map_tool_status().as_deref(),
-        Some("Tool: DPRK objective · Click to place · Shift for more")
+        Some("Tool: DPRK aiming point · Click to place · Shift for more")
     );
     h.key(Key::Num6);
     assert_eq!(
         h.app.map_tool_status().as_deref(),
-        Some("Tool: NATO objective · Click to place · Shift for more")
+        Some("Tool: NATO aiming point · Click to place · Shift for more")
     );
 }
 
@@ -5121,6 +5252,33 @@ fn template_add_count_adds_several_seats() {
     assert_eq!(h.app.tpl_seats.len(), 3);
 }
 
+#[test]
+fn add_as_flight_makes_one_lead_and_its_wingmen() {
+    use crate::template::FlightRole;
+    let mut h = Harness::new("addflight");
+    h.tab("Template");
+    h.app.tpl_add_count = 4;
+    h.settle();
+    let plane = crate::template::bundled_catalog()
+        .into_iter()
+        .find(|u| u.is_air())
+        .expect("a catalog plane");
+    // One stray aircraft first: the flight must not join it.
+    h.app.template_add_model(plane.clone());
+    h.app.template_add_flight(plane, 4);
+    assert_eq!(h.app.tpl_seats.len(), 5);
+    assert_eq!(h.app.tpl_seats[0].role, FlightRole::Independent);
+    assert_eq!(h.app.tpl_seats[1].role, FlightRole::Lead);
+    for seat in &h.app.tpl_seats[2..] {
+        assert_eq!(seat.role, FlightRole::Follows(1));
+    }
+    assert!(matches!(h.app.tpl_select, Some(TplSelect::Seat(1))), "the lead stays selected");
+    assert!(h.status().contains("1 lead + 3 wingmen"), "{}", h.status());
+    // The button is offered for planes when the count is 2 or more.
+    h.settle();
+    assert!(h.has("Add to Template"));
+}
+
 /// A ground template built on the Template page, sent without a file.
 fn build_ground_template(h: &mut Harness) {
     let unit = crate::template::bundled_catalog()
@@ -5202,7 +5360,7 @@ fn army_generator_sends_to_units_and_mix_rows_show_type_icons() {
     assert_eq!(dialog::pending(), 0);
     assert_eq!(h.app.map_armies.len(), 1, "{}", h.status());
     assert!(h.status().contains("Units"), "{}", h.status());
-    assert!(h.has("Influence") && h.has("Templates to create"));
+    assert!(h.has("Influence") && h.has("Total copies"));
 }
 
 #[test]
@@ -5241,8 +5399,10 @@ fn automatic_fighters_add_to_forces() {
     } else {
         "NATO · "
     };
-    h.click("Add to Forces");
+    h.click(&format!("Add {} fighters", side.trim_end_matches(" · ")));
     assert!(h.app.map_fighters.is_some(), "{}", h.status());
+    h.settle();
+    assert!(h.has("Replace placed fighters"), "a second placement says it replaces the first");
     assert!(h.status().starts_with("Added to Forces"), "{}", h.status());
     assert_eq!(dialog::pending(), 0, "no dialog opened");
     h.tab("Forces");
@@ -5252,7 +5412,7 @@ fn automatic_fighters_add_to_forces() {
 #[test]
 fn mission_summary_weather_briefing_and_map_title() {
     let mut h = Harness::new("missionsplit");
-    h.app.mission.package_mut().title = "Dawn strike".into();
+    h.app.mission.package.title = "Dawn strike".into();
     h.tab("Map");
     assert!(h.has("MAP - DAWN STRIKE"), "{:?}", h.labels());
     h.tab("Mission");
@@ -5266,7 +5426,7 @@ fn mission_summary_weather_briefing_and_map_title() {
     h.tab("Briefing");
     assert!(h.has("Bold"));
     assert!(!h.has("Date:"), "Briefing is only the text to edit");
-    h.app.mission.package_mut().title = String::new();
+    h.app.mission.package.title = String::new();
     h.tab("Map");
     assert!(h.has("MAP"));
 }
@@ -5611,6 +5771,233 @@ fn activation_stays_reachable_after_opening_a_mission_in_the_library() {
     assert!(h.app.page() == Page::Activation, "and it stays there");
 }
 
+/// A NATO strike from the built-in library placed at 150, 150 km.
+fn placed_library_strike(h: &mut Harness) {
+    h.app.terrain_apply = false;
+    h.app.front_aabb =
+        crate::mapclip::WorldAabb::from_corners(100_000.0, 100_000.0, 200_000.0, 200_000.0);
+    h.tab("Air Support Library");
+    h.app.stage_library_package(1);
+    {
+        let draft = h.app.air_draft.as_mut().expect("draft");
+        draft.kind = Some(map::PackageKind::Strike);
+        draft.as_objective = false;
+        draft.target = Some(map::StrikeObjective {
+            label: "Tanks".into(),
+            class: crate::template::StrikeTargetClass::Tanks,
+            x: 150_000.0,
+            z: 150_000.0,
+            may_not_spawn: false,
+        });
+    }
+    assert!(h.app.commit_air_package(), "{}", h.status());
+}
+
+#[test]
+fn editing_a_sortie_keeps_its_launch_settings_and_opens_the_library() {
+    let mut h = Harness::new("edit_keeps");
+    placed_library_strike(&mut h);
+    {
+        let m = &mut h.app.map_missions[0];
+        m.air_start_min = 7;
+        m.air_runs = 3;
+        m.air_weight = 9;
+        m.air_enabled = false;
+        m.air_spread = crate::airtask::AirSpread::ALL[2];
+        m.objective_mission = true;
+    }
+    let sequence = h.app.map_missions[0].sequence;
+    let name = h.app.map_missions[0].name.clone();
+    h.nav("Activation");
+    h.click("Timer");
+    h.app.air_selected = Some(0);
+    h.settle();
+    h.click("Edit route and target");
+    assert!(h.app.air_view == AirView::Library, "Edit opens the Library");
+    assert!(h.app.air_draft.as_ref().is_some_and(|d| d.editing == Some(0)));
+    h.settle();
+    assert!(h.has("Apply changes"), "an existing sortie is applied, not added");
+    assert!(h.has("Remove from mission"));
+    // A new target, applied.
+    h.app.air_draft.as_mut().unwrap().targets = vec![map::StrikeObjective {
+        label: "Bridge".into(),
+        class: crate::template::StrikeTargetClass::Bridges,
+        x: 160_000.0,
+        z: 140_000.0,
+        may_not_spawn: false,
+    }];
+    assert!(h.app.commit_air_package(), "{}", h.status());
+    assert_eq!(h.app.map_missions.len(), 1);
+    let m = &h.app.map_missions[0];
+    assert_eq!(m.name, name);
+    assert_eq!((m.target_x.round(), m.target_z.round()), (160_000.0, 140_000.0));
+    assert_eq!(m.air_start_min, 7, "start time kept");
+    assert_eq!(m.air_runs, 3, "repeats kept");
+    assert_eq!(m.air_weight, 9, "preference kept");
+    assert!(!m.air_enabled, "left out stays left out");
+    assert_eq!(m.air_spread, crate::airtask::AirSpread::ALL[2], "distribution kept");
+    assert!(m.objective_mission, "still counts on Objectives");
+    assert_eq!(m.sequence, sequence, "place in the order kept");
+}
+
+#[test]
+fn picking_a_cap_point_places_the_sortie_without_a_second_click() {
+    let mut h = Harness::new("pick_places");
+    h.app.terrain_apply = false;
+    h.app.front_aabb =
+        crate::mapclip::WorldAabb::from_corners(100_000.0, 100_000.0, 200_000.0, 200_000.0);
+    h.tab("Air Support Library");
+    h.app.stage_library_package(1);
+    h.app.air_draft.as_mut().unwrap().kind = Some(map::PackageKind::Sweep);
+    h.app.begin_target_pick(true);
+    assert!(h.app.mode == AppMode::Map);
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
+    h.app.take_map_target(rect, Pos2::ZERO, 150_000.0, 150_000.0, false);
+    assert_eq!(h.app.map_missions.len(), 1, "{}", h.status());
+    assert!(h.app.air_draft.is_none(), "the package is placed");
+    assert!(
+        h.app.mode == AppMode::AirTasking && h.app.air_view == AirView::Timer,
+        "Activation › Timer opens"
+    );
+    assert_eq!(h.app.air_selected, Some(0), "with the new sortie selected");
+    assert!(h.status().contains("Set when it launches"), "{}", h.status());
+
+    // Editing it and picking again moves it and returns to the Library.
+    h.app.map_missions[0].air_start_min = 5;
+    h.app.edit_placed_mission(0);
+    h.app.begin_target_pick(true);
+    h.app.take_map_target(rect, Pos2::ZERO, 170_000.0, 130_000.0, false);
+    assert_eq!(h.app.map_missions.len(), 1);
+    assert_eq!(h.app.map_missions[0].air_start_min, 5, "start time kept");
+    assert!(h.app.air_view == AirView::Library);
+    assert!(h.app.air_draft.as_ref().is_some_and(|d| d.editing == Some(0)));
+}
+
+#[test]
+fn a_strike_target_goes_on_and_off_its_sides_objective() {
+    use crate::objectives::ObjectivePick;
+    let mut h = Harness::new("strike_objective");
+    placed_library_strike(&mut h);
+    let pick = |x: f64, z: f64| ObjectivePick {
+        label: format!("Block · {x:.0}, {z:.0}"),
+        x,
+        z,
+        positions: vec![(x, z)],
+    };
+    // A block near the target, one far away.
+    h.app.objective_nato_picks = vec![pick(150_200.0, 150_100.0), pick(180_000.0, 120_000.0)];
+    assert!(h.app.strike_is_objective(0), "a listed block within 500 m counts");
+    assert!(h.app.objective_dprk_picks.is_empty());
+    // A diversion: only the block round its target comes off.
+    let note = h.app.set_strike_objective(0, false);
+    assert!(note.contains("diversion"), "{note}");
+    assert!(!h.app.strike_is_objective(0));
+    assert_eq!(h.app.objective_nato_picks.len(), 1);
+    assert_eq!(h.app.objective_nato_picks[0].x, 180_000.0, "other targets stay");
+    // Nothing loaded to list: it says so and adds nothing.
+    let note = h.app.set_strike_objective(0, true);
+    assert!(note.contains("not on the NATO objective"), "{note}");
+    assert_eq!(h.app.objective_nato_picks.len(), 1);
+
+    // The Timer card shows the box, ticked or not.
+    h.nav("Activation");
+    h.click("Timer");
+    h.app.air_selected = Some(0);
+    h.settle();
+    assert!(h.has("Target counts toward the NATO objective"));
+}
+
+#[test]
+fn a_strike_package_opens_on_strike_and_needs_an_area_first() {
+    let mut h = Harness::new("preselect");
+    let folder = h.out("library_pre");
+    std::fs::create_dir_all(&folder).unwrap();
+    let f51 = crate::airtask::builtin_library()
+        .iter()
+        .find(|def| def.id == "f51_cas")
+        .unwrap();
+    let package = crate::airtask::build_sortie(f51, (150_000.0, 150_000.0)).expect("strike");
+    std::fs::write(folder.join("Pre F51.Group"), serialize_group(&package)).unwrap();
+    h.app.library_folder = folder.display().to_string();
+    h.tab("Air Support Library");
+    h.click("Pre F51");
+    assert_eq!(
+        h.app.air_draft.as_ref().and_then(|d| d.kind),
+        Some(map::PackageKind::Strike),
+        "a strike file opens on Strike"
+    );
+    assert!(h.has("Fighter Sweep"), "a fighter package can still fly a sweep");
+    // No area drawn: the page says so before any target is picked.
+    assert!(h.has("Set mission area ›"), "{:?}", h.labels());
+    // Only the home base's pick is offered; the target pick waits for the area.
+    assert_eq!(h.all("Pick on the map").len(), 1);
+    h.app.front_aabb =
+        crate::mapclip::WorldAabb::from_corners(100_000.0, 100_000.0, 200_000.0, 200_000.0);
+    h.settle();
+    assert_eq!(h.all("Pick on the map").len(), 2);
+    assert!(!h.has("Set mission area ›"));
+}
+
+#[test]
+fn duplicate_and_retarget_picks_the_copys_target_and_esc_drops_it() {
+    use eframe::egui::{Pos2, Rect};
+    let mut h = Harness::new("dup_retarget");
+    placed_library_strike(&mut h);
+    h.app.map_missions[0].air_start_min = 4;
+    h.nav("Activation");
+    h.click("Timer");
+    h.app.air_selected = Some(0);
+    h.settle();
+    h.click("Duplicate and retarget…");
+    assert!(h.app.mode == AppMode::Map, "the map opens for the pick");
+    assert_eq!(h.app.map_missions.len(), 2);
+    assert!(!h.app.map_missions[0].hidden, "the original is drawn as a reference");
+    // Esc: the copy goes.
+    h.key(Key::Escape);
+    assert_eq!(h.app.map_missions.len(), 1, "{}", h.status());
+    assert!(h.app.air_view == AirView::Timer);
+    // Again, and pick enemy ground: the copy flies there and keeps the timing.
+    h.app.front_aabb =
+        crate::mapclip::WorldAabb::from_corners(60_000.0, 60_000.0, 400_000.0, 400_000.0);
+    let enemy_x = (0..=34)
+        .map(|k| 60_000.0 + 10_000.0 * f64::from(k))
+        .find(|&x| !h.app.point_is_friendly(false, x, 150_000.0))
+        .expect("enemy ground inside the area");
+    h.app.duplicate_and_retarget(0);
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
+    h.app.take_map_target(rect, Pos2::ZERO, enemy_x, 150_000.0, false);
+    assert_eq!(h.app.map_missions.len(), 2, "{}", h.status());
+    assert!(h.app.retarget_copy.is_none());
+    assert!(h.app.air_view == AirView::Timer, "back on the Timer");
+    assert_eq!(h.app.air_selected, Some(1), "with the copy selected");
+    let copy = &h.app.map_missions[1];
+    assert_eq!(copy.air_start_min, 4, "timing copied");
+    assert_eq!((copy.target_x, copy.target_z), (enemy_x, 150_000.0), "aimed at the click");
+    assert_ne!(copy.name, h.app.map_missions[0].name);
+    assert_eq!(h.app.map_missions[0].target_x, 150_000.0, "the original is unchanged");
+}
+
+#[test]
+fn objectives_say_what_wins_in_numbers() {
+    use crate::objectives::ObjectivePick;
+    let mut h = Harness::new("obj_summary");
+    let pick = |x: f64| ObjectivePick {
+        label: format!("Block {x}"),
+        x,
+        z: 150_000.0,
+        positions: vec![(x, 150_000.0)],
+    };
+    h.app.objective_nato_picks = (0..12).map(|k| pick(150_000.0 + f64::from(k))).collect();
+    h.app.objective_nato_pct = 33;
+    let lines = h.app.objective_summary(crate::objectives::ObjectiveSide::Nato);
+    assert_eq!(lines, vec!["Destroy 4 of 12 map targets (33%)".to_string()]);
+    assert!(h.app.objective_summary(crate::objectives::ObjectiveSide::Dprk).is_empty());
+    h.tab("Objectives");
+    assert!(h.has("NATO wins when any goal is met"));
+    assert!(h.has("Destroy 4 of 12 map targets (33%)"));
+    assert!(h.has("No goal set: this side cannot win on objectives."));
+}
+
 #[test]
 fn template_il10_raid_controls_show_in_the_tree() {
     use crate::template::{EventHook, EventThen, EntityEvent, FlightRole, OrderSpec};
@@ -5853,7 +6240,7 @@ fn forces_cards_set_recce_and_choke_points() {
     };
     let recce = by_row(h.all("Recce"));
     let choke = by_row(h.all("Choke point"));
-    let reload = by_row(h.all("Reload position"));
+    let reload = by_row(h.all("Reposition"));
     assert_eq!((recce.len(), choke.len(), reload.len()), (2, 2, 2), "{:?}", h.labels());
     for ((r, c), b) in recce.iter().zip(&choke).zip(&reload) {
         assert!((r.rect.center().y - b.rect.center().y).abs() < 4.0, "{:?} {:?} {:?}", r.rect, c.rect, b.rect);
@@ -6054,13 +6441,13 @@ fn map_layers_can_hide_the_bullseye() {
 
     let out = h.out("hidebull.Group");
     dialog::answer(vec![out.clone()]);
-    h.click("Generate Base Map");
+    h.click("Export Base Map");
     let text = std::fs::read_to_string(&out).unwrap();
     assert!(text.contains("NATO Bullseye") && text.contains("DPRK Bullseye"));
 }
 
 /// Settings › Map › Warden marks off: the map neither draws nor grabs them,
-/// Generate Base Map leaves the Warden group out, and the choice is kept.
+/// Export Base Map leaves the Warden group out, and the choice is kept.
 #[test]
 fn settings_can_leave_the_warden_marks_out() {
     let mut h = Harness::new("wardenoff");
@@ -6095,7 +6482,7 @@ fn settings_can_leave_the_warden_marks_out() {
 
     let out = h.out("wardenoff.Group");
     dialog::answer(vec![out.clone()]);
-    h.click("Generate Base Map");
+    h.click("Export Base Map");
     let text = std::fs::read_to_string(&out).unwrap();
     let root = crate::parser::parse_group_file(&text).unwrap();
     assert!(root.find_by_name("Warden").is_none(), "no Warden group");
@@ -6189,7 +6576,7 @@ fn map_warden_icons_follow_the_ao_drag_and_export() {
     // Export, then load back: the moved icon stays where it was put.
     let out = h.out("warden.Group");
     dialog::answer(vec![out.clone()]);
-    h.click("Generate Base Map");
+    h.click("Export Base Map");
     let text = std::fs::read_to_string(&out).unwrap();
     let root = crate::parser::parse_group_file(&text).unwrap();
     let group = root.find_by_name("Warden").expect("Warden group");

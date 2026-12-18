@@ -261,7 +261,7 @@ fn tree_mission_menu(ui: &mut egui::Ui, si: usize, add: &mut Option<AddTreeItem>
         }
         if ui
             .button("Strike")
-            .on_hover_text("Formation follows the aircraft: Column - Pairs for fighters, Column - Flights wedge for attack aircraft, Heavy - Wedge for bombers. 1500 m airstart, IP 8 km, 3 km ground attack, Time on Target from a proximity over the target, then home. A B-29 lead flies the heavy raid instead: Combat box at 8000 m for the whole flight, IP at least 10 km out, a bomb-run waypoint over the target (10 km Area) that starts a 1 km AttackArea for 10 min at medium priority, Time on Target from Bombs Away, and abort when half the flight is killed or damaged. OnKilled on each aircraft ticks ALL DESTROYED, which pulses MISSION END once the flight is gone. Turns Zone Out off. Replaces this lead's orders.")
+            .on_hover_text("Two strikes, picked by the aircraft. Light (every aircraft but the B-29), as in the saved F-51D, Yak-9P and IL-10 packages: Pairs, 1500 m airstart, IP 8 km, a waypoint on the target (5 km Area) that starts the 3 km ground attack and the Time on Target, home when out of bombs (or gun ammo with no bombs or rockets) or after the time, abort when half the flight is killed. Engage enemy aircraft is off; add it from + Event. Heavy (a B-29 lead): Combat box at 8000 m for the whole flight, IP at least 10 km out, a bomb-run waypoint over the target (10 km Area) that starts a 1 km AttackArea for 10 min at medium priority, Time on Target from Bombs Away, and abort when half the flight is killed or damaged. OnKilled on each aircraft ticks ALL DESTROYED, which pulses MISSION END once the flight is gone. Turns Zone Out off. Replaces this lead's orders.")
             .clicked()
         {
             *add = Some(AddTreeItem::Mission {
@@ -2240,17 +2240,19 @@ impl super::GroupGeneratorApp {
                 if kind == OrderKind::GotoWaypoint {
                     spec.priority = self.tpl_wp_priority;
                 }
-                let oi = {
-                    let seat = &mut self.tpl_seats[si];
-                    append_tree_order(&mut seat.orders, &mut seat.events, spec)
-                };
+                let oi = crate::template::with_flight_events(
+                    &mut self.tpl_seats,
+                    si,
+                    |orders, events| append_tree_order(orders, events, spec),
+                );
                 if kind == OrderKind::AttackArea {
                     apply_suggested_attack_area(&mut self.tpl_seats, si, oi);
                 }
-                let oi = {
-                    let seat = &mut self.tpl_seats[si];
-                    normalize_order_chain(&mut seat.orders, &mut seat.events, oi)
-                };
+                let oi = crate::template::with_flight_events(
+                    &mut self.tpl_seats,
+                    si,
+                    |orders, events| normalize_order_chain(orders, events, oi),
+                );
                 self.tpl_select = Some(TplSelect::Order {
                     seat: si,
                     order: oi,
@@ -3519,7 +3521,8 @@ impl super::GroupGeneratorApp {
                 ui.checkbox(&mut self.tpl_seats[si].engageable, "Engageable");
                 ui.checkbox(&mut self.tpl_seats[si].limit_ammo, "Limit ammo");
                 if self.tpl_seats[si].unit.is_air() {
-                    ui.checkbox(&mut self.tpl_seats[si].ai_rtb, "AI RTB");
+                    ui.checkbox(&mut self.tpl_seats[si].ai_rtb, "AI RTB")
+                        .on_hover_text("The aircraft may leave its orders when damaged or out of fuel or ammo, and land at the nearest runway of either side. Off by default; a tick is kept when the template goes into a mission. Aircraft that have it on in an older file load with it off.");
                 }
             });
             ui.end_row();
@@ -3880,10 +3883,10 @@ impl super::GroupGeneratorApp {
         }
         ui.add_space(6.0);
         let order = if kind_changed {
-            let order = {
-                let s = &mut self.tpl_seats[seat];
-                normalize_order_chain(&mut s.orders, &mut s.events, order)
-            };
+            let order =
+                crate::template::with_flight_events(&mut self.tpl_seats, seat, |orders, events| {
+                    normalize_order_chain(orders, events, order)
+                });
             self.tpl_select = Some(TplSelect::Order { seat, order });
             order
         } else {
@@ -4112,7 +4115,7 @@ impl super::GroupGeneratorApp {
                         NoteStyle::Plain,
                     )),
                     TotStart::Proximity => notes.push((
-                        "A proximity between the lead and a fake object at the attack point (half the attack radius) starts this timer, so the time counts from over the target, not from the IP. FAILSAFE IP and FAILSAFE WP2 bound the legs.".into(),
+                        "A proximity between the lead and a fake object at the attack point (half the attack radius) starts this timer, so the time counts from over the target, not from the IP. FAILSAFE IP and FAILSAFE WP2 bound the legs. Friendly aircraft near the lead can start it early; + Mission › Strike no longer uses it.".into(),
                         NoteStyle::Plain,
                     )),
                     TotStart::BombsAway => {
@@ -4135,6 +4138,15 @@ impl super::GroupGeneratorApp {
                 )
                 .on_hover_text("Leave the target as soon as every aircraft in the flight is out of bombs (OnPlaneBingoBombs) or killed, as the developers' IL-10 raid does. The timer below stays the longest time over the target.");
                 ui.end_row();
+                if start == TotStart::Waypoint {
+                    field_label(ui, "Failsafes");
+                    ui.checkbox(
+                        &mut self.tpl_seats[seat].orders[order].leg_failsafes,
+                        "go home if a waypoint is missed",
+                    )
+                    .on_hover_text("FAILSAFE IP sends the flight home if the attack has not started after twice the time the way out should take. FAILSAFE WP2 ends the mission after three times the leg home.");
+                    ui.end_row();
+                }
                 let bingo_exit = self.tpl_seats[seat].orders[order].bingo_exit;
                 if bingo_exit {
                     field_label(ui, "Out of");
@@ -4647,10 +4659,12 @@ impl super::GroupGeneratorApp {
                 "Removed {}",
                 self.tpl_seats[si].orders[oi].kind.label()
             ));
-            self.tpl_seats[si].orders.remove(oi);
-            for hook in &mut self.tpl_seats[si].events {
-                remap_event_then(&mut hook.then, oi);
-            }
+            crate::template::with_flight_events(&mut self.tpl_seats, si, |orders, events| {
+                orders.remove(oi);
+                for hook in events.iter_mut() {
+                    remap_event_then(&mut hook.then, oi);
+                }
+            });
             self.tpl_select = Some(TplSelect::Seat(si));
         }
     }
@@ -4883,6 +4897,10 @@ impl super::GroupGeneratorApp {
         ui.add_space(6.0);
         let picked = models[self.tpl_add_pick].label().to_string();
         let mut add_now = false;
+        let mut add_flight = false;
+        let count = self.tpl_add_count.clamp(1, 16);
+        // Two or more aircraft can come in as one linked flight.
+        let flight_ok = count >= 2 && models[self.tpl_add_pick].is_air();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.add(
@@ -4892,20 +4910,57 @@ impl super::GroupGeneratorApp {
                     .prefix("× "),
             )
             .on_hover_text("How many of this model Add to Template puts in the formation");
+            let w = if flight_ok {
+                (ui.available_width() - 4.0) / 2.0
+            } else {
+                ui.available_width()
+            };
             add_now = ui
-                .add_sized(
-                    Vec2::new(ui.available_width(), 28.0),
-                    egui::Button::new("Add to Template"),
-                )
-                .on_hover_text(format!("Add {} × {picked}", self.tpl_add_count.max(1)))
+                .add_sized(Vec2::new(w, 28.0), egui::Button::new("Add to Template"))
+                .on_hover_text(format!("Add {count} × {picked}"))
                 .clicked();
+            if flight_ok {
+                add_flight = ui
+                    .add_sized(Vec2::new(w, 28.0), egui::Button::new("Add as flight"))
+                    .on_hover_text(format!(
+                        "Add {picked} as one linked flight: 1 lead + {} wingm{}. The lead stays selected for its orders.",
+                        count - 1,
+                        if count == 2 { "an" } else { "en" }
+                    ))
+                    .clicked();
+            }
         });
         if add_now {
             let unit = models[self.tpl_add_pick].clone();
-            for _ in 0..self.tpl_add_count.clamp(1, 16) {
+            for _ in 0..count {
                 self.template_add_model(unit.clone());
             }
         }
+        if add_flight {
+            let unit = models[self.tpl_add_pick].clone();
+            self.template_add_flight(unit, count);
+        }
+    }
+
+    /// Add `count` of one aircraft as a linked flight: the first is a new
+    /// Lead and the rest follow it, the same as setting Lead by hand and then
+    /// adding the wingmen. The lead is left selected.
+    pub(super) fn template_add_flight(&mut self, unit: CatalogUnit, count: u32) {
+        self.template_add_model(unit.clone());
+        let lead = self.tpl_seats.len() - 1;
+        self.tpl_seats[lead].role = FlightRole::Lead;
+        self.tpl_seats[lead].number_in_formation = 0;
+        apply_formation_numbers(&mut self.tpl_seats, lead, count.max(1));
+        for _ in 1..count {
+            self.template_add_model(unit.clone());
+        }
+        self.tpl_select = Some(TplSelect::Seat(lead));
+        let label = unit.label().to_string();
+        self.status = Status::Info(format!(
+            "Added a flight of {count} {label}: 1 lead + {} wingm{}.",
+            count - 1,
+            if count == 2 { "an" } else { "en" }
+        ));
     }
 
     /// Payload and Modifications rows of the seat `field_grid`. Returns the

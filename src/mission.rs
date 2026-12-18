@@ -14,9 +14,9 @@
 //! module describes the sky, writes the file, and reads it back.
 //!
 //! ## Public API
-//! * `MissionKind` / `MissionPackage` / `MissionWork` — three packages
+//! * `MissionKind` / `MissionPackage` / `MissionWork` — the type, and one package for all types
 //! * `CloudPreset` / `Precip` / `MissionScene` / `SeasonClimate`
-//! * `Briefing` — formatted text and `to_html`
+//! * `Briefing` — formatted text, `to_html`, and `insert` for a formatted paste
 //! * `fn sample_slice` — west-east Korea heights
 //! * `KOREA_HIGHEST_GROUND_M` — highest measured ground, for the altitude scale
 //! * `fn render_mission` / `fn stamp_briefing` / `fn uniquify_locale` / `fn describe`
@@ -289,11 +289,11 @@ pub enum StyleBit {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Style {
-    bold: bool,
-    italic: bool,
-    underline: bool,
-    mono: bool,
+pub(crate) struct Style {
+    pub(crate) bold: bool,
+    pub(crate) italic: bool,
+    pub(crate) underline: bool,
+    pub(crate) mono: bool,
 }
 
 impl Style {
@@ -315,8 +315,18 @@ impl Style {
         }
     }
 
-    fn any(self) -> bool {
+    pub(crate) fn any(self) -> bool {
         self.bold || self.italic || self.underline || self.mono
+    }
+
+    /// The styles both have.
+    pub(crate) fn shared(self, other: Style) -> Style {
+        Style {
+            bold: self.bold && other.bold,
+            italic: self.italic && other.italic,
+            underline: self.underline && other.underline,
+            mono: self.mono && other.mono,
+        }
     }
 }
 
@@ -372,6 +382,64 @@ impl Briefing {
             text: String::new(),
             marks: Vec::new(),
         }
+    }
+
+    /// Text with a style on each character. A line break carries none.
+    pub(crate) fn from_styled_chars(chars: &[(char, Style)]) -> Self {
+        let mut out = Self::empty();
+        for (ch, style) in chars {
+            let start = out.text.len();
+            out.text.push(*ch);
+            if style.any() && *ch != '\n' {
+                out.marks.push(Mark {
+                    start,
+                    end: out.text.len(),
+                    style: *style,
+                });
+            }
+        }
+        out.merge_marks();
+        out
+    }
+
+    pub fn has_style(&self) -> bool {
+        !self.marks.is_empty()
+    }
+
+    /// The byte range on its own, with its styles.
+    pub fn slice(&self, start: usize, end: usize) -> Self {
+        let marks = self
+            .marks
+            .iter()
+            .filter(|mark| mark.end > start && mark.start < end)
+            .map(|mark| Mark {
+                start: mark.start.max(start) - start,
+                end: mark.end.min(end) - start,
+                style: mark.style,
+            })
+            .collect();
+        Self {
+            text: self.text[start..end].to_string(),
+            marks,
+        }
+    }
+
+    /// Replace the byte range with `clip`, which keeps its own styles. Text
+    /// around it keeps its styles too.
+    pub fn insert(&mut self, start: usize, end: usize, clip: &Briefing) {
+        let tail = self.slice(end, self.text.len());
+        let mut out = self.slice(0, start);
+        for part in [clip, &tail] {
+            let at = out.text.len();
+            out.text.push_str(&part.text);
+            out.marks.extend(part.marks.iter().map(|mark| Mark {
+                start: mark.start + at,
+                end: mark.end + at,
+                style: mark.style,
+            }));
+        }
+        out.merge_marks();
+        *self = out;
     }
 
     /// Turn `bit` on for the byte range, or off when the whole range already has it.
@@ -913,10 +981,10 @@ pub struct MissionPackage {
     pub briefing: Briefing,
 }
 
-impl MissionPackage {
-    pub fn for_kind(kind: MissionKind) -> Self {
-        let mut package = Self {
-            title: String::new(),
+impl Default for MissionPackage {
+    fn default() -> Self {
+        Self {
+            title: "Korea".to_string(),
             hour: 8,
             minute: 0,
             clouds: CloudPreset::LIGHT,
@@ -931,15 +999,11 @@ impl MissionPackage {
             haze: 0.0,
             climate_custom: false,
             briefing: Briefing::default(),
-        };
-        package.title = match kind {
-            MissionKind::Single => "Korea".to_string(),
-            MissionKind::Coop => "Korea co-op".to_string(),
-            MissionKind::Deathmatch => "Korea deathmatch".to_string(),
-        };
-        package
+        }
     }
+}
 
+impl MissionPackage {
     pub fn clamp_weather(&mut self) {
         self.cloud_base_m = (self.cloud_base_m / 10.0).round() * 10.0;
         self.cloud_base_m = self.cloud_base_m.clamp(0.0, 8_000.0);
@@ -979,13 +1043,17 @@ impl MissionPackage {
     }
 }
 
-/// The three packages and which one is on screen.
+/// The mission on screen. The type is only a switch: the title, time,
+/// weather, date, and briefing are the same whichever type is chosen.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MissionWork {
     pub active: MissionKind,
-    pub packages: [MissionPackage; 3],
+    pub package: MissionPackage,
     /// Byte selection in the briefing, remembered so Bold can use it.
     pub sel: Option<(usize, usize)>,
+    /// What was last copied or cut in the briefing, with its styles. The
+    /// clipboard only gets the text.
+    pub copied: Option<Briefing>,
     /// Day, month, year for the briefing, the season, and the mission file.
     /// None follows the Map strip.
     pub date_override: Option<(u8, u8, u16)>,
@@ -1001,28 +1069,14 @@ impl Default for MissionWork {
     fn default() -> Self {
         Self {
             active: MissionKind::Single,
-            packages: [
-                MissionPackage::for_kind(MissionKind::Single),
-                MissionPackage::for_kind(MissionKind::Coop),
-                MissionPackage::for_kind(MissionKind::Deathmatch),
-            ],
+            package: MissionPackage::default(),
             sel: None,
+            copied: None,
             date_override: None,
             map_date: None,
             dragging_clouds: false,
             cloud_grab_m: 0.0,
         }
-    }
-}
-
-impl MissionWork {
-    pub fn package(&self) -> &MissionPackage {
-        &self.packages[self.active.index()]
-    }
-
-    pub fn package_mut(&mut self) -> &mut MissionPackage {
-        let index = self.active.index();
-        &mut self.packages[index]
     }
 }
 
@@ -2091,8 +2145,10 @@ pub fn load_utility_mission(text: &str, english: &LocaleTable) -> Result<LoadedM
     let date = fields.text("Date")?.to_string();
     let (day, month, year) = parse_file_date(&date)
         .ok_or_else(|| "The mission date is not one this utility writes.".to_string())?;
-    let mut package = MissionPackage::for_kind(kind);
-    package.title = title;
+    let mut package = MissionPackage {
+        title,
+        ..Default::default()
+    };
     package.hour = hour;
     package.minute = minute;
     package.clouds = clouds;
@@ -2525,8 +2581,10 @@ mod tests {
         assert_eq!(Precip::None.code(), 0);
         assert_eq!(Precip::Rain.code(), 1);
         assert_eq!(Precip::Snow.code(), 0);
-        let mut rain = MissionPackage::for_kind(MissionKind::Single);
-        rain.precip = Precip::Rain;
+        let mut rain = MissionPackage {
+            precip: Precip::Rain,
+            ..Default::default()
+        };
         rain.prec_level = 8;
         let text = render_mission(MissionKind::Single, &rain, &scene(), 0, 1, 2, "");
         assert!(text.contains("PrecType = 1;"), "{text}");
@@ -2538,7 +2596,7 @@ mod tests {
 
     #[test]
     fn mission_file_carries_korea_weather_and_the_group() {
-        let package = MissionPackage::for_kind(MissionKind::Coop);
+        let package = MissionPackage::default();
         let body = "Group\r\n{\r\n}\r\n";
         let text = render_mission(MissionKind::Coop, &package, &scene(), 0, 1, 2, body);
         assert!(text.starts_with("# Mission File Version = 1.0;\r\n"));
@@ -2568,7 +2626,7 @@ mod tests {
 
     #[test]
     fn description_is_html_and_does_not_clobber_group_labels() {
-        let package = MissionPackage::for_kind(MissionKind::Single);
+        let package = MissionPackage::default();
         let html = describe(&package, &scene());
         assert!(
             html.contains("<u>Date:</u> 8 June 1952<br><u>Weather:</u> Partly Cloudy at "),
@@ -2617,18 +2675,18 @@ mod tests {
     }
 
     #[test]
-    fn each_mission_type_keeps_its_own_package() {
-        let mut work = MissionWork::default();
-        work.package_mut().title = "Dawn".into();
-        work.active = MissionKind::Deathmatch;
-        work.package_mut().title = "Furball".into();
-        work.package_mut().clouds = CloudPreset::new(40);
-        work.active = MissionKind::Single;
-        assert_eq!(work.package().title, "Dawn");
-        assert_eq!(work.package().clouds, CloudPreset::LIGHT);
-        work.active = MissionKind::Deathmatch;
-        assert_eq!(work.package().title, "Furball");
-        assert_eq!(work.package().clouds.name(), "04_overcast_00");
+    fn an_inserted_clip_keeps_its_styles_and_its_neighbours() {
+        let mut briefing = Briefing::empty();
+        briefing.rebase("abcd");
+        briefing.toggle(0, 4, StyleBit::Underline);
+        let mut clip = Briefing::empty();
+        clip.rebase("X Y");
+        clip.toggle(0, 1, StyleBit::Bold);
+        briefing.insert(1, 3, &clip);
+        assert_eq!(briefing.text, "aX Yd");
+        assert_eq!(briefing.to_html(), "<u>a</u><b>X</b> Y<u>d</u>");
+        assert_eq!(briefing.slice(1, 4), clip);
+        assert!(!briefing.slice(2, 4).has_style());
     }
 
     #[test]
@@ -2647,7 +2705,7 @@ mod tests {
 
     #[test]
     fn a_custom_climate_does_not_follow_the_season() {
-        let mut package = MissionPackage::for_kind(MissionKind::Single);
+        let mut package = MissionPackage::default();
         let summer = scene();
         package.follow_season(summer);
         assert_eq!(package.wind_from_deg, 200);
@@ -2751,8 +2809,10 @@ mod tests {
 
     #[test]
     fn a_utility_mission_loads_its_package_and_another_author_is_refused() {
-        let mut package = MissionPackage::for_kind(MissionKind::Coop);
-        package.title = "Dawn".into();
+        let mut package = MissionPackage {
+            title: "Dawn".into(),
+            ..Default::default()
+        };
         package.hour = 9;
         package.minute = 15;
         package.briefing.rebase("Hold <the> line");
@@ -2813,8 +2873,10 @@ mod tests {
         assert!(chart.is_ascii());
         assert!(ndb_chart("Group\r\n{\r\n  Name = \"Block\";\r\n}\r\n").is_empty());
 
-        let mut package = MissionPackage::for_kind(MissionKind::Single);
-        package.title = "Dawn".into();
+        let mut package = MissionPackage {
+            title: "Dawn".into(),
+            ..Default::default()
+        };
         package.briefing.rebase("Hold the line");
         let html = with_ndb_chart(&describe(&package, &scene()), group);
         let mut tables = HashMap::new();
@@ -2867,8 +2929,10 @@ mod tests {
 
     #[test]
     fn the_balloon_report_is_not_part_of_the_editable_brief() {
-        let mut package = MissionPackage::for_kind(MissionKind::Single);
-        package.title = "Dawn".into();
+        let mut package = MissionPackage {
+            title: "Dawn".into(),
+            ..Default::default()
+        };
         package.haze = 0.8;
         package.briefing.rebase("Hold the line");
         let html = describe(&package, &scene());

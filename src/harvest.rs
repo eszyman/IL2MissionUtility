@@ -1107,6 +1107,7 @@ fn write_spawn(
                 list.children.push(entry);
             }
             e.children.push(list);
+            airstart::mark_rtb(e, planes);
         }
         if is_entity {
             wrote_entity = true;

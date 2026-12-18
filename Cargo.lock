@@ -1907,6 +1907,7 @@ dependencies = [
 name = "il2_mission_utility"
 version = "1.0.1"
 dependencies = [
+ "clipboard-win",
  "eframe",
  "egui",
  "enigo",

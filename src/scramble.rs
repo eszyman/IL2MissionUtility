@@ -1546,7 +1546,8 @@ impl Builder {
             p.set_property("DamageThreshold", "1");
             p.set_property("PayloadId", "0");
             p.set_property("ModMask", "1");
-            p.set_property("AiRTBDecision", "1");
+            // Land is ordered; left to itself it picks the nearest runway.
+            p.set_property("AiRTBDecision", "0");
             p.set_property("DeleteAfterDeath", "1");
             p.set_property("DeleteAfterLand", "1");
             p.set_property("Spotter", "-1");
@@ -2258,7 +2259,7 @@ mod tests {
         assert!(
             names(&root, &release.targets)
                 .iter()
-                .any(|n| n.starts_with("NATO Restore"))
+                .all(|n| n.starts_with("Plan 1 Return"))
         );
         let dprk = groups[1].find_by_name(ALERT_REQUEST).unwrap();
         assert_eq!(names(&root, &dprk.targets), vec!["Scramble DPRK Gate 1"]);
@@ -2323,8 +2324,66 @@ mod tests {
         assert!(
             names(&root, &release.targets)
                 .iter()
-                .any(|n| n == "NATO Restore 1")
+                .any(|n| n == "Plan 3 Return 1")
         );
+    }
+
+    #[test]
+    fn a_scramble_gives_back_only_its_own_credit() {
+        use crate::airtask::logic_sim::{Off, Sim};
+        for active in [1u32, 2, 3] {
+            let mut root = two_fields();
+            let options = crate::airtask::AirOptions {
+                launch_while_active: true,
+                nato_active: active,
+                dprk_active: 1,
+                ..Default::default()
+            };
+            let counts = request_counts(&root);
+            let mut next = root.max_index() + 1;
+            let plans: Vec<_> = (0..5)
+                .map(|k| {
+                    let mut plan = sortie(true);
+                    plan.start_min = Some(1 + k * 20);
+                    let (copy, _) = crate::duplicate::duplicate_template(&plan.root, &mut next);
+                    plan.root = copy;
+                    plan
+                })
+                .collect();
+            let air = crate::airtask::link_air_task_with(&plans, &options, counts).unwrap();
+            root.children.push(air);
+            link_activation(&mut root, &options);
+            let logic = root.find_by_name("Air Tasking Logic").unwrap().clone();
+            let groups = scramble_groups(&root);
+            let release = groups[0].find_by_name("Scramble alert release 1").unwrap();
+            for (off, newest) in [
+                (Off::Pause, false),
+                (Off::Pause, true),
+                (Off::Cancel, false),
+                (Off::Cancel, true),
+            ] {
+                let mut sim = Sim::new(&logic, off, newest);
+                sim.pulse(sim.id("Air Tasking Mission Begin"));
+                sim.run(300.0);
+                sim.pulse(sim.id("Scramble NATO Gate 1"));
+                sim.run(900.0);
+                let flew = sim.fired("Scramble NATO Start 1");
+                assert_eq!(flew, usize::from(active > 1), "cap {active}");
+                // Home, and the release comes twice.
+                for at in [905.0, 910.0] {
+                    for id in &release.targets {
+                        sim.pulse(*id);
+                    }
+                    sim.run(at);
+                }
+                // No sortie ever ends, so only `active` of them may be up.
+                sim.run(10_000.0);
+                let up = (1..=5)
+                    .filter(|k| sim.fired(&format!("Plan {k} Start")) > 0)
+                    .count();
+                assert_eq!(up, active as usize, "cap {active} {off:?} newest={newest}");
+            }
+        }
     }
 
     #[test]
