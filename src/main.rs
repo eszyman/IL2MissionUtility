@@ -11,6 +11,7 @@ mod aircraft;
 mod airfield;
 mod airstart;
 mod airtask;
+mod ao_inside;
 mod ast;
 mod bombers;
 mod bundled_airfields;

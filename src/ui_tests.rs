@@ -4153,9 +4153,19 @@ fn activation_shows_one_launch_chance_and_real_preference_odds() {
     assert!(h.has("Overall launch chance, percent"));
     assert!(!h.has("Skip a turn, percent") && !h.has("Launch chance, percent"));
     assert_eq!(overall_launch_pct(&h.app.air_options), 64);
-    // On a timer there is no draw: each mission has its own start instead.
-    assert!(!h.has("Preference") && !h.has("Draw chance"));
-    assert!(h.has("Start, minutes") && !h.has("First wait, minutes"));
+    // On the slot timeline: slots instead of a first wait; Preference picks
+    // between sorties that share a slot.
+    assert!(h.has("Preference") && !h.has("Draw chance"));
+    assert!(h.has("Launches per slot (0 = all)"));
+    assert!(h.has("Active at Once"));
+    h.app.air_options.one_at_a_time = true;
+    h.settle();
+    assert!(!h.has("Active at Once"));
+    assert!(h.has("One package in the air at a time, NATO and DPRK together."));
+    h.app.air_options.one_at_a_time = false;
+    h.settle();
+    assert!(h.has("Time slot, minutes") && !h.has("First wait, minutes"));
+    assert!(h.has("Drop on the timeline") && h.has("Rear"));
     // With a check zone every mark is one draw among all of them.
     h.app.air_options.trigger = crate::airtask::AirTrigger::Zone;
     h.settle();
@@ -4179,26 +4189,200 @@ fn activation_shows_one_launch_chance_and_real_preference_odds() {
 }
 
 #[test]
-fn two_missions_on_the_same_minute_launch_thirty_seconds_apart() {
-    let mut h = Harness::new("startstagger");
+fn update_swaps_a_missions_package_and_keeps_its_plan() {
+    let mut h = Harness::new("updatepkg");
     two_folder_caps(&mut h);
-    h.tab("Activation");
-    // New missions start a minute in.
-    assert!(h.app.map_missions.iter().all(|m| m.air_start_min == 1));
+    let folder = std::path::PathBuf::from(&h.app.library_folder);
+    let def = |id: &str| {
+        crate::airtask::builtin_library()
+            .iter()
+            .find(|d| d.id == id)
+            .unwrap()
+            .clone()
+    };
+    let f80 = crate::airtask::build_sortie(&def("f80_strike"), (150_000.0, 150_000.0)).unwrap();
+    let f80_path = folder.join("Folder F80.Group");
+    std::fs::write(&f80_path, serialize_group(&f80)).unwrap();
+    let il10 = crate::airtask::build_sortie(&def("il10_strike"), (150_000.0, 150_000.0)).unwrap();
+    let il10_path = folder.join("Folder IL10.Group");
+    std::fs::write(&il10_path, serialize_group(&il10)).unwrap();
+    h.app.map_missions[0].air_slots = vec![3];
+    h.app.map_missions[0].air_weight = 7;
+    let before = h.app.map_missions[0].clone();
+    h.tab("Air Support Library");
     h.app.air_selected = Some(0);
     h.settle();
-    assert!(h.has("First launch at 1:00."), "{:?}", h.labels());
-    h.app.air_selected = Some(1);
+    assert!(h.has("Update"));
+    // The other side's package is refused.
+    let root = load_group(&il10_path).unwrap();
+    assert!(!h.app.update_mission_from_package(0, &il10_path, root));
+    assert!(h.status().contains("other side"), "{}", h.status());
+    // The F-80 package takes over the CAP and keeps its place and plan.
+    let root = load_group(&f80_path).unwrap();
+    assert!(h.app.update_mission_from_package(0, &f80_path, root), "{}", h.status());
     h.settle();
-    let name = h.app.map_missions[0].name.clone();
-    let want = format!(
-        "First launch at 1:30, not 1:00: it waits 30 s after {name} so the game loads one flight at a time."
+    assert_eq!(h.app.map_missions.len(), 2);
+    let after = &h.app.map_missions[0];
+    assert_eq!(after.name, before.name);
+    assert_eq!(after.air_path.as_deref(), None, "a CAP built from a strike file keeps no file text");
+    assert!((after.target_x - before.target_x).abs() < 1.0 && (after.target_z - before.target_z).abs() < 1.0);
+    assert_eq!(after.air_slots, vec![3]);
+    assert_eq!(after.air_weight, 7);
+    assert_eq!(after.target_label, "Patrol");
+    let mut models = Vec::new();
+    after.root.for_each(&mut |e| {
+        if e.block_type == "Plane" {
+            models.push(e.property("Model").unwrap_or("").to_string());
+        }
+    });
+    assert!(models.iter().all(|m| m.contains("f80")), "{models:?}");
+}
+
+#[test]
+fn laid_out_launches_finish_before_the_match_ends_but_hand_placed_ones_may_not() {
+    let mut h = Harness::new("lateslots");
+    two_folder_caps(&mut h);
+    h.tab("Activation");
+    // A 60 minute CAP in a 3 h match: 85 % of it (51 min) must fit, so its
+    // last slot starts at 2 h (slot 12), not 2 h 50.
+    h.app.map_missions[0].cap_minutes = 60;
+    assert_eq!(map::last_slot(&h.app.air_options, &h.app.map_missions[0]), 12);
+    // Placed by hand it may still go to the very end.
+    h.app.map_missions[0].air_slots = vec![17];
+    assert_eq!(map::sortie_slots(&h.app.air_options, &h.app.map_missions[0]), vec![17]);
+    h.app.map_missions[0].air_runs = 3;
+    h.app.map_missions[0].air_slots.clear();
+    h.app.air_selected = Some(0);
+    h.settle();
+    h.click("Rear");
+    assert_eq!(h.app.map_missions[0].air_slots, vec![10, 11, 12]);
+    // Dragging a slot's column moves every launch in it, and its count.
+    h.app.map_missions[0].air_runs = 1;
+    h.app.map_missions[0].air_slots = vec![0];
+    h.app.map_missions[1].air_slots = vec![0];
+    h.app.air_options.set_launches_in_slot(0, 1);
+    h.app.move_slot_column(0, 4);
+    assert_eq!(h.app.map_missions[0].air_slots, vec![4]);
+    // A column can go to the last slot too.
+    h.app.move_slot_column(4, 17);
+    assert_eq!(h.app.map_missions[1].air_slots, vec![17]);
+    h.app.move_slot_column(17, 4);
+    assert_eq!(h.app.map_missions[1].air_slots, vec![4]);
+    assert_eq!(h.app.air_options.launches_in_slot(4), 1);
+    assert_eq!(h.app.air_options.launches_in_slot(0), 0);
+}
+
+#[test]
+fn a_slot_that_draws_one_takes_one_place() {
+    let mut h = Harness::new("slotplaces");
+    two_folder_caps(&mut h);
+    for m in h.app.map_missions.iter_mut() {
+        m.eastern = false;
+        m.air_slots = vec![0];
+    }
+    h.app.air_options.nato_active = 1;
+    let occupancy = |h: &Harness| {
+        let options = &h.app.air_options;
+        let flights = flight_estimates(&h.app.map_missions);
+        let schedules = timer_schedules(options, &h.app.map_missions, &flights);
+        let draws = slot_draws(options, &h.app.map_missions);
+        slot_occupancy(
+            options,
+            &h.app.map_missions,
+            &flights,
+            &schedules,
+            &draws,
+            airtask::slot_len_secs(options),
+        )
+    };
+    // Both launch from slot 0 with room for one: the second misses.
+    let (misses, flown) = occupancy(&h);
+    assert_eq!(misses.len(), 1);
+    assert_eq!(flown.len(), 1);
+    // The slot draws one of them: one place taken, nobody misses.
+    h.app.air_options.set_launches_in_slot(0, 1);
+    let (misses, flown) = occupancy(&h);
+    assert!(misses.is_empty(), "{misses:?}");
+    assert_eq!(flown.len(), 1);
+    // A package left out of the mission takes no place at all.
+    h.app.air_options.set_launches_in_slot(0, 0);
+    h.app.map_missions[0].air_enabled = false;
+    let (misses, _) = occupancy(&h);
+    assert!(misses.is_empty(), "{misses:?}");
+}
+
+#[test]
+fn a_shared_slot_picks_by_preference() {
+    assert!((drawn_chance(&[2.0, 8.0], 0, 1) - 0.2).abs() < 1e-9);
+    assert!((drawn_chance(&[2.0, 8.0], 1, 1) - 0.8).abs() < 1e-9);
+    assert!((drawn_chance(&[2.0, 8.0], 0, 2) - 1.0).abs() < 1e-9);
+    assert!((drawn_chance(&[1.0, 1.0, 1.0], 2, 2) - 2.0 / 3.0).abs() < 1e-9);
+    let mut h = Harness::new("slotdraw");
+    two_folder_caps(&mut h);
+    h.tab("Activation");
+    for m in h.app.map_missions.iter_mut() {
+        m.eastern = false;
+    }
+    h.app.map_missions[0].air_weight = 2;
+    h.app.map_missions[1].air_weight = 8;
+    h.app.air_selected = Some(0);
+    h.settle();
+    // Both launch until the slot is told to launch one.
+    assert!(h.labels().iter().any(|l| l.contains("every launch there flies")), "{:?}", h.labels());
+    h.app.air_options.set_launches_in_slot(0, 1);
+    h.settle();
+    let draws = slot_draws(&h.app.air_options, &h.app.map_missions);
+    assert_eq!(draws.len(), 1);
+    let chances: Vec<f64> = draws[0].members.iter().map(|m| m.2).collect();
+    assert!((chances[0] - 0.2).abs() < 1e-9 && (chances[1] - 0.8).abs() < 1e-9);
+    assert!(
+        h.labels().iter().any(|l| l.starts_with("Chance to be picked in its shared slots: 1 min 20%")),
+        "{:?}",
+        h.labels()
     );
-    assert!(h.has(&want), "{want} missing from {:?}", h.labels());
-    // Moving it to minute 3 clears the wait.
-    h.app.map_missions[1].air_start_min = 3;
+}
+
+#[test]
+fn sorties_drop_onto_time_slots_and_share_a_slot_thirty_seconds_apart() {
+    let mut h = Harness::new("timeslots");
+    two_folder_caps(&mut h);
+    h.tab("Activation");
+    // 3 hours in 10 minute slots.
+    assert_eq!(crate::airtask::slot_count(&h.app.air_options), 18);
+    assert!(h.has("18 time slots. A sortie in a slot launches at its start."));
+    // Both new sorties sit in the first slot: one at 1:00, the next 30 s on.
+    h.app.air_selected = Some(0);
     h.settle();
-    assert!(h.has("First launch at 3:00."), "{:?}", h.labels());
+    assert!(
+        h.has("Launches at 1 min. Generate builds 1 flight on this path."),
+        "{:?}",
+        h.labels()
+    );
+    let flights = flight_estimates(&h.app.map_missions);
+    let marks = timer_schedules(&h.app.air_options, &h.app.map_missions, &flights);
+    assert_eq!(marks, vec![vec![60.0], vec![90.0]]);
+    // Three launches dropped at the rear, then evenly. The CAP's shift
+    // (85 % of it) must fit before the match ends, so the last slot is 16.
+    h.app.map_missions[0].air_runs = 3;
+    h.app.map_missions[0].air_slots.clear();
+    h.settle();
+    assert_eq!(map::last_slot(&h.app.air_options, &h.app.map_missions[0]), 16);
+    h.click("Rear");
+    assert_eq!(h.app.map_missions[0].air_slots, vec![14, 15, 16]);
+    h.click("Even");
+    h.settle();
+    assert_eq!(h.app.map_missions[0].air_slots, vec![0, 8, 16]);
+    assert!(
+        h.has("Launches at 1 min, 1 h 20, 2 h 40. Generate builds 3 flights on this path."),
+        "{:?}",
+        h.labels()
+    );
+    // A block moved by hand keeps its slot.
+    h.app.map_missions[0].air_slots = vec![0, 4, 16];
+    h.settle();
+    let flights = flight_estimates(&h.app.map_missions);
+    let marks = timer_schedules(&h.app.air_options, &h.app.map_missions, &flights);
+    assert_eq!(marks[0], vec![60.0, 2_400.0, 9_600.0]);
 }
 
 #[test]
@@ -5121,6 +5305,7 @@ fn timeline_mission(
         air_runs: runs,
         air_spread: crate::airtask::AirSpread::Even,
         air_start_min: crate::airtask::DEFAULT_START_MIN,
+        air_slots: Vec::new(),
         air_enabled: true,
         air_path: None,
         hidden: false,
@@ -6259,7 +6444,9 @@ fn forces_cards_set_recce_and_choke_points() {
     assert!(built.text.contains("PlaneCoalitions = [2];"), "NATO spots the DPRK group");
     assert!(!built.text.contains("19000000"), "no placeholder text ids left");
     let eng = built.tables.get("eng").expect("english");
-    assert!(eng.contains_text("Recon: RecceCP spotted. It is marked on your map."));
+    assert!(eng.contains_text("Recon: Traffic Jam spotted. It is marked on your map."));
+    assert!(eng.contains_text("Traffic Jam"), "the map tag is the short category");
+    assert!(!eng.contains_text("RecceCP (DPRK)"), "no long card name on the map");
 
     // Load the base map back: the flags and the layout stay.
     let file = h.out("Recce_BaseMap.Group");
@@ -6752,4 +6939,124 @@ fn settings_keep_random_flight_names() {
         "{:?}",
         h.labels()
     );
+}
+
+#[test]
+fn a_strike_flies_the_altitude_set_on_the_library_page() {
+    let heights = |root: &crate::ast::Il2Entity, kind: &str| {
+        let mut out = Vec::new();
+        root.for_each(&mut |e| {
+            if e.block_type == kind {
+                out.push(e.property("YPos").unwrap().parse::<f64>().unwrap());
+            }
+        });
+        out
+    };
+    let mut h = Harness::new("strikealt");
+    h.app.terrain_apply = false;
+    h.app.front_aabb =
+        crate::mapclip::WorldAabb::from_corners(100_000.0, 100_000.0, 200_000.0, 200_000.0);
+    h.tab("Air Support Library");
+    h.app.stage_library_package(1);
+    {
+        let draft = h.app.air_draft.as_mut().expect("draft");
+        draft.kind = Some(map::PackageKind::Strike);
+        draft.as_objective = false;
+    }
+    h.settle();
+    // The strike page has its own altitude, on the package's own height.
+    assert!(h.has("Altitude"), "{:?}", h.labels());
+    {
+        let draft = h.app.air_draft.as_mut().unwrap();
+        assert_eq!(draft.strike_altitude_m, 0, "untouched keeps the package height");
+        draft.strike_altitude_m = 2500;
+        draft.target = Some(map::StrikeObjective {
+            label: "Tanks".into(),
+            class: crate::template::StrikeTargetClass::Tanks,
+            x: 150_000.0,
+            z: 150_000.0,
+            may_not_spawn: false,
+        });
+    }
+    assert!(h.app.commit_air_package(), "{}", h.status());
+    let root = &h.app.map_missions[0].root;
+    assert!(heights(root, "Plane").iter().all(|y| (y - 2500.0).abs() < 1.0), "{:?}", heights(root, "Plane"));
+    assert!(heights(root, "MCU_Waypoint").iter().all(|y| (y - 2500.0).abs() < 1.0));
+    assert_eq!(map::strike_altitude(root), 2500);
+    // The home proximity reaches the flight at its new height.
+    let check_prox = |root: &crate::ast::Il2Entity, height: f64| {
+        let mut seen = 0;
+        root.for_each(&mut |e| {
+            if e.block_type == "MCU_Proximity" && e.name().is_some_and(|n| n.starts_with("WP 2 Prox")) {
+                seen += 1;
+                let y: f64 = e.property("YPos").unwrap().parse().unwrap();
+                let d: f64 = e.property("Distance").unwrap().parse().unwrap();
+                assert!((y - height).abs() < 1.0, "{y}");
+                assert!(d >= height && d < height + 2_000.0, "{d} for {height}");
+            }
+        });
+        assert!(seen > 0);
+    };
+    check_prox(root, 2500.0);
+    // Lowered on the sortie afterwards, the reach comes down with it.
+    let root = &mut h.app.map_missions[0].root;
+    assert!(crate::template::set_strike_altitude(root, 800.0));
+    assert_eq!(map::strike_altitude(root), 800);
+    check_prox(root, 800.0);
+    // Nothing goes below the floor.
+    crate::template::set_strike_altitude(root, 10.0);
+    assert_eq!(
+        map::strike_altitude(root) as f64,
+        crate::template::STRIKE_MIN_ALTITUDE_M
+    );
+    // Edit opens on the sortie's height and keeps it.
+    h.app.edit_placed_mission(0);
+    h.settle();
+    assert!(h.app.commit_air_package(), "{}", h.status());
+    assert_eq!(
+        map::strike_altitude(&h.app.map_missions[0].root) as f64,
+        crate::template::STRIKE_MIN_ALTITUDE_M
+    );
+}
+
+#[test]
+fn a_raised_strike_keeps_its_escort_spacing_and_stays_under_the_ceiling() {
+    let def = crate::airtask::builtin_library()
+        .iter()
+        .find(|d| d.id == "il10_strike")
+        .unwrap()
+        .clone();
+    let mut root = crate::airtask::build_sortie(&def, (150_000.0, 150_000.0)).unwrap();
+    // A second flight 1000 m above the first (an escort).
+    let mut first = true;
+    let mut lead = 0.0;
+    root.for_each_mut(&mut |e| {
+        if e.block_type == "Plane" {
+            let y: f64 = e.property("YPos").unwrap().parse().unwrap();
+            if first {
+                lead = y;
+                first = false;
+            } else {
+                e.set_property("YPos", format!("{:.3}", y + 1000.0));
+            }
+        }
+    });
+    assert!(crate::template::set_strike_altitude(&mut root, lead + 500.0));
+    let mut ys = Vec::new();
+    root.for_each(&mut |e| {
+        if e.block_type == "Plane" {
+            ys.push(e.property("YPos").unwrap().parse::<f64>().unwrap());
+        }
+    });
+    assert!((ys[0] - (lead + 500.0)).abs() < 1.0);
+    assert!(ys[1..].iter().all(|y| (y - (lead + 1500.0)).abs() < 1.0), "{ys:?}");
+    // Far above what an IL-10 reaches: each aircraft stops at its ceiling.
+    crate::template::set_strike_altitude(&mut root, 20_000.0);
+    root.for_each(&mut |e| {
+        if e.block_type == "Plane" {
+            let y: f64 = e.property("YPos").unwrap().parse().unwrap();
+            let ceiling = crate::model_spec::ceiling_m(e.property("Script").unwrap().trim_matches('"'));
+            assert!(y <= f64::from(ceiling) + 0.5, "{y} over {ceiling}");
+        }
+    });
 }

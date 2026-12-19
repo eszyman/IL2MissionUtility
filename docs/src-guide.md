@@ -548,6 +548,22 @@ by `##` heading (`section_for`), and opens a decorated native viewport
 Language / Import / Troubleshooting. Does not touch the AST.
 **All modes.**
 
+### `ao_inside.rs` — logic kept inside the AO (2026-12-18)
+The game frames its map from what the mission places, and saved missions had
+logic far outside the AO (Army Generator `Recon Randomizer` at 40000, 40000;
+Automatic Fighters `NodeGates` up to 200 km north; objective counters on a
+strike's home), so the map did not open centred on the AO.
+`pull_logic_inside` runs at the end of `build_base_map` (unless the AO is the
+whole map) and moves only MCUs whose position does nothing in game
+(`POSITION_FREE`: timers, counters, activate / deactivate / delete, mission
+begin / end, objectives, subtitles, proximity, force complete, formation,
+behaviour, date/time, modifier) to `LOGIC_MARGIN_M` (1 km) inside the AO
+(`inset` never takes more than a quarter of the AO). A group's outside logic
+moves as one block per side it is off, so its editor layout is kept.
+**Never moved (Erik):** units, aircraft, entities, waypoints, check zones,
+attack areas, spawners, effects, icons, Warden marks (Bullseye rings are drawn
+in full).
+
 ### `warden.rs` — Warden Bullseye / Home Plate icons
 Four drawn marks that Warden reads: a Bullseye and a Home Plate per side, each
 made of linked `MCU_Icon`s (`IconId` 0) with `Coalitions` of its own side only
@@ -718,7 +734,7 @@ for both sides and deactivates the units and their Activate/Spawner MCUs
 Mission Begin in the copy, else MCUs outside it that pulse into it, i.e. the
 randomizer win), else its own Mission Begin. `strip_recce` removes `Recce` and
 the legacy `Recc` groups plus orphan counters/timers and OnEvents into them.
-`apply_recce` (per `recon::army_copy_paths`), `has_recce`; icon/subtitle text
+`apply_recce` (per `recon::army_copy_paths`), `has_recce`, `short_label` (each copy's map/subtitle tag: Traffic Jam for a choke point, else the most common unit category by `model_spec::class_for`; the X's corners are fixed at 45° so it is upright); icon/subtitle text
 uses placeholder ids (`RecceText`, `LC_PLACEHOLDER`) that `assign_text` swaps
 for real ids after the objectives in `build_base_map`. **Map mode (Forces
 cards), base map load.**

@@ -154,6 +154,11 @@ pub struct ScrambleConfig {
 }
 
 impl ScrambleConfig {
+    /// How long a scramble keeps its launch slot before it hands it back.
+    pub fn hold_secs(&self) -> f64 {
+        f64::from(self.patrol_min.clamp(2, 60)) * 60.0 + RELEASE_SLACK_S
+    }
+
     pub fn new(nato: bool) -> Self {
         let types = if nato {
             [("f86a5", 3), ("f80c10", 2)]
@@ -856,7 +861,8 @@ pub fn link_activation(root: &mut Il2Entity, options: &crate::airtask::AirOption
         let proxies = crate::airtask::scramble_proxies(root, nato);
         let side: Vec<&Field> = fields.iter().filter(|f| f.nato == nato).collect();
         for (field, proxy) in side.iter().zip(proxies.iter()) {
-            let (req, gate, start, launch) = (field.request, proxy.gate, proxy.start, field.launch);
+            let (req, gate, start, launch) =
+                (field.request, proxy.entry, proxy.start, field.launch);
             root.for_each_mut(&mut |e| {
                 if e.index == Some(req) {
                     e.set_targets(vec![gate]);
@@ -874,6 +880,23 @@ pub fn link_activation(root: &mut Il2Entity, options: &crate::airtask::AirOption
                 }
             });
         }
+    }
+    // Air Tasking keeps scrambles away from its marks for as long as the
+    // longest scramble holds its slot.
+    let release_ids: Vec<i32> = fields
+        .iter()
+        .flat_map(|f| f.releases.iter().copied())
+        .collect();
+    let mut hold_s: f64 = 0.0;
+    root.for_each(&mut |e| {
+        if e.index.is_some_and(|id| release_ids.contains(&id))
+            && let Some(t) = e.property("Time").and_then(|t| t.parse::<f64>().ok())
+        {
+            hold_s = hold_s.max(t);
+        }
+    });
+    if hold_s > 0.0 {
+        crate::airtask::retime_scramble_quiet(root, hold_s);
     }
     notes
 }
@@ -2278,6 +2301,7 @@ mod tests {
             runs: 1,
             spread: crate::airtask::AirSpread::Even,
             start_min: None,
+            slots: Vec::new(),
         }
     }
 
@@ -2319,13 +2343,139 @@ mod tests {
         assert!(entry.iter().any(|n| n == "NATO Credit 1"), "{entry:?}");
         let groups = scramble_groups(&root);
         let request = groups[0].find_by_name(ALERT_REQUEST).unwrap();
-        assert_eq!(request.targets, vec![gate.index.unwrap()]);
+        let ask = logic.find_by_name("Scramble NATO Ask 1").unwrap();
+        assert_eq!(request.targets, vec![ask.index.unwrap()]);
         let release = groups[0].find_by_name("Scramble alert release 2").unwrap();
         assert!(
             names(&root, &release.targets)
                 .iter()
                 .any(|n| n == "Plan 3 Return 1")
         );
+    }
+
+    /// Air Tasking with the two fields' scrambles and `plans` NATO sorties
+    /// starting at the given minutes; returns the linked root.
+    fn linked(options: &crate::airtask::AirOptions, starts: &[u32]) -> Il2Entity {
+        let mut root = two_fields();
+        let counts = request_counts(&root);
+        let mut next = root.max_index() + 1;
+        let plans: Vec<_> = starts
+            .iter()
+            .map(|&m| {
+                let mut plan = sortie(true);
+                plan.start_min = Some(m);
+                let (copy, _) = crate::duplicate::duplicate_template(&plan.root, &mut next);
+                plan.root = copy;
+                plan
+            })
+            .collect();
+        let air = crate::airtask::link_air_task_with(&plans, options, counts).unwrap();
+        root.children.push(air);
+        link_activation(&mut root, options);
+        assert!(dangling(&root).is_empty(), "{:?}", dangling(&root));
+        root
+    }
+
+    #[test]
+    fn scrambles_only_fly_between_timed_launches() {
+        use crate::airtask::logic_sim::{Off, Sim};
+        for while_active in [false, true] {
+            let options = crate::airtask::AirOptions {
+                launch_while_active: while_active,
+                nato_active: 2,
+                dprk_active: 2,
+                ..Default::default()
+            };
+            // One NATO sortie on the dot at 21:00. A scramble holds its
+            // slot 900 s, so scrambles close at 1260 - 900 - 30 = 330 s.
+            let root = linked(&options, &[21]);
+            let logic = root.find_by_name("Air Tasking Logic").unwrap().clone();
+            let quiet = logic.find_by_name("Scramble Quiet 1").unwrap();
+            assert_eq!(quiet.property("Time"), Some("330.0"));
+            let free = logic
+                .find_by_name("Scramble Free 1")
+                .unwrap()
+                .index
+                .unwrap();
+            let mut end_targets = Vec::new();
+            root.for_each(&mut |e| {
+                if e.targets.contains(&free) {
+                    end_targets = e.targets.clone();
+                }
+            });
+            assert!(!end_targets.is_empty(), "the sortie's end frees scrambles");
+            for off in [Off::Pause, Off::Cancel] {
+                // Early: nothing due for a while, the scramble flies.
+                let mut sim = Sim::new(&logic, off, false);
+                sim.pulse(sim.id("Air Tasking Mission Begin"));
+                sim.run(100.0);
+                sim.pulse(sim.id("Scramble DPRK Ask 1"));
+                sim.run(200.0);
+                assert_eq!(
+                    sim.fired("Scramble DPRK Start 1"),
+                    1,
+                    "{while_active} {off:?}"
+                );
+
+                // Inside the quiet spell before the mark: held back, and the
+                // sortie still launches on time.
+                let mut sim = Sim::new(&logic, off, false);
+                sim.pulse(sim.id("Air Tasking Mission Begin"));
+                sim.run(340.0);
+                sim.pulse(sim.id("Scramble DPRK Ask 1"));
+                sim.run(1_300.0);
+                assert_eq!(sim.fired("Scramble DPRK Start 1"), 0);
+                assert_eq!(sim.fired("Plan 1 Start"), 1);
+                // The sortie is out: still held after the quiet spell ends.
+                sim.pulse(sim.id("Scramble DPRK Ask 1"));
+                sim.run(1_350.0);
+                assert_eq!(sim.fired("Scramble DPRK Start 1"), 0);
+                // Its end (everything the sortie's end timer pulses in the
+                // logic) frees the field.
+                for id in &end_targets {
+                    sim.pulse(*id);
+                }
+                sim.run(1_360.0);
+                sim.pulse(sim.id("Scramble DPRK Ask 1"));
+                sim.run(1_370.0);
+                assert_eq!(
+                    sim.fired("Scramble DPRK Start 1"),
+                    1,
+                    "{while_active} {off:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_dot_launches_only_its_slots() {
+        use crate::airtask::logic_sim::{Off, Sim};
+        for (slots, want) in [(0u32, 3usize), (1, 1), (2, 2), (3, 3)] {
+            let options = crate::airtask::AirOptions {
+                launch_while_active: true,
+                nato_active: 3,
+                dprk_active: 1,
+                dot_slots: slots,
+                ..Default::default()
+            };
+            let root = linked(&options, &[1, 1, 1]);
+            let logic = root.find_by_name("Air Tasking Logic").unwrap().clone();
+            let mut sim = Sim::new(&logic, Off::Pause, false);
+            sim.pulse(sim.id("Air Tasking Mission Begin"));
+            sim.run(1_000.0);
+            let started: Vec<f64> = (1..=3)
+                .filter_map(|k| {
+                    let id = sim.id(&format!("Plan {k} Start"));
+                    sim.log.iter().find(|(_, i)| *i == id).map(|(t, _)| *t)
+                })
+                .collect();
+            assert_eq!(started.len(), want, "slots {slots}");
+            let mut sorted = started.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            for pair in sorted.windows(2) {
+                assert!(pair[1] - pair[0] >= 29.0, "slots {slots}: {sorted:?}");
+            }
+        }
     }
 
     #[test]

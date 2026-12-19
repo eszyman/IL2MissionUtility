@@ -20,14 +20,19 @@
 //!   are cleared after 60 s, and after 120 s the X is drawn for both sides
 //!   and the whole group is deactivated: its units, the MCUs that would
 //!   activate or spawn them again, and the spotting logic.
+//! * **Short tags.** Map tags and subtitles name the copy by what most of
+//!   its units are ([`short_label`]: Armor, Artillery, Supply, Train,
+//!   Traffic Jam for a choke point, …), not by the long card name. The X
+//!   is always drawn upright (two diagonals), whatever the box's turn.
 //!
 //! Icon text is written with placeholder ids from [`RecceText`]; the base
 //! map calls [`assign_text`] once the real localization ids are known.
 //!
 //! ## Public API
-//! * `RECCE_GROUP`, `DESTROYED_PCT`, `RecceText`, `RecceCopy`
+//! * `RECCE_GROUP`, `DESTROYED_PCT`, `RecceText`
 //! * `has_recce` (also true for the old `Recc` groups), `strip_recce`
 //! * `apply_recce` — strip and add on every copy of a loaded army
+//! * `short_label` — the tag a copy gets (most common unit category)
 //! * `assign_text` — placeholder ids → localization ids
 //!
 //! ## Used by
@@ -81,11 +86,6 @@ impl RecceText {
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
-}
-
-/// One copy to mark. `label` names it in the icon and subtitle text.
-pub struct RecceCopy<'a> {
-    pub label: &'a str,
 }
 
 /// True when the copy carries a recce subgroup (ours or the old `Recc`).
@@ -195,16 +195,10 @@ fn drop_events_to(e: &mut Il2Entity, removed: &HashSet<i32>) {
 }
 
 /// Strip old recce logic from every copy and, when `on`, add a fresh
-/// `Recce` group to each. `copies` is parallel to
-/// `recon::army_copy_paths(root)`; a copy without units is left alone.
+/// `Recce` group to each (over `recon::army_copy_paths(root)`); a copy
+/// without units is left alone. Each copy is tagged with [`short_label`].
 /// Returns how many copies were marked.
-pub fn apply_recce(
-    root: &mut Il2Entity,
-    eastern: bool,
-    on: bool,
-    copies: &[RecceCopy<'_>],
-    text: &mut RecceText,
-) -> usize {
+pub fn apply_recce(root: &mut Il2Entity, eastern: bool, on: bool, text: &mut RecceText) -> usize {
     let paths = crate::recon::army_copy_paths(root);
     for path in &paths {
         strip_recce(crate::recon::entity_at_mut(root, path));
@@ -214,12 +208,12 @@ pub fn apply_recce(
     }
     let mut next_id = root.max_index() + 1;
     let mut marked = 0usize;
-    for (i, path) in paths.iter().enumerate() {
-        let label = copies.get(i).map_or("Ground group", |c| c.label);
+    for path in &paths {
         let copy = crate::recon::entity_at(root, path);
         let Some(plan) = Plan::read(copy) else {
             continue;
         };
+        let label = short_label(copy);
         let starters = find_starters(root, path);
         let first_id = next_id;
         let group = build_group(&plan, eastern, label, starters.is_empty(), &mut next_id, text);
@@ -241,6 +235,95 @@ pub fn apply_recce(
         marked += 1;
     }
     marked
+}
+
+/// Unit category used for the short tag, in tie-break order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Category {
+    Armor,
+    Artillery,
+    AntiAir,
+    Supply,
+    Infantry,
+    Train,
+    Ships,
+    Radar,
+}
+
+impl Category {
+    const ALL: [Self; 8] = [
+        Self::Armor,
+        Self::Artillery,
+        Self::AntiAir,
+        Self::Supply,
+        Self::Infantry,
+        Self::Train,
+        Self::Ships,
+        Self::Radar,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Armor => "Armor",
+            Self::Artillery => "Artillery",
+            Self::AntiAir => "Anti-air",
+            Self::Supply => "Supply",
+            Self::Infantry => "Infantry",
+            Self::Train => "Train",
+            Self::Ships => "Ships",
+            Self::Radar => "Radar",
+        }
+    }
+
+    /// One unit (a Vehicle, Ship or Train block) by its script.
+    fn of_unit(block_type: &str, script: Option<&str>) -> Option<Self> {
+        use crate::model_spec::ModelClass as C;
+        match block_type {
+            "Ship" => return Some(Self::Ships),
+            "Train" => return Some(Self::Train),
+            "Vehicle" => {}
+            _ => return None,
+        }
+        let script = script.filter(|s| !s.is_empty())?;
+        if crate::weapon_range::is_infantry_script(script) {
+            return Some(Self::Infantry);
+        }
+        Some(match crate::model_spec::class_for(script) {
+            C::Armor | C::TankDestroyer | C::Spg => Self::Armor,
+            C::Artillery | C::Mortar | C::RocketArtillery => Self::Artillery,
+            C::LightAaa | C::LightFlak | C::HeavyFlak => Self::AntiAir,
+            C::Truck | C::Jeep | C::Tractor => Self::Supply,
+            C::Infantry | C::MachineGun => Self::Infantry,
+            C::Locomotive => Self::Train,
+            C::CargoShip | C::Destroyer | C::TorpedoBoat | C::LandingCraft | C::Gunboat | C::SmallBoat => {
+                Self::Ships
+            }
+            C::Radar => Self::Radar,
+            _ => return None,
+        })
+    }
+}
+
+/// Short map tag for one army copy: "Traffic Jam" for a choke point, else
+/// the category most of its units belong to (ties go to the earlier of
+/// Armor, Artillery, Anti-air, Supply, Infantry, Train, Ships, Radar). A
+/// copy whose units are all unknown falls back to the group's class.
+pub fn short_label(copy: &Il2Entity) -> &'static str {
+    if crate::chokepoint::is_choke_point(copy) {
+        return "Traffic Jam";
+    }
+    let mut counts = [0usize; Category::ALL.len()];
+    walk_outside_overlays(copy, &mut |e| {
+        if let Some(c) = Category::of_unit(&e.block_type, e.property("Script")) {
+            counts[Category::ALL.iter().position(|k| *k == c).unwrap_or(0)] += 1;
+        }
+    });
+    let best = counts.iter().copied().max().unwrap_or(0);
+    if best == 0 {
+        return crate::weapon_range::classify_army_unit(copy).label();
+    }
+    let i = counts.iter().position(|&n| n == best).unwrap_or(0);
+    Category::ALL[i].label()
 }
 
 /// What the recce logic needs from one copy.
@@ -504,10 +587,13 @@ fn build_group(
             (center.0 + r * a.cos(), center.1 + r * a.sin())
         })
         .collect();
+    // The X is never turned with the box: IL-2's X axis is north and Z
+    // east, so corners at 45°, 135°, 225° and 315° give two diagonals
+    // that read as an upright "X" on the map.
     let cross_r = radius * 0.72;
     let cross: Vec<(f64, f64)> = (0..4)
         .map(|k| {
-            let a = phase + std::f64::consts::FRAC_PI_4 + f64::from(k) * std::f64::consts::FRAC_PI_2;
+            let a = std::f64::consts::FRAC_PI_4 + f64::from(k) * std::f64::consts::FRAC_PI_2;
             (center.0 + cross_r * a.cos(), center.1 + cross_r * a.sin())
         })
         .collect();
@@ -625,7 +711,7 @@ fn build_group(
         y,
         &owner_style,
         text,
-        &format!("{label} ({owner_side})"),
+        label,
         "Friendly forces. The enemy sees this box only after its reconnaissance finds them.",
     );
     push_ring(
@@ -635,14 +721,14 @@ fn build_group(
         y,
         &recon_style,
         text,
-        &format!("{label} ({owner_side}), reported"),
+        label,
         "Enemy forces reported here by reconnaissance. Find and destroy them.",
     );
     // X: two lines, each two icons.
     for (line, (a, b)) in [(0usize, 2usize), (1, 3)].into_iter().enumerate() {
         let (ia, ib) = (cross_icons[line * 2], cross_icons[line * 2 + 1]);
         let name = if line == 0 {
-            text.push(format!("{label} destroyed"))
+            text.push(label)
         } else {
             text.push("")
         };
@@ -864,7 +950,7 @@ mod tests {
     fn recce_boxes_split_by_coalition_and_destroyed_removes_the_group() {
         let mut root = trucks();
         let mut text = RecceText::default();
-        let n = apply_recce(&mut root, true, true, &[RecceCopy { label: "Truck line" }], &mut text);
+        let n = apply_recce(&mut root, true, true, &mut text);
         assert_eq!(n, 1);
         let g = find(&root, RECCE_GROUP);
         let icons: Vec<&Il2Entity> = g.children.iter().filter(|c| c.block_type == "MCU_Icon").collect();
@@ -928,7 +1014,7 @@ mod tests {
         // BM13 came out of a pack: its Mission Begins were silenced.
         let mut root = bm13();
         let mut text = RecceText::default();
-        apply_recce(&mut root, true, true, &[RecceCopy { label: "BM-13" }], &mut text);
+        apply_recce(&mut root, true, true, &mut text);
         let g = find(&root, RECCE_GROUP);
         let mb = find(g, "Recce Mission Begin");
         assert_eq!(mb.targets, vec![find(g, "Recce Arm").index.unwrap()]);
@@ -963,8 +1049,8 @@ mod tests {
     fn turning_recce_off_leaves_no_recce_logic() {
         let mut root = trucks();
         let mut text = RecceText::default();
-        apply_recce(&mut root, true, true, &[RecceCopy { label: "x" }], &mut text);
-        apply_recce(&mut root, true, false, &[], &mut text);
+        apply_recce(&mut root, true, true, &mut text);
+        apply_recce(&mut root, true, false, &mut text);
         assert!(!has_recce(&root));
         let mut events = 0;
         root.for_each(&mut |e| {
@@ -979,7 +1065,7 @@ mod tests {
     fn placeholder_text_gets_real_ids() {
         let mut root = trucks();
         let mut text = RecceText::default();
-        apply_recce(&mut root, false, true, &[RecceCopy { label: "Truck line" }], &mut text);
+        apply_recce(&mut root, false, true, &mut text);
         let mut locale = LocaleTable::default();
         let next = assign_text(&mut root, &mut locale, &text, 500);
         assert!(next > 500);
@@ -994,9 +1080,79 @@ mod tests {
             }
         });
         assert_eq!(high, 0);
-        assert!(locale.contains_text("Recon: Truck line spotted. It is marked on your map."));
+        assert!(locale.contains_text("Recon: Supply spotted. It is marked on your map."));
         // NATO group: the recon side is DPRK.
         let g = find(&root, RECCE_GROUP);
         assert_eq!(find(g, "Recce Spotted").property("PlaneCoalitions"), Some("[1]"));
+    }
+
+    #[test]
+    fn tags_name_what_most_of_the_units_are() {
+        assert_eq!(short_label(&trucks()), "Supply");
+        assert_eq!(short_label(&bm13()), "Artillery");
+        let cp = parse_group_file(include_str!("../TemplateExamples/Recce/RecceCP.Group")).expect("parse");
+        assert_eq!(short_label(&cp), "Traffic Jam");
+
+        // 8 tanks and 17 guns: the guns win.
+        let unit = |script: &str| {
+            let mut v = Il2Entity::new("Vehicle");
+            v.set_property("Script", format!("\"LuaScripts\\WorldObjects\\{script}.txt\""));
+            v
+        };
+        let mut mixed = Il2Entity::new("Group");
+        for _ in 0..8 {
+            mixed.children.push(unit("vehicles\\t34-85"));
+        }
+        for _ in 0..17 {
+            mixed.children.push(unit("vehicles\\studebakerus6-bm13"));
+        }
+        assert_eq!(short_label(&mixed), "Artillery");
+        for _ in 0..10 {
+            mixed.children.push(unit("vehicles\\su76m"));
+        }
+        assert_eq!(short_label(&mixed), "Armor", "18 armored vs 17 guns");
+    }
+
+    #[test]
+    fn map_tags_are_short_and_the_x_is_upright() {
+        let mut root = trucks();
+        let mut text = RecceText::default();
+        apply_recce(&mut root, true, true, &mut text);
+        let g = find(&root, RECCE_GROUP);
+        let named: Vec<&str> = g
+            .children
+            .iter()
+            .filter(|c| c.block_type == "MCU_Icon")
+            .filter_map(|c| c.property("LCName").and_then(|v| v.parse::<i32>().ok()))
+            .filter_map(|id| text.items.iter().find(|(i, _)| *i == id).map(|(_, t)| t.as_str()))
+            .filter(|t| !t.is_empty())
+            .collect();
+        assert_eq!(named, vec!["Supply", "Supply", "Supply"], "friendly box, reported box, X");
+
+        // The X: two lines, each between opposite corners at 45° off north.
+        let xz = |e: &Il2Entity| {
+            let p = |k: &str| e.property(k).and_then(|v| v.parse::<f64>().ok()).unwrap();
+            (p("XPos"), p("ZPos"))
+        };
+        let x_icons: Vec<&Il2Entity> = g
+            .children
+            .iter()
+            .filter(|c| c.block_type == "MCU_Icon" && c.property("Coalitions") == Some("[1, 2]"))
+            .collect();
+        assert_eq!(x_icons.len(), 4);
+        for a in &x_icons {
+            for &t in &a.targets {
+                let b = x_icons.iter().find(|i| i.index == Some(t)).expect("line end");
+                let ((ax, az), (bx, bz)) = (xz(a), xz(b));
+                let (dx, dz) = (bx - ax, bz - az);
+                assert!((dx.abs() - dz.abs()).abs() < 0.01, "diagonal, not turned: {dx} {dz}");
+            }
+        }
+        let tops: Vec<(f64, f64)> = x_icons.iter().map(|i| xz(i)).collect();
+        let cx = tops.iter().map(|p| p.0).sum::<f64>() / 4.0;
+        let cz = tops.iter().map(|p| p.1).sum::<f64>() / 4.0;
+        let mut quadrants: Vec<(bool, bool)> = tops.iter().map(|p| (p.0 > cx, p.1 > cz)).collect();
+        quadrants.sort();
+        assert_eq!(quadrants, vec![(false, false), (false, true), (true, false), (true, true)]);
     }
 }

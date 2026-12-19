@@ -280,6 +280,45 @@ impl super::GroupGeneratorApp {
             .sum()
     }
 
+    /// Rows for the slot timeline: one per side with scrambles in play,
+    /// naming its fields, and the longest time a scramble holds its slot.
+    pub(super) fn scramble_timeline_rows(&self) -> (Vec<super::ScrambleRow>, f64) {
+        let mut rows = Vec::new();
+        let mut hold: f64 = 0.0;
+        for eastern in [false, true] {
+            let fields: Vec<&crate::ui::airfield::AirbaseSlot> = self
+                .airbases
+                .iter()
+                .filter(|s| s.scramble.enabled && self.airbase_in_play(s))
+                .filter(|s| field_is_nato(&s.root) != eastern)
+                .collect();
+            if fields.is_empty() {
+                continue;
+            }
+            for f in &fields {
+                hold = hold.max(f.scramble.hold_secs());
+            }
+            let names: Vec<String> = fields
+                .iter()
+                .map(|f| {
+                    f.path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().replace("_AF", "").replace('_', " "))
+                        .unwrap_or_default()
+                })
+                .collect();
+            let side = if eastern { "DPRK" } else { "NATO" };
+            rows.push(super::ScrambleRow {
+                label: format!("{side} scramble · {}", names.join(", ")),
+                eastern,
+            });
+        }
+        if hold <= 0.0 {
+            hold = crate::airtask::SCRAMBLE_HOLD_S;
+        }
+        (rows, hold)
+    }
+
     fn scramble_slots_in_play(&self) -> Vec<usize> {
         (0..self.airbases.len())
             .filter(|&i| {

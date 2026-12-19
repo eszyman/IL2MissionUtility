@@ -61,13 +61,27 @@ pub const TRACE_NAME: &str = "Trace";
 pub const LAUNCH_GAP_S: f64 = 30.0;
 /// Minutes before a new sortie's first mark.
 pub const DEFAULT_START_MIN: u32 = 1;
+/// Default time slot: 18 slots in a 3 hour mission.
+pub const DEFAULT_SLOT_MIN: u32 = 10;
 /// Desc on a timer-mode `Plan N Start`: the start minute asked for that sortie.
 const START_DESC_KEY: &str = "start=";
+/// On `Plan n Start` after the start: every slot of that sortie, `slots=2,7`.
+const SLOTS_DESC_KEY: &str = "slots=";
+/// On `Plan n Start`: the sortie's Preference (1–10) when not 5.
+const PREF_DESC_KEY: &str = "pref=";
 const STOP_NAME: &str = "Stop Advances";
 const DISARM_START: &str = "Disarm At Start";
 /// Name stem of the proxy plans airbase scrambles take credits through.
 const SCRAMBLE_PROXY: &str = "Scramble";
 const SCRAMBLE_GROUP: &str = "Scramble Activation";
+/// How long a scramble keeps the field busy before its slot is handed back,
+/// when the field is not known yet (`scramble::link_activation` sets the
+/// real one): the default 10 min patrol plus the 5 min slack.
+pub const SCRAMBLE_HOLD_S: f64 = 900.0;
+/// Desc key on `Scramble Quiet n`: the mark it keeps scrambles away from.
+const QUIET_MARK_KEY: &str = "mark=";
+/// Desc key on `Scramble Quiet n`: slot length in seconds (0 = no slots).
+const QUIET_SLOT_KEY: &str = "slot=";
 
 /// What has to be true for the first sortie to spawn on a fresh scenario.
 pub const FIRING_HINT: &str = "On a timer only, each sortie keeps its own marks and its own number of firings. Generate builds that many flights on that path, and each mark spawns one of them with no check zone. A mark that arrives while that sortie is still out is missed, not moved later, until the sortie finishes or is destroyed. Launch while a sortie is out lets each side keep its own number up. Active at once starts at one NATO and one DPRK. On a timer with a check zone, the mark opens the area and a player there starts the sortie. The gold bar is how long the route on the map takes at the set speed. 180 minutes is 3 hours. Each sortie has its own start, 1 minute in unless you change it. Two sorties never spawn in the same moment: a mark that lands within 30 s of another one waits until 30 s have passed, so the game loads one flight before the next. With these settings left as they are, one sortie is out at a time.";
@@ -156,9 +170,60 @@ pub struct AirOptions {
     pub launch_while_active: bool,
     /// Check-zone mode. 0 keeps the area open until the next mark. A shorter value closes it sooner.
     pub zone_open_min: u32,
+    /// Timer mode: how many of the missions set to the same time (one dot on
+    /// the timeline) may launch from it, [`LAUNCH_GAP_S`] apart. 0 = all of
+    /// them. Fewer than the dot holds draws them by Preference in game.
+    pub dot_slots: u32,
+    /// Timer mode: NATO and DPRK missions share the same dots (one draw for
+    /// both sides) instead of each side having its own.
+    pub dots_shared: bool,
+    /// Timer mode: length of one time slot on the timeline, minutes. A
+    /// sortie placed in a slot launches at its start.
+    pub slot_min: u32,
+    /// Timer mode: launches per side allowed from a given time slot,
+    /// `(slot, launches)`, overriding `dot_slots` there. 0 = all of them.
+    pub slot_caps: Vec<(u32, u32)>,
+    /// Timer mode: strictly one package in the air at a time, both sides
+    /// together (the single launch lock), instead of Active at Once per side.
+    pub one_at_a_time: bool,
 }
 
 impl AirOptions {
+    /// The options Generate writes. On a timer the slot timeline is the
+    /// only plan: each side keeps its own Active at Once, and every sortie
+    /// placed in a slot launches (no draw).
+    pub fn for_generate(&self) -> AirOptions {
+        let mut o = self.clone();
+        if o.trigger == AirTrigger::Clock {
+            o.launch_while_active = !o.one_at_a_time;
+            o.dots_shared = false;
+        }
+        o
+    }
+
+    /// Launches per side from the slot that holds `secs` (0 = all).
+    pub fn launches_at(&self, secs: f64) -> u32 {
+        let slot = (secs / slot_len_secs(self)).floor().max(0.0) as u32;
+        self.launches_in_slot(slot)
+    }
+
+    /// Launches per side from `slot`: its own setting, else the default.
+    pub fn launches_in_slot(&self, slot: u32) -> u32 {
+        self.slot_caps
+            .iter()
+            .find(|(s, _)| *s == slot)
+            .map_or(self.dot_slots, |(_, n)| *n)
+    }
+
+    /// Set how many launch per side from `slot`; the default clears it.
+    pub fn set_launches_in_slot(&mut self, slot: u32, launches: u32) {
+        self.slot_caps.retain(|(s, _)| *s != slot);
+        if launches != self.dot_slots {
+            self.slot_caps.push((slot, launches));
+            self.slot_caps.sort_unstable();
+        }
+    }
+
     /// Seconds until PACKAGE WINDOW stops the clock and closes zone plans.
     pub fn window_secs(&self) -> f64 {
         f64::from(self.window_min.clamp(5, 360)) * 60.0
@@ -277,6 +342,11 @@ impl Default for AirOptions {
             spread: AirSpread::Even,
             launch_while_active: false,
             zone_open_min: 0,
+            dot_slots: 0,
+            dots_shared: false,
+            slot_min: DEFAULT_SLOT_MIN,
+            slot_caps: Vec::new(),
+            one_at_a_time: false,
         }
     }
 }
@@ -293,7 +363,7 @@ fn options_desc(options: &AirOptions) -> String {
         AirSpread::End => "end",
     };
     format!(
-        "\"Options trigger={trigger} window={} delay={} period={} quiet={} chance={} budget={} nato={} dprk={} extend={} launches={} spread={spread} while={} zoneopen={}\"",
+        "\"Options trigger={trigger} window={} delay={} period={} quiet={} chance={} budget={} nato={} dprk={} extend={} launches={} spread={spread} while={} zoneopen={}{}\"",
         options.window_min,
         options.first_delay_min,
         options.period_min,
@@ -306,7 +376,47 @@ fn options_desc(options: &AirOptions) -> String {
         options.launches,
         u32::from(options.launch_while_active),
         options.zone_open_min,
+        slots_part(
+            options.dot_slots,
+            options.dots_shared,
+            options.slot_min,
+            &options.slot_caps,
+            options.one_at_a_time,
+        ),
     )
+}
+
+/// `slots=N` and `shared=1` for the Desc, left off at their defaults so
+/// older outputs keep their text.
+fn slots_part(slots: u32, shared: bool, slot_min: u32, caps: &[(u32, u32)], one: bool) -> String {
+    let mut out = String::new();
+    if one {
+        out.push_str(" one=1");
+    }
+    if !caps.is_empty() {
+        let list: Vec<String> = caps.iter().map(|(s, n)| format!("{s}:{n}")).collect();
+        out.push_str(&format!(" caps={}", list.join(",")));
+    }
+    if slot_min != DEFAULT_SLOT_MIN {
+        out.push_str(&format!(" slot={slot_min}"));
+    }
+    if slots > 0 {
+        out.push_str(&format!(" slots={slots}"));
+    }
+    if shared {
+        out.push_str(" shared=1");
+    }
+    out
+}
+
+/// Which side each sortie draws with: its own (`nato`), or one side for
+/// all when [`AirOptions::dots_shared`] is set.
+pub fn dot_sides(options: &AirOptions, nato: &[bool]) -> Vec<bool> {
+    if options.dots_shared {
+        vec![true; nato.len()]
+    } else {
+        nato.to_vec()
+    }
 }
 
 /// Launch settings written into Air Tasking. A stamped Desc is exact. An older
@@ -355,6 +465,19 @@ fn options_from_desc(desc: &str) -> Option<AirOptions> {
             }
             "while" => options.launch_while_active = value != "0",
             "zoneopen" => options.zone_open_min = value.parse().unwrap_or(options.zone_open_min),
+            "slots" => options.dot_slots = value.parse().unwrap_or(options.dot_slots),
+            "shared" => options.dots_shared = value != "0",
+            "slot" => options.slot_min = value.parse().unwrap_or(options.slot_min),
+            "one" => options.one_at_a_time = value != "0",
+            "caps" => {
+                options.slot_caps = value
+                    .split(',')
+                    .filter_map(|pair| {
+                        let (s, n) = pair.split_once(':')?;
+                        Some((s.parse().ok()?, n.parse().ok()?))
+                    })
+                    .collect();
+            }
             _ => {}
         }
     }
@@ -933,6 +1056,10 @@ pub struct AirTaskInput {
     /// Timer mode: minutes before this sortie's first mark. None uses the
     /// first wait in the options.
     pub start_min: Option<u32>,
+    /// Timer mode: the time slot of each firing, placed on the timeline
+    /// ([`slot_secs`]). Empty: the firings come from `start_min`, `runs`
+    /// and `spread` as before slots.
+    pub slots: Vec<u32>,
 }
 
 /// The options with this sortie's own start in place of the first wait.
@@ -952,10 +1079,120 @@ pub fn sortie_marks_from(
     runs: u32,
     spread: AirSpread,
 ) -> Vec<f64> {
-    let mut local = starting_at(options, start_min);
-    local.launches = runs.max(1);
-    local.spread = spread;
-    schedule_secs(&local)
+    let dots = schedule_secs(options);
+    let from = start_min.map(|m| f64::from(m) * 60.0);
+    let open: Vec<f64> = dots
+        .iter()
+        .copied()
+        .filter(|dot| from.is_none_or(|s| *dot + 0.5 >= s))
+        .collect();
+    if open.is_empty() {
+        // Starts after the last dot: it keeps its own time, once.
+        let mut local = starting_at(options, start_min);
+        local.launches = 1;
+        local.spread = AirSpread::Front;
+        return schedule_secs(&local);
+    }
+    pick_dots(&open, runs.max(1) as usize, spread)
+}
+
+/// Which of the `open` dots a sortie with `runs` uses: the first ones
+/// (Front), the last (End), the middle ones, or spaced across all (Even).
+/// More runs than dots uses every dot once.
+pub fn pick_dots(open: &[f64], runs: usize, spread: AirSpread) -> Vec<f64> {
+    let n = open.len();
+    if runs >= n {
+        return open.to_vec();
+    }
+    let first = match spread {
+        AirSpread::Front | AirSpread::Even => 0,
+        AirSpread::End => n - runs,
+        AirSpread::Middle => (n - runs) / 2,
+    };
+    if spread == AirSpread::Even && runs > 1 {
+        return (0..runs)
+            .map(|i| open[(i * (n - 1) + (runs - 1) / 2) / (runs - 1)])
+            .collect();
+    }
+    open[first..first + runs].to_vec()
+}
+
+/// How many time slots the mission window holds (180 min / 10 = 18).
+pub fn slot_count(options: &AirOptions) -> u32 {
+    (options.window_min.clamp(5, 360) / options.slot_min.clamp(1, 60)).max(1)
+}
+
+/// Seconds from mission start to the start of `slot`.
+/// The first slot launches a minute in, so the server has the mission loaded.
+pub fn slot_secs(options: &AirOptions, slot: u32) -> f64 {
+    if slot == 0 {
+        return f64::from(DEFAULT_START_MIN) * 60.0;
+    }
+    f64::from(slot) * slot_len_secs(options)
+}
+
+/// Length of one time slot in seconds.
+pub fn slot_len_secs(options: &AirOptions) -> f64 {
+    f64::from(options.slot_min.clamp(1, 60)) * 60.0
+}
+
+/// `runs` firings laid onto `count` slots from `first` on: Even spaces them
+/// across, Front fills the first slots, End the last, Middle the centre.
+/// More firings than slots wrap round onto the same slots again.
+pub fn lay_slots(count: u32, runs: u32, spread: AirSpread, first: u32) -> Vec<u32> {
+    let first = first.min(count.saturating_sub(1));
+    let open: Vec<f64> = (first..count).map(f64::from).collect();
+    let runs = runs.max(1) as usize;
+    let mut out: Vec<u32> = Vec::new();
+    while out.len() < runs {
+        let want = (runs - out.len()).min(open.len());
+        out.extend(pick_dots(&open, want, spread).into_iter().map(|v| v as u32));
+    }
+    out.sort_unstable();
+    out
+}
+
+/// When scrambles may start on the slot timeline: the parts of the window
+/// outside every launch's quiet spell (from `quiet_secs` before it to the
+/// slot edge after it) and outside every sortie's time in the air.
+/// `launches` are (launch, back) in seconds.
+pub fn scramble_open_windows(
+    launches: &[(f64, f64)],
+    hold_s: f64,
+    slot_s: f64,
+    window_s: f64,
+) -> Vec<(f64, f64)> {
+    let mut closed: Vec<(f64, f64)> = launches
+        .iter()
+        .map(|(t, back)| {
+            let reopen = t + LAUNCH_GAP_S;
+            let reopen = if slot_s > 0.0 {
+                (reopen / slot_s).ceil() * slot_s
+            } else {
+                reopen
+            };
+            let from = quiet_secs(*t, hold_s, slot_s);
+            let from = if from <= 0.1 { 0.0 } else { from };
+            (from, reopen.max(*back))
+        })
+        .collect();
+    closed.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut open = Vec::new();
+    let mut at = 0.0;
+    for (from, to) in closed {
+        if from > at {
+            open.push((at, from.min(window_s)));
+        }
+        at = f64::max(at, to);
+        if at >= window_s {
+            break;
+        }
+    }
+    if at < window_s {
+        open.push((at, window_s));
+    }
+    open.retain(|(a, b)| b - a > 0.5);
+    open
 }
 
 /// Push marks apart so no two launches are closer than `LAUNCH_GAP_S`.
@@ -964,7 +1201,30 @@ pub fn sortie_marks_from(
 /// moment. Marks are taken in time order (ties in sortie order) and a mark
 /// that comes too soon after the one before waits until the gap has passed.
 /// Marks already far enough apart do not move.
+#[cfg(test)]
 pub fn stagger_marks(schedules: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    dot_marks(schedules, &vec![true; schedules.len()], 0)
+}
+
+/// [`stagger_marks`] with launch slots per dot. Marks asked for the same
+/// moment by different sorties of one side (`nato[plan]`) are one dot; NATO
+/// and DPRK never share a dot. When `slots` is 0, or the dot
+/// holds no more sorties than `slots`, every one of them launches and they
+/// are pushed [`LAUNCH_GAP_S`] apart as before. When the dot holds more,
+/// they all keep the dot's time (one shared mark that draws `slots` of them
+/// in game, a gap apart), and the next dot waits until those draws are done.
+#[cfg(test)]
+pub fn dot_marks(schedules: &[Vec<f64>], nato: &[bool], slots: u32) -> Vec<Vec<f64>> {
+    dot_marks_by(schedules, nato, &|_| slots)
+}
+
+/// [`dot_marks`] with the launches allowed from each dot given by its time.
+pub fn dot_marks_by(
+    schedules: &[Vec<f64>],
+    nato: &[bool],
+    slots_at: &dyn Fn(f64) -> u32,
+) -> Vec<Vec<f64>> {
+    let side = |plan: usize| nato.get(plan).copied().unwrap_or(true);
     let mut order: Vec<(f64, usize, usize)> = Vec::new();
     for (plan, marks) in schedules.iter().enumerate() {
         for (k, mark) in marks.iter().enumerate() {
@@ -977,17 +1237,47 @@ pub fn stagger_marks(schedules: &[Vec<f64>]) -> Vec<Vec<f64>> {
             .then(a.1.cmp(&b.1))
             .then(a.2.cmp(&b.2))
     });
+    let mut dots: Vec<Vec<(f64, usize, usize)>> = Vec::new();
+    for entry in order {
+        let joins = dots.iter().rposition(|dot| {
+            (dot[0].0 - entry.0).abs() < 0.5
+                && side(dot[0].1) == side(entry.1)
+                && !dot.iter().any(|(_, plan, _)| *plan == entry.1)
+        });
+        match joins {
+            Some(d) => dots[d].push(entry),
+            None => dots.push(vec![entry]),
+        }
+    }
     let mut out: Vec<Vec<f64>> = schedules.to_vec();
-    let mut last: Option<f64> = None;
-    for (mark, plan, k) in order {
-        let at = match last {
-            Some(prev) if mark < prev + LAUNCH_GAP_S => prev + LAUNCH_GAP_S,
-            _ => mark,
-        };
-        out[plan][k] = at;
-        last = Some(at);
+    // Earliest moment the next launch may happen.
+    let mut free: Option<f64> = None;
+    for dot in dots {
+        let draws = dot_draws(slots_at(dot[0].0), dot.len());
+        if draws >= dot.len() {
+            for (mark, plan, k) in dot {
+                let at = free.map_or(mark, |f| mark.max(f));
+                out[plan][k] = at;
+                free = Some(at + LAUNCH_GAP_S);
+            }
+        } else {
+            let at = free.map_or(dot[0].0, |f| dot[0].0.max(f));
+            for (_, plan, k) in &dot {
+                out[*plan][*k] = at;
+            }
+            free = Some(at + draws as f64 * LAUNCH_GAP_S);
+        }
     }
     out
+}
+
+/// How many launches a dot of `members` sorties makes with `slots` per dot.
+pub fn dot_draws(slots: u32, members: usize) -> usize {
+    if slots == 0 {
+        members
+    } else {
+        (slots as usize).min(members)
+    }
 }
 
 /// Every Index under `root`.
@@ -1184,9 +1474,56 @@ pub fn recall_sortie_start(root: &Il2Entity, group: &Il2Entity) -> Option<u32> {
         let desc = entity.property("Desc").unwrap_or("").trim_matches('"');
         found = desc
             .strip_prefix(START_DESC_KEY)
-            .and_then(|value| value.trim().parse().ok());
+            .and_then(|value| value.split_whitespace().next()?.parse().ok());
     });
     found
+}
+
+/// One `key=value` from the `Plan n Start` Desc of a generated sortie.
+fn plan_start_part(mission: &Il2Entity, sortie: &Il2Entity, key: &str) -> Option<String> {
+    let mut own = std::collections::HashSet::new();
+    sortie.for_each(&mut |entity| {
+        if let Some(index) = entity.index {
+            own.insert(index);
+        }
+    });
+    let mut found = None;
+    mission.for_each(&mut |entity| {
+        if found.is_some() || entity.block_type != "MCU_Timer" {
+            return;
+        }
+        let is_start = entity
+            .name()
+            .and_then(|name| name.strip_prefix("Plan "))
+            .is_some_and(|rest| rest.ends_with(" Start"));
+        if !is_start || !entity.targets.iter().any(|id| own.contains(id)) {
+            return;
+        }
+        let desc = entity.property("Desc").unwrap_or("").trim_matches('"');
+        found = desc
+            .split_whitespace()
+            .find_map(|part| part.strip_prefix(key))
+            .map(str::to_string);
+    });
+    found
+}
+
+/// The time slots a generated sortie was placed in, from its `Plan n Start`
+/// (written since slots). None for an older file.
+pub fn recall_sortie_slots(mission: &Il2Entity, sortie: &Il2Entity) -> Option<Vec<u32>> {
+    plan_start_part(mission, sortie, SLOTS_DESC_KEY).map(|list| {
+        list.split(',')
+            .filter_map(|v| v.trim().parse().ok())
+            .collect()
+    })
+}
+
+/// A generated sortie's Preference (1–10). None when it was the default 5
+/// or the file is older.
+pub fn recall_sortie_pref(mission: &Il2Entity, sortie: &Il2Entity) -> Option<i32> {
+    plan_start_part(mission, sortie, PREF_DESC_KEY)
+        .and_then(|v| v.parse::<i32>().ok())
+        .map(|w| w.clamp(1, 10))
 }
 
 /// The template Mission Begin pulses Zone IN on its own. Enabled does not stop
@@ -1220,13 +1557,12 @@ pub fn inspect_air_plan(root: &Il2Entity) -> Result<AirPlanInfo, String> {
     })
 }
 
-fn mark_buckets(times: &[f64]) -> Vec<(f64, Vec<usize>)> {
+fn mark_buckets(times: &[f64], nato: &[bool]) -> Vec<(f64, Vec<usize>)> {
     let mut buckets: Vec<(f64, Vec<usize>)> = Vec::new();
     for (index, time) in times.iter().enumerate() {
-        if let Some((_, members)) = buckets
-            .iter_mut()
-            .find(|(stamp, _)| (*stamp - *time).abs() < 0.5)
-        {
+        if let Some((_, members)) = buckets.iter_mut().find(|(stamp, members)| {
+            (*stamp - *time).abs() < 0.5 && nato[members[0]] == nato[index]
+        }) {
             members.push(index);
         } else {
             buckets.push((*time, vec![index]));
@@ -1257,15 +1593,20 @@ fn wire_mark(
     let (x, y, z) = place;
     let mut hold = Vec::new();
     let dest = if members.len() >= 2 {
-        let draw = wire_draw(
+        let draws = dot_draws(options.launches_at(time), members.len()).max(1);
+        let mut seq = 0;
+        let draw = wire_slot_tree(
             logic,
             next_id,
             gates,
             weights,
             members,
+            draws,
             ordinal,
-            classic,
+            classic && draws == 1,
             (x, y, z),
+            0,
+            &mut seq,
         );
         hold.push(draw);
         draw
@@ -1384,6 +1725,88 @@ fn wire_mark(
     }
 }
 
+/// `slots` launches from one dot, [`LAUNCH_GAP_S`] apart. The first draw
+/// picks one sortie by Preference; the winner launches and, a gap later,
+/// starts a draw among the sorties left (its own subtree, so a winner is
+/// never drawn twice and the weights are those of the ones left). One sortie
+/// left is launched without a draw.
+#[allow(clippy::too_many_arguments)]
+fn wire_slot_tree(
+    logic: &mut Vec<Il2Entity>,
+    next_id: &mut i32,
+    gates: &[i32],
+    weights: &[i32],
+    members: &[usize],
+    slots: usize,
+    ordinal: usize,
+    classic: bool,
+    place: (f64, f64, f64),
+    depth: usize,
+    seq: &mut usize,
+) -> i32 {
+    if members.len() == 1 {
+        return gates[members[0]];
+    }
+    let (x, y, z) = place;
+    let mut picks = gates.to_vec();
+    if slots > 1 {
+        for (local, &member) in members.iter().enumerate() {
+            let rest: Vec<usize> = members.iter().copied().filter(|&m| m != member).collect();
+            let below = (
+                x + (local as f64 + 1.0) * 400.0,
+                y,
+                z + (depth as f64 + 1.0) * 400.0,
+            );
+            let next = wire_slot_tree(
+                logic,
+                next_id,
+                gates,
+                weights,
+                &rest,
+                slots - 1,
+                ordinal,
+                false,
+                below,
+                depth + 1,
+                seq,
+            );
+            let mut wait = timer(
+                &format!("Dot {ordinal} Slot {} After Plan {}", depth + 2, member + 1),
+                LAUNCH_GAP_S,
+                100,
+                true,
+                next_id,
+                x + member as f64 * 50.0,
+                y,
+                z + 340.0,
+            );
+            wait.set_targets(vec![next]);
+            let wait = stash(logic, wait);
+            let mut pick = timer(
+                &format!("Dot {ordinal} Slot {} Plan {}", depth + 1, member + 1),
+                0.0,
+                100,
+                true,
+                next_id,
+                x + member as f64 * 50.0,
+                y,
+                z + 330.0,
+            );
+            pick.set_targets(vec![gates[member], wait]);
+            picks[member] = stash(logic, pick);
+        }
+    }
+    let label = if depth == 0 {
+        ordinal
+    } else {
+        *seq += 1;
+        ordinal * 100 + *seq
+    };
+    wire_draw(
+        logic, next_id, &picks, weights, members, label, classic, place,
+    )
+}
+
 fn wire_draw(
     logic: &mut Vec<Il2Entity>,
     next_id: &mut i32,
@@ -1394,167 +1817,115 @@ fn wire_draw(
     classic: bool,
     place: (f64, f64, f64),
 ) -> i32 {
+    // An if / else chain, as the credit chain: step k rolls its plan with
+    // the chance weight / weights still in the draw (`Roll`, 0.1 s) and
+    // tries the next step 0.1 s later (`Else` → `Go`). A winning roll
+    // switches off its own `Go` while that timer is idle, so the else path
+    // fires into nothing. Nothing is switched off while it counts down (IL-2
+    // pauses such a timer and lets it fire when it is switched on again),
+    // and `Rearm Draw` turns the `Go` timers back on once every step is over.
     let (x, y, z) = place;
     let subset: Vec<i32> = members.iter().map(|index| weights[*index].max(1)).collect();
     let n = members.len();
     let mut roll = Vec::with_capacity(n);
-    let mut pass = Vec::with_capacity(n);
-    let mut claim = Vec::with_capacity(n);
-    let mut sweep = Vec::with_capacity(n);
-    let mut skip = Vec::with_capacity(n);
+    let mut other = Vec::with_capacity(n);
+    let mut go = Vec::with_capacity(n);
     for (local, member) in members.iter().enumerate() {
         let plan = member + 1;
+        let col = x + *member as f64 * 50.0;
         let roll_name = if classic {
             format!("Stage 1 Plan {plan} Roll")
         } else {
             format!("Mark {ordinal} Plan {plan} Roll")
         };
-        let pct = weighted_pct(local, &subset);
-        let col = *member;
+        let pct = if local + 1 == n {
+            100
+        } else {
+            weighted_pct(local, &subset)
+        };
         roll.push(stash(
             logic,
-            timer(
-                &roll_name,
-                0.2,
-                pct,
-                true,
-                next_id,
-                x + col as f64 * 50.0,
-                y,
-                z + 200.0,
-            ),
+            timer(&roll_name, 0.1, pct, true, next_id, col, y, z + 200.0),
         ));
-        pass.push(stash(
+        other.push(stash(
             logic,
             timer(
-                &format!("Stage 1 Plan {plan} Pass"),
-                0.5,
+                &format!("Draw {ordinal} Plan {plan} Else"),
+                0.2,
                 100,
                 true,
                 next_id,
-                x + col as f64 * 50.0,
+                col,
                 y,
                 z + 208.0,
             ),
         ));
-        claim.push(stash(
+        go.push(stash(
             logic,
             timer(
-                &format!("Stage 1 Plan {plan} Claim"),
+                &format!("Draw {ordinal} Plan {plan} Go"),
                 0.0,
                 100,
                 true,
                 next_id,
-                x + col as f64 * 50.0,
+                col,
                 y,
                 z + 216.0,
             ),
         ));
-        sweep.push(stash(
-            logic,
-            timer(
-                &format!("Stage 1 Sweep {plan}"),
-                0.2,
-                100,
-                true,
-                next_id,
-                x + col as f64 * 50.0,
-                y,
-                z + 224.0,
-            ),
-        ));
-        skip.push(stash(
-            logic,
-            timer(
-                &format!("Stage 1 Sweep {plan} Skip"),
-                0.5,
-                100,
-                true,
-                next_id,
-                x + col as f64 * 50.0,
-                y,
-                z + 232.0,
-            ),
-        ));
     }
-    let mut rearm_targets: Vec<i32> = Vec::new();
-    rearm_targets.extend(
-        roll.iter()
-            .chain(pass.iter())
-            .chain(sweep.iter())
-            .chain(skip.iter())
-            .copied(),
-    );
-    let mut offs = Vec::new();
-    for local in 0..n {
-        let plan = members[local] + 1;
-        let mut off_pass = deactivate(
-            &format!("Off Stage 1 Plan {plan} Pass"),
-            next_id,
-            x,
-            y,
-            z + 250.0,
-        );
-        affect(&mut off_pass, vec![pass[local]]);
-        let off_pass = stash(logic, off_pass);
-        let mut off_skip = deactivate(
-            &format!("Off Stage 1 Sweep {plan} Skip"),
-            next_id,
-            x,
-            y,
-            z + 260.0,
-        );
-        affect(&mut off_skip, vec![skip[local]]);
-        let off_skip = stash(logic, off_skip);
-        offs.push((off_pass, off_skip));
-    }
-    let sweep_name = if classic {
-        "Stage 1 Stop Sweep".to_string()
-    } else {
-        format!("Stage 1 Stop Sweep {ordinal}")
-    };
-    let mut stop_sweep = deactivate(&sweep_name, next_id, x, y, z + 270.0);
-    affect(&mut stop_sweep, sweep.clone());
-    let stop_sweep = stash(logic, stop_sweep);
     let rearm_name = if classic {
         "Rearm Draw".to_string()
     } else {
         format!("Rearm Draw {ordinal}")
     };
     let mut rearm = activate(&rearm_name, next_id, x, y, z + 290.0);
-    affect(&mut rearm, rearm_targets);
+    affect(&mut rearm, go.clone());
     let rearm = stash(logic, rearm);
-    let rearm_wait = stash(
-        logic,
-        timer(
-            &format!("Rearm Draw Wait {ordinal}"),
-            0.5,
+    let mut rearm_wait = timer(
+        &format!("Rearm Draw Wait {ordinal}"),
+        0.2 * n as f64 + 0.5,
+        100,
+        true,
+        next_id,
+        x,
+        y,
+        z + 300.0,
+    );
+    rearm_wait.set_targets(vec![rearm]);
+    let rearm_wait = stash(logic, rearm_wait);
+    for local in 0..n {
+        let plan = members[local] + 1;
+        let col = x + members[local] as f64 * 50.0;
+        let mut off_go = deactivate(
+            &format!("Off Draw {ordinal} Plan {plan} Go"),
+            next_id,
+            col,
+            y,
+            z + 250.0,
+        );
+        affect(&mut off_go, vec![go[local]]);
+        let off_go = stash(logic, off_go);
+        let mut claim = timer(
+            &format!("Stage 1 Plan {plan} Claim"),
+            0.0,
             100,
             true,
             next_id,
-            x,
+            col,
             y,
-            z + 300.0,
-        ),
-    );
-    set_targets_on(logic, rearm_wait, vec![rearm]);
-    for local in 0..n {
-        let (off_pass, off_skip) = offs[local];
-        let next_pass = if local + 1 < n {
-            vec![roll[local + 1], pass[local + 1]]
-        } else {
-            vec![sweep[0], skip[0]]
-        };
-        let next_skip = if local + 1 < n {
-            vec![sweep[local + 1], skip[local + 1]]
+            z + 224.0,
+        );
+        claim.set_targets(vec![gates[members[local]]]);
+        let claim = stash(logic, claim);
+        set_targets_on(logic, roll[local], vec![off_go, claim]);
+        set_targets_on(logic, other[local], vec![go[local]]);
+        let next = if local + 1 < n {
+            vec![roll[local + 1], other[local + 1]]
         } else {
             Vec::new()
         };
-        set_targets_on(logic, roll[local], vec![off_pass, stop_sweep, claim[local]]);
-        set_targets_on(logic, pass[local], next_pass);
-        set_targets_on(logic, sweep[local], vec![off_skip, claim[local]]);
-        set_targets_on(logic, skip[local], next_skip);
-        set_targets_on(logic, claim[local], vec![gates[members[local]], rearm_wait]);
+        set_targets_on(logic, go[local], next);
     }
     let draw_name = if classic {
         "Draw".to_string()
@@ -1562,7 +1933,7 @@ fn wire_draw(
         format!("Draw {ordinal}")
     };
     let mut draw = timer(&draw_name, 0.0, 100, true, next_id, x, y, z + 320.0);
-    draw.set_targets(vec![roll[0], pass[0]]);
+    draw.set_targets(vec![roll[0], other[0], rearm_wait]);
     stash(logic, draw)
 }
 
@@ -1858,6 +2229,7 @@ fn link_timer_only(
         bring: Vec<i32>,
         time: f64,
         start_min: u32,
+        slots_desc: String,
         weight: i32,
         route_s: f64,
         cap: bool,
@@ -1865,11 +2237,28 @@ fn link_timer_only(
     }
     // Each sortie's own marks, then pushed apart so two flights never spawn
     // in the same moment.
-    let staggered = stagger_marks(
+    let staggered = dot_marks_by(
         &plans
             .iter()
-            .map(|plan| sortie_marks_from(options, plan.start_min, plan.runs, plan.spread))
+            .map(|plan| {
+                if plan.slots.is_empty() {
+                    sortie_marks_from(options, plan.start_min, plan.runs, plan.spread)
+                } else {
+                    plan.slots
+                        .iter()
+                        .map(|slot| slot_secs(options, *slot))
+                        .collect()
+                }
+            })
             .collect::<Vec<_>>(),
+        &dot_sides(
+            options,
+            &plans
+                .iter()
+                .map(|plan| plan_is_nato(&plan.root))
+                .collect::<Vec<_>>(),
+        ),
+        &|t| options.launches_at(t),
     );
     let mut copies: Vec<Copy> = Vec::with_capacity(n);
     for (i, plan) in plans.iter().enumerate() {
@@ -1882,6 +2271,23 @@ fn link_timer_only(
         let base = plan.root.name().unwrap_or(plan.label.as_str()).to_string();
         let times = &staggered[i];
         let start_min = plan.start_min.unwrap_or(options.first_delay_min);
+        let mut slots_desc = if plan.slots.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " {SLOTS_DESC_KEY}{}",
+                plan.slots
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        };
+        // Preference, so a reload gets the slider back (5 is the default
+        // and is left off).
+        if plan.weight != 5 {
+            slots_desc.push_str(&format!(" {PREF_DESC_KEY}{}", plan.weight.clamp(1, 10)));
+        }
         for (k, time) in times.iter().enumerate() {
             let (mut clone, id_map) = duplicate_template(&plan.root, &mut next_id);
             silence_template_begin(&mut clone);
@@ -1914,6 +2320,7 @@ fn link_timer_only(
             copies.push(Copy {
                 time: *time,
                 start_min,
+                slots_desc: slots_desc.clone(),
                 weight: plan.weight.max(1),
                 route_s: plan.duration_s,
                 bring,
@@ -1966,7 +2373,10 @@ fn link_timer_only(
         started.set_targets(start_targets);
         started.set_property(
             "Desc",
-            format!("\"{START_DESC_KEY}{}\"", copies[p].start_min),
+            format!(
+                "\"{START_DESC_KEY}{}{}\"",
+                copies[p].start_min, copies[p].slots_desc
+            ),
         );
         start.push(stash(&mut logic, started));
         let gated = timer(
@@ -2027,7 +2437,11 @@ fn link_timer_only(
     let (x, y, z) = at(0, 2);
     let weights: Vec<i32> = copies.iter().map(|copy| copy.weight).collect();
     let times: Vec<f64> = copies.iter().map(|copy| copy.time).collect();
-    let buckets = mark_buckets(&times);
+    let sides = dot_sides(
+        options,
+        &copies.iter().map(|copy| copy.nato).collect::<Vec<_>>(),
+    );
+    let buckets = mark_buckets(&times, &sides);
     let mut held = Vec::new();
     let mut mark_ids = Vec::new();
     for (index, (time, members)) in buckets.iter().enumerate() {
@@ -2108,6 +2522,164 @@ fn link_timer_only(
         }
     }
 
+    // Scrambles are costly on the server, so they come last: a request only
+    // passes while no sortie of this Air Tasking is out (`Idle n` per plan,
+    // off from its start to its end) and no mark is due before the scramble
+    // would hand its slot back (`Clear`, off from `Scramble Quiet n` to
+    // `Scramble Reopen n`).
+    let mut quiet_timers: Vec<i32> = Vec::new();
+    if total > n {
+        let proxy_side = proxy_nato.clone();
+        let mut idle: Vec<Vec<i32>> = vec![Vec::new(); n];
+        let mut clears = Vec::new();
+        for p in n..total {
+            let nato = proxy_side[p - n];
+            let side = if nato { "NATO" } else { "DPRK" };
+            let k = if nato {
+                p - n + 1
+            } else {
+                p - n - scrambles.0 + 1
+            };
+            let (x, y, z) = at(p, 2);
+            let mut clear = timer(
+                &format!("{SCRAMBLE_PROXY} {side} Clear {k}"),
+                0.0,
+                100,
+                true,
+                &mut next_id,
+                x,
+                y,
+                z,
+            );
+            clear.set_targets(vec![gate[p]]);
+            let mut next = stash(&mut logic, clear);
+            clears.push(next);
+            for plan in (0..n).rev() {
+                let mut pass = timer(
+                    &format!("{SCRAMBLE_PROXY} {side} {k} Idle {}", plan + 1),
+                    0.0,
+                    100,
+                    true,
+                    &mut next_id,
+                    x,
+                    y,
+                    z + 10.0 + plan as f64 * 6.0,
+                );
+                pass.set_targets(vec![next]);
+                next = stash(&mut logic, pass);
+                idle[plan].push(next);
+            }
+            let mut ask = timer(
+                &format!("{SCRAMBLE_PROXY} {side} Ask {k}"),
+                0.0,
+                100,
+                true,
+                &mut next_id,
+                x,
+                y,
+                z - 10.0,
+            );
+            ask.set_targets(vec![next]);
+            stash(&mut logic, ask);
+        }
+        for plan in 0..n {
+            let (x, y, z) = at(plan, 4);
+            let mut busy = deactivate(
+                &format!("Scramble Busy {}", plan + 1),
+                &mut next_id,
+                x,
+                y,
+                z,
+            );
+            affect(&mut busy, idle[plan].clone());
+            let busy = stash(&mut logic, busy);
+            if let Some(started) = logic.iter_mut().find(|e| e.index == Some(start[plan])) {
+                started.append_target(busy);
+            }
+            let mut free = activate(
+                &format!("Scramble Free {}", plan + 1),
+                &mut next_id,
+                x,
+                y,
+                z + 10.0,
+            );
+            affect(&mut free, idle[plan].clone());
+            let free = stash(&mut logic, free);
+            let end = copies[plan].end;
+            if let Some(node) = find_mut(&mut copies[plan].root, end) {
+                node.append_target(free);
+            }
+        }
+        let (qx, qy, qz) = at(0, 8);
+        let mut close = deactivate("Scramble Quiet Close", &mut next_id, qx, qy, qz);
+        affect(&mut close, clears.clone());
+        let close = stash(&mut logic, close);
+        let mut open = activate("Scramble Quiet Open", &mut next_id, qx, qy, qz + 10.0);
+        affect(&mut open, clears);
+        let open = stash(&mut logic, open);
+        let mut reopens: Vec<i32> = Vec::new();
+        // On the slot timeline scramble windows open and close on slot edges.
+        let slot_s = if plans.iter().any(|plan| !plan.slots.is_empty()) {
+            slot_len_secs(options)
+        } else {
+            0.0
+        };
+        for (b, (time, members)) in buckets.iter().enumerate() {
+            let (x, y, z) = (qx + 50.0 + b as f64 * 50.0, qy, qz);
+            let draws = dot_draws(options.launches_at(*time), members.len()).max(1);
+            let reopen_at = time + draws as f64 * LAUNCH_GAP_S;
+            let reopen_at = if slot_s > 0.0 {
+                (reopen_at / slot_s).ceil() * slot_s
+            } else {
+                reopen_at
+            };
+            let mut reopen = timer(
+                &format!("Scramble Reopen {}", b + 1),
+                reopen_at,
+                100,
+                true,
+                &mut next_id,
+                x,
+                y,
+                z + 20.0,
+            );
+            reopen.set_targets(vec![open]);
+            let reopen = stash(&mut logic, reopen);
+            let mut targets = vec![close];
+            if !reopens.is_empty() {
+                // A later quiet spell starting before an earlier one ends:
+                // the earlier reopen must not cut it short.
+                let mut cancel = deactivate(
+                    &format!("Scramble Keep Quiet {}", b + 1),
+                    &mut next_id,
+                    x,
+                    y,
+                    z + 10.0,
+                );
+                affect(&mut cancel, reopens.clone());
+                targets.push(stash(&mut logic, cancel));
+            }
+            let mut quiet = timer(
+                &format!("Scramble Quiet {}", b + 1),
+                quiet_secs(*time, SCRAMBLE_HOLD_S, slot_s),
+                100,
+                true,
+                &mut next_id,
+                x,
+                y,
+                z,
+            );
+            quiet.set_property(
+                "Desc",
+                format!("\"{QUIET_MARK_KEY}{time:.1} {QUIET_SLOT_KEY}{slot_s:.0}\""),
+            );
+            quiet.set_targets(targets);
+            quiet_timers.push(stash(&mut logic, quiet));
+            quiet_timers.push(reopen);
+            reopens.push(reopen);
+        }
+    }
+
     let mut stop_ids = held;
     stop_ids.extend(release_ids);
     stop_ids.extend(mark_ids.iter().copied());
@@ -2161,6 +2733,7 @@ fn link_timer_only(
     begin.set_property("Enabled", "1");
     let mut begin_targets = vec![trace_id, window_id];
     begin_targets.extend(mark_ids);
+    begin_targets.extend(quiet_timers);
     begin.set_targets(begin_targets);
     logic.push(begin);
 
@@ -3458,9 +4031,50 @@ fn mcu(kind: &str, name: &str, next_id: &mut i32, x: f64, y: f64, z: f64) -> Il2
     e
 }
 
+/// When `Scramble Quiet` closes scrambles for a mark at `mark` s: a scramble
+/// that starts just before then has handed its slot back, plus a launch gap.
+pub fn quiet_secs(mark: f64, hold_s: f64, slot_s: f64) -> f64 {
+    let at = mark - hold_s - LAUNCH_GAP_S;
+    let at = if slot_s > 0.0 {
+        (at / slot_s).floor() * slot_s
+    } else {
+        at
+    };
+    at.max(0.1)
+}
+
+/// Set every `Scramble Quiet n` for scrambles that hold their slot `hold_s`.
+pub fn retime_scramble_quiet(root: &mut Il2Entity, hold_s: f64) {
+    root.for_each_mut(&mut |e| {
+        if e.block_type != "MCU_Timer"
+            || !e.name().is_some_and(|n| n.starts_with("Scramble Quiet "))
+        {
+            return;
+        }
+        let desc = e
+            .property("Desc")
+            .unwrap_or("")
+            .trim_matches('"')
+            .to_string();
+        let value = |key: &str| {
+            desc.split_whitespace()
+                .find_map(|part| part.strip_prefix(key))
+                .and_then(|v| v.parse::<f64>().ok())
+        };
+        if let Some(mark) = value(QUIET_MARK_KEY) {
+            let slot_s = value(QUIET_SLOT_KEY).unwrap_or(0.0);
+            e.set_property("Time", format!("{:.1}", quiet_secs(mark, hold_s, slot_s)));
+        }
+    });
+}
+
 /// One scramble request's place in a credit pool.
 pub struct ScrambleProxy {
+    #[allow(dead_code)]
     pub gate: i32,
+    /// Where the field's request goes: `Ask` (through the idle and quiet
+    /// checks) when Air Tasking has one, else the gate.
+    pub entry: i32,
     pub start: i32,
     /// What hands the credit back: the proxy plan's own Return timers, or
     /// Release Launches when one sortie at a time holds every launch.
@@ -3511,6 +4125,7 @@ pub fn scramble_proxies(root: &Il2Entity, nato: bool) -> Vec<ScrambleProxy> {
                 let gate = named(&format!("{SCRAMBLE_PROXY} {side} Gate {k}"))?;
                 Some(ScrambleProxy {
                     gate,
+                    entry: named(&format!("{SCRAMBLE_PROXY} {side} Ask {k}")).unwrap_or(gate),
                     start: named(&format!("{SCRAMBLE_PROXY} {side} Start {k}"))?,
                     release: release(gate),
                 })
@@ -3701,6 +4316,7 @@ mod tests {
             runs: 1,
             spread: AirSpread::Even,
             start_min: None,
+            slots: Vec::new(),
         }
     }
 
@@ -4527,6 +5143,7 @@ mod tests {
             runs: 1,
             spread: AirSpread::Even,
             start_min: None,
+            slots: Vec::new(),
         };
         let group = link_air_task(&[plan], &AirOptions::default()).unwrap();
         let started = names_of(&group, &only(&group, "Plan 1 Start").targets);
@@ -4746,6 +5363,7 @@ mod tests {
                     runs: 1,
                     spread: AirSpread::Even,
                     start_min: None,
+                    slots: Vec::new(),
                 },
                 AirTaskInput {
                     label: "b".into(),
@@ -4755,6 +5373,7 @@ mod tests {
                     runs: 1,
                     spread: AirSpread::Even,
                     start_min: None,
+                    slots: Vec::new(),
                 },
             ],
             &options,
@@ -4850,6 +5469,210 @@ mod tests {
     }
 
     #[test]
+    fn bombers_head_home_without_waiting_for_the_formation() {
+        let def = builtin_library()
+            .iter()
+            .find(|d| d.script_part == "simpleb29")
+            .unwrap();
+        let mut root = build_sortie(def, default_target(0)).unwrap();
+        let waits = |root: &Il2Entity| {
+            let mut out = Vec::new();
+            root.for_each(&mut |e| {
+                if e.block_type == "MCU_CMD_Formation" {
+                    out.push((
+                        e.index.unwrap(),
+                        e.property("WaitForWingmen").map(str::to_string),
+                    ));
+                }
+            });
+            out.sort();
+            out
+        };
+        let forms = waits(&root);
+        assert!(forms.len() >= 2, "{forms:?}");
+        // Forming up before the IP waits; the re-form after the bomb run does not.
+        assert!(
+            forms.iter().any(|(_, w)| w.as_deref() == Some("1")),
+            "{forms:?}"
+        );
+        assert!(
+            forms.iter().any(|(_, w)| w.as_deref() == Some("0")),
+            "{forms:?}"
+        );
+        // An older sortie that waited on the way home is put right, and only there.
+        root.for_each_mut(&mut |e| {
+            if e.block_type == "MCU_CMD_Formation" {
+                e.set_property("WaitForWingmen", "1");
+            }
+        });
+        let returns = forms
+            .iter()
+            .filter(|(_, w)| w.as_deref() == Some("0"))
+            .count();
+        assert_eq!(crate::template::no_wait_going_home(&mut root), returns);
+        assert_eq!(waits(&root), forms);
+    }
+
+    #[test]
+    fn dot_marks_share_a_dot_when_slots_are_fewer() {
+        let at = |v: f64| vec![v];
+        let s = vec![at(60.0), at(60.0), at(60.0), at(70.0)];
+        let nato = [true; 4];
+        // All launch: pushed a gap apart as before.
+        assert_eq!(
+            dot_marks(&s, &nato, 0),
+            vec![at(60.0), at(90.0), at(120.0), at(150.0)]
+        );
+        assert_eq!(dot_marks(&s, &nato, 0), stagger_marks(&s));
+        // Two of three: one shared mark, the next dot after both draws.
+        assert_eq!(
+            dot_marks(&s, &nato, 2),
+            vec![at(60.0), at(60.0), at(60.0), at(120.0)]
+        );
+        // Enough slots for the whole dot: as if unlimited.
+        assert_eq!(dot_marks(&s, &nato, 3), dot_marks(&s, &nato, 0));
+        // NATO and DPRK at the same minute are two dots, a gap apart.
+        let mixed = [true, true, false, false];
+        let s2 = vec![at(60.0), at(60.0), at(60.0), at(60.0)];
+        assert_eq!(
+            dot_marks(&s2, &mixed, 1),
+            vec![at(60.0), at(60.0), at(90.0), at(90.0)]
+        );
+        // Sharing dots: all four in one draw.
+        let shared = AirOptions {
+            dots_shared: true,
+            ..AirOptions::default()
+        };
+        assert_eq!(
+            dot_marks(&s2, &dot_sides(&shared, &mixed), 1),
+            vec![at(60.0); 4]
+        );
+        // The file keeps both settings.
+        let back = options_from_desc(
+            options_desc(&AirOptions {
+                dot_slots: 2,
+                ..shared.clone()
+            })
+            .trim_matches('"'),
+        )
+        .unwrap();
+        assert_eq!((back.dot_slots, back.dots_shared), (2, true));
+    }
+
+    #[test]
+    fn launches_lay_onto_time_slots() {
+        assert_eq!(lay_slots(18, 3, AirSpread::Front, 0), vec![0, 1, 2]);
+        assert_eq!(lay_slots(18, 3, AirSpread::End, 0), vec![15, 16, 17]);
+        assert_eq!(lay_slots(18, 3, AirSpread::Even, 0), vec![0, 9, 17]);
+        assert_eq!(lay_slots(18, 2, AirSpread::Middle, 0), vec![8, 9]);
+        assert_eq!(lay_slots(18, 1, AirSpread::Front, 4), vec![4]);
+        let options = AirOptions::default();
+        assert_eq!(slot_count(&options), 18);
+        assert_eq!(slot_secs(&options, 0), 60.0, "the first slot launches a minute in");
+        assert_eq!(slot_secs(&options, 3), 1_800.0);
+    }
+
+    #[test]
+    fn slotted_sorties_launch_at_their_slots_and_the_file_keeps_them() {
+        let mut a = input(&one("NATO strike", true), 0, 1);
+        a.runs = 2;
+        a.slots = vec![0, 6];
+        a.weight = 7;
+        let mut b = input(&one("NATO strike", true), 1, 1);
+        b.slots = vec![0];
+        let options = AirOptions::default().for_generate();
+        let group = link_air_task(&[a.clone(), b], &options).unwrap();
+        // Two in the first slot: 1:00 and 30 s later; the second run at 1 h.
+        let mut marks: Vec<f64> = (1..=3)
+            .map(|k| {
+                only(&group, &format!("Mark {k}"))
+                    .property("Time")
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            })
+            .collect();
+        marks.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        assert_eq!(marks, vec![60.0, 90.0, 3_600.0]);
+        let starts = many(&group, "Plan 1 Start");
+        assert!(
+            starts[0].property("Desc").unwrap().contains("slots=0,6"),
+            "{:?}",
+            starts[0].property("Desc")
+        );
+        // Slots and Preference come back from the file.
+        let sortie = group
+            .children
+            .iter()
+            .find(|c| {
+                c.block_type == "Group"
+                    && starts[0].targets.iter().any(|t| {
+                        let mut hit = false;
+                        c.for_each(&mut |e| hit |= e.index == Some(*t));
+                        hit
+                    })
+            })
+            .unwrap();
+        assert_eq!(recall_sortie_slots(&group, sortie), Some(vec![0, 6]));
+        assert_eq!(recall_sortie_pref(&group, sortie), Some(7));
+    }
+
+    #[test]
+    fn a_slot_can_launch_fewer_than_it_holds() {
+        let mut a = input(&one("NATO strike", true), 0, 1);
+        a.slots = vec![0];
+        a.weight = 2;
+        let mut b = input(&one("NATO strike", true), 1, 1);
+        b.slots = vec![0];
+        b.weight = 8;
+        let mut options = AirOptions::default().for_generate();
+        // All launch by default: two marks, 30 s apart.
+        let group = link_air_task(&[a.clone(), b.clone()], &options).unwrap();
+        assert_eq!(many(&group, "Mark 2").len(), 1);
+        // One from slot 0: one shared mark and a draw between the two.
+        options.set_launches_in_slot(0, 1);
+        let group = link_air_task(&[a, b], &options).unwrap();
+        assert!(many(&group, "Mark 2").is_empty());
+        assert_eq!(only(&group, "Mark 1").property("Time"), Some("60"));
+        assert!(!many(&group, "Draw").is_empty() || !many(&group, "Draw 1").is_empty());
+        // The file keeps the slot's number.
+        let desc = options_desc(&options);
+        assert!(desc.contains("caps=0:1"), "{desc}");
+        let back = options_from_desc(desc.trim_matches('"')).unwrap();
+        assert_eq!(back.launches_in_slot(0), 1);
+        assert_eq!(back.launches_in_slot(3), 0);
+        // Strictly one package at a time: the single launch lock.
+        let strict = AirOptions {
+            one_at_a_time: true,
+            ..AirOptions::default()
+        };
+        assert!(!strict.for_generate().launch_while_active);
+        let group = link_air_task(&[input(&one("NATO strike", true), 0, 1)], &strict.for_generate()).unwrap();
+        assert_eq!(many(&group, "Hold Launches").len(), 1);
+        let back = options_from_desc(options_desc(&strict).trim_matches('"')).unwrap();
+        assert!(back.one_at_a_time);
+        assert!(AirOptions::default().for_generate().launch_while_active);
+    }
+
+    #[test]
+    fn scrambles_get_the_slots_between_timed_launches() {
+        // One launch at 1 h that is back at 1 h 40; scramble holds 15 min.
+        let open = scramble_open_windows(&[(3_600.0, 6_000.0)], 900.0, 600.0, 10_800.0);
+        // Closed from the 40 min slot edge (60 - 15 - 0.5 min, floored) to 1 h 40.
+        assert_eq!(open, vec![(0.0, 2_400.0), (6_000.0, 10_800.0)]);
+    }
+
+    #[test]
+    fn a_sortie_takes_dots_by_its_distribution() {
+        let dots = [0.0, 10.0, 20.0, 30.0, 40.0, 50.0];
+        assert_eq!(pick_dots(&dots, 2, AirSpread::Front), vec![0.0, 10.0]);
+        assert_eq!(pick_dots(&dots, 2, AirSpread::End), vec![40.0, 50.0]);
+        assert_eq!(pick_dots(&dots, 2, AirSpread::Middle), vec![20.0, 30.0]);
+        assert_eq!(pick_dots(&dots, 3, AirSpread::Even), vec![0.0, 30.0, 50.0]);
+        assert_eq!(pick_dots(&dots, 9, AirSpread::Even), dots.to_vec());
+    }
+
+    #[test]
     fn two_sorties_on_the_same_minute_launch_a_gap_apart() {
         let group = linked(2, &AirOptions::default());
         // Both ask for minute 1. The second waits LAUNCH_GAP_S, and both fly.
@@ -4871,12 +5694,18 @@ mod tests {
         a.start_min = Some(5);
         let mut b = input(&one("DPRK strike", false), 1, 1);
         b.start_min = Some(12);
-        let group = link_air_task(&[a.clone(), b.clone()], &AirOptions::default()).unwrap();
+        // A dot every minute, so each start is a dot of its own.
+        let every_minute = AirOptions {
+            period_min: 1,
+            ..AirOptions::default()
+        };
+        let group = link_air_task(&[a.clone(), b.clone()], &every_minute).unwrap();
         assert_eq!(only(&group, "Mark 1").property("Time"), Some("300"));
         assert_eq!(only(&group, "Mark 2").property("Time"), Some("720"));
+        // The test inputs carry Preference 1, so it is written too.
         assert_eq!(
             only(&group, "Plan 1 Start").property("Desc"),
-            Some("\"start=5\"")
+            Some("\"start=5 pref=1\"")
         );
         let sorties: Vec<&Il2Entity> = group
             .children
@@ -4990,7 +5819,8 @@ mod tests {
         let group = link_air_task(std::slice::from_ref(&plan), &options).unwrap();
         assert_eq!(many(&group, "MISSION END").len(), 3);
         assert_eq!(only(&group, "Mark 1").property("Time"), Some("0"));
-        assert_eq!(only(&group, "Mark 2").property("Time"), Some("1500"));
+        // Three of the six dots (0, 10, … 50 min), spread evenly.
+        assert_eq!(only(&group, "Mark 2").property("Time"), Some("1800"));
         assert_eq!(only(&group, "Mark 3").property("Time"), Some("3000"));
         assert!(many(&group, "Mark 4").is_empty());
         assert!(many(&group, "Draw").is_empty());
@@ -5393,6 +6223,7 @@ mod chain_tests {
                     runs: 1,
                     spread: AirSpread::Even,
                     start_min: Some(1),
+                    slots: Vec::new(),
                 }
             })
             .collect();
@@ -5542,6 +6373,7 @@ mod chain_tests {
                 runs: 1,
                 spread: AirSpread::Even,
                 start_min: None,
+                slots: Vec::new(),
             };
             let options = AirOptions {
                 trigger,

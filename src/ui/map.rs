@@ -334,6 +334,8 @@ pub(super) struct AirPackageDraft {
     pub target: Option<StrikeObjective>,
     pub home: PackageHome,
     pub altitude_m: u32,
+    /// Strike height in metres. 0 keeps the package's own height.
+    pub strike_altitude_m: u32,
     /// Patrol length. The gold bar on the timeline uses this.
     pub duration_min: u32,
     /// One or more points the CAP is centered on. Empty while editing keeps the map points.
@@ -426,6 +428,10 @@ pub(super) struct PlacedMission {
     /// Timer mode: minutes before this sortie's first mark. Marks that land
     /// within `airtask::LAUNCH_GAP_S` of another sortie's are pushed back.
     pub air_start_min: u32,
+    /// Timer mode: the time slot of each firing on the timeline. Empty (or a
+    /// count that no longer matches `air_runs`) lays them out from the start
+    /// and distribution; see [`sortie_slots`].
+    pub air_slots: Vec<u32>,
     pub air_enabled: bool,
     /// Strike file this sortie was loaded from, for the translation sidecar.
     pub air_path: Option<std::path::PathBuf>,
@@ -437,6 +443,43 @@ pub(super) struct PlacedMission {
     pub strike_cover: Vec<(f64, f64)>,
     /// Checked on the objective page. Its aircraft count toward the other side.
     pub objective_mission: bool,
+}
+
+/// The time slot of each of this sortie's firings: the ones placed on the
+/// timeline, or laid out from its start and distribution when there are none
+/// (or the number of firings changed). Always `air_runs` long, in order.
+pub(crate) fn sortie_slots(
+    options: &crate::airtask::AirOptions,
+    mission: &PlacedMission,
+) -> Vec<u32> {
+    let last = last_slot(options, mission);
+    let runs = mission.air_runs.max(1);
+    if mission.air_slots.len() == runs as usize {
+        // Placed by hand: kept, even past the last slot that finishes in
+        // time (the user's call); only the end of the timeline limits it.
+        let end = crate::airtask::slot_count(options) - 1;
+        let mut slots: Vec<u32> = mission.air_slots.iter().map(|s| (*s).min(end)).collect();
+        slots.sort_unstable();
+        return slots;
+    }
+    let first = f64::from(mission.air_start_min) * 60.0 / crate::airtask::slot_len_secs(options);
+    crate::airtask::lay_slots(last + 1, runs, mission.air_spread, first.floor() as u32)
+}
+
+/// How much of a sortie's flight may still be under way when the match
+/// ends: up to 15 % of it is cut off.
+const END_CUT: f64 = 0.15;
+
+/// The last time slot this sortie may launch in so that it is (nearly) done
+/// before the match ends: launch + 85 % of its flight time within the window.
+pub(crate) fn last_slot(options: &crate::airtask::AirOptions, mission: &PlacedMission) -> u32 {
+    let count = crate::airtask::slot_count(options);
+    let window = crate::airtask::slot_len_secs(options) * f64::from(count);
+    let flight = sortie_clock_secs(mission, &mission.root) * (1.0 - END_CUT);
+    (0..count)
+        .rev()
+        .find(|s| crate::airtask::slot_secs(options, *s) + flight <= window)
+        .unwrap_or(0)
 }
 
 /// A package with a heavy bomber (B-29) in it. Those fly the strike only:
@@ -462,6 +505,7 @@ pub(super) struct KeptSortieSettings {
     air_runs: u32,
     air_spread: crate::airtask::AirSpread,
     air_start_min: u32,
+    air_slots: Vec<u32>,
     air_enabled: bool,
     sequence: u32,
     hidden: bool,
@@ -476,6 +520,7 @@ impl KeptSortieSettings {
             air_runs: mission.air_runs,
             air_spread: mission.air_spread,
             air_start_min: mission.air_start_min,
+            air_slots: mission.air_slots.clone(),
             air_enabled: mission.air_enabled,
             sequence: mission.sequence,
             hidden: mission.hidden,
@@ -489,6 +534,7 @@ impl KeptSortieSettings {
         mission.air_runs = self.air_runs;
         mission.air_spread = self.air_spread;
         mission.air_start_min = self.air_start_min;
+        mission.air_slots = self.air_slots.clone();
         mission.air_enabled = self.air_enabled;
         mission.sequence = self.sequence;
         mission.hidden = self.hidden;
@@ -1773,6 +1819,20 @@ fn entity_may_skip(root: &crate::ast::Il2Entity) -> bool {
     root.find_by_name(crate::recon::RANDOMIZER_NAME).is_some()
 }
 
+/// Strike altitude slider range, metres.
+pub(super) const STRIKE_ALTITUDE_RANGE: std::ops::RangeInclusive<u32> = 300..=10_000;
+
+/// A strike package's height for the altitude slider.
+pub(super) fn strike_altitude(root: &crate::ast::Il2Entity) -> u32 {
+    crate::template::strike_altitude_m(root)
+        .unwrap_or(f64::from(crate::template::AIR_START_ALTITUDE_M))
+        .round()
+        .clamp(
+            f64::from(*STRIKE_ALTITUDE_RANGE.start()),
+            f64::from(*STRIKE_ALTITUDE_RANGE.end()),
+        ) as u32
+}
+
 pub(super) fn plane_altitude(root: &crate::ast::Il2Entity) -> u32 {
     let mut y = None;
     root.for_each(&mut |entity| {
@@ -2127,6 +2187,7 @@ struct StampedMission {
     runs: u32,
     spread: crate::airtask::AirSpread,
     start_min: Option<u32>,
+    slots: Vec<u32>,
     duration_s: f64,
 }
 
@@ -5344,6 +5405,7 @@ impl super::GroupGeneratorApp {
             target: None,
             home: PackageHome::Rear,
             altitude_m: 3000,
+            strike_altitude_m: 0,
             duration_min: 20,
             targets: Vec::new(),
             editing: None,
@@ -5400,6 +5462,7 @@ impl super::GroupGeneratorApp {
             target: None,
             home: PackageHome::Rear,
             altitude_m: 3000,
+            strike_altitude_m: 0,
             duration_min: 20,
             targets: Vec::new(),
             editing: None,
@@ -5461,6 +5524,7 @@ impl super::GroupGeneratorApp {
             target,
             home,
             altitude_m: altitude,
+            strike_altitude_m: 0,
             duration_min: if sweep {
                 mission.cap_minutes.clamp(1, 180)
             } else {
@@ -5470,6 +5534,84 @@ impl super::GroupGeneratorApp {
             editing: Some(index),
             as_objective,
         });
+    }
+
+    /// Air Support Library › Update: fly mission `index` with the package in
+    /// `path` instead (new aircraft, loadout and orders) and keep everything
+    /// placed for it: target or CAP point, home, time slots, launches,
+    /// preference and objective tie. For patching missions without setting
+    /// each one up again.
+    pub(super) fn update_mission_from_package(
+        &mut self,
+        index: usize,
+        path: &std::path::Path,
+        root: crate::ast::Il2Entity,
+    ) -> bool {
+        let Some(mission) = self.map_missions.get(index).cloned() else {
+            return false;
+        };
+        let file = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("the package")
+            .to_string();
+        if group_is_eastern(&root, path) != mission.eastern {
+            let side = if mission.eastern { "DPRK" } else { "NATO" };
+            self.status = Status::Error(format!(
+                "{file} flies for the other side. {} is a {side} mission.",
+                mission.name
+            ));
+            return false;
+        }
+        let sweep = mission.target_label == "Patrol" && mission.target_class.is_none();
+        self.edit_placed_mission(index);
+        let Some(draft) = self.air_draft.as_mut() else {
+            return false;
+        };
+        // The mission keeps its height, unless the new package swaps light
+        // aircraft for heavy bombers or back: then it flies the package's own.
+        if !sweep && package_is_heavy(&root) == package_is_heavy(&mission.root) {
+            draft.strike_altitude_m = strike_altitude(&mission.root);
+        }
+        draft.roots = vec![root];
+        draft.path = Some(path.to_path_buf());
+        draft.library = None;
+        if sweep {
+            // The new CAP patrols where the old one did.
+            draft.targets = vec![StrikeObjective {
+                label: "Patrol".into(),
+                class: StrikeTargetClass::Tanks,
+                x: mission.target_x,
+                z: mission.target_z,
+                may_not_spawn: false,
+            }];
+        } else if mission.strike_cover.len() > 1 {
+            // Several targets under one attack circle stay several.
+            draft.targets = mission
+                .strike_cover
+                .iter()
+                .map(|(x, z)| StrikeObjective {
+                    label: mission.target_label.clone(),
+                    class: mission.target_class.unwrap_or(StrikeTargetClass::Tanks),
+                    x: *x,
+                    z: *z,
+                    may_not_spawn: false,
+                })
+                .collect();
+        }
+        if !self.commit_air_package() {
+            self.air_draft = None;
+            return false;
+        }
+        let at = self.air_selected.unwrap_or(index);
+        if let Some(updated) = self.map_missions.get_mut(at) {
+            updated.target_label = mission.target_label.clone();
+        }
+        self.status = Status::Info(format!(
+            "{} now flies {file}. Its target, home, time slots and launch settings are kept.",
+            mission.name
+        ));
+        true
     }
 
     pub(super) fn duplicate_mission(&mut self, index: usize) {
@@ -6378,6 +6520,8 @@ impl super::GroupGeneratorApp {
                 self.status = Status::Error("This CAP has no Zone IN to place.".into());
                 return false;
             }
+        } else if draft.strike_altitude_m > 0 {
+            crate::template::set_strike_altitude(&mut root, f64::from(draft.strike_altitude_m));
         }
         let label = target.label.clone();
         // Edit keeps the sortie's launch settings and its objective tie.
@@ -6804,6 +6948,7 @@ impl super::GroupGeneratorApp {
                     runs: mission.air_runs.max(1),
                     spread: mission.air_spread,
                     start_min: Some(mission.air_start_min),
+                    slots: sortie_slots(&self.air_options, mission),
                 });
             } else {
                 let repeats = mission.air_runs.clamp(1, 3);
@@ -6820,6 +6965,7 @@ impl super::GroupGeneratorApp {
                         runs: 1,
                         spread: crate::airtask::AirSpread::Even,
                         start_min: None,
+                        slots: Vec::new(),
                     });
                 }
             }
@@ -8317,6 +8463,7 @@ impl super::GroupGeneratorApp {
             air_runs: 1,
             air_spread: crate::airtask::AirSpread::Even,
             air_start_min: crate::airtask::DEFAULT_START_MIN,
+            air_slots: Vec::new(),
             air_enabled: true,
             air_path: None,
             hidden: false,
@@ -8358,6 +8505,7 @@ impl super::GroupGeneratorApp {
             air_runs: 1,
             air_spread: crate::airtask::AirSpread::Even,
             air_start_min: crate::airtask::DEFAULT_START_MIN,
+            air_slots: Vec::new(),
             air_enabled: true,
             air_path: None,
             hidden: false,
@@ -10108,6 +10256,7 @@ impl super::GroupGeneratorApp {
                                 air_runs: 1,
                                 air_spread: crate::airtask::AirSpread::Even,
                                 air_start_min: crate::airtask::DEFAULT_START_MIN,
+                                air_slots: Vec::new(),
                                 air_enabled: true,
                                 air_path: None,
                                 hidden: false,
@@ -13100,21 +13249,8 @@ impl super::GroupGeneratorApp {
             } else {
                 slot.name.trim()
             };
-            let copy_n = crate::recon::army_copy_paths(&root).len();
-            let labels: Vec<String> = (0..copy_n)
-                .map(|k| {
-                    if copy_n == 1 {
-                        name.to_string()
-                    } else {
-                        format!("{name} {}", k + 1)
-                    }
-                })
-                .collect();
-            let recce_copies: Vec<crate::recce::RecceCopy<'_>> = labels
-                .iter()
-                .map(|label| crate::recce::RecceCopy { label })
-                .collect();
-            crate::recce::apply_recce(&mut root, slot.eastern, slot.recce, &recce_copies, text);
+            // Each copy's map tag is its main unit category (`recce::short_label`).
+            crate::recce::apply_recce(&mut root, slot.eastern, slot.recce, text);
             let country = country_for_coalition(slot.eastern, self.country);
             apply_overrides(&mut root, "", country);
             // Written into the generated .Group as a group name: keep "Eastern".
@@ -13776,6 +13912,7 @@ impl super::GroupGeneratorApp {
             air_runs: 1,
             air_spread: crate::airtask::AirSpread::Even,
             air_start_min: crate::airtask::DEFAULT_START_MIN,
+            air_slots: Vec::new(),
             air_enabled: true,
             air_path: None,
             hidden: false,
@@ -13818,6 +13955,7 @@ impl super::GroupGeneratorApp {
             air_runs: 1,
             air_spread: crate::airtask::AirSpread::Even,
             air_start_min: crate::airtask::DEFAULT_START_MIN,
+            air_slots: Vec::new(),
             air_enabled: true,
             air_path: None,
             hidden: false,
@@ -13924,6 +14062,11 @@ impl super::GroupGeneratorApp {
             let runs = mission.air_runs.max(1);
             let spread = mission.air_spread;
             let start_min = Some(mission.air_start_min);
+            let slots = if timer_only {
+                sortie_slots(&self.air_options, mission)
+            } else {
+                Vec::new()
+            };
             let duration_s = if timer_only {
                 sortie_clock_secs(mission, &clone)
             } else {
@@ -13939,6 +14082,7 @@ impl super::GroupGeneratorApp {
                     runs,
                     spread,
                     start_min,
+                    slots: slots.clone(),
                     duration_s,
                 });
             };
@@ -13979,6 +14123,7 @@ impl super::GroupGeneratorApp {
                         runs: item.runs.max(1),
                         spread: item.spread,
                         start_min: item.start_min,
+                        slots: item.slots.clone(),
                     });
                 } else {
                     let repeats = item.runs.clamp(1, 3);
@@ -13995,6 +14140,7 @@ impl super::GroupGeneratorApp {
                             runs: 1,
                             spread: crate::airtask::AirSpread::Even,
                             start_min: None,
+                            slots: Vec::new(),
                         });
                     }
                 }
@@ -14011,7 +14157,11 @@ impl super::GroupGeneratorApp {
             None
         } else {
             let scrambles = crate::scramble::request_counts(root);
-            match crate::airtask::link_air_task_with(&air_inputs, &self.air_options, scrambles) {
+            match crate::airtask::link_air_task_with(
+                &air_inputs,
+                &self.air_options.for_generate(),
+                scrambles,
+            ) {
                 Ok(group) => {
                     let minutes = self.air_options.window_min.clamp(5, 360);
                     let flights: u32 = air_inputs.iter().map(|item| item.runs.max(1)).sum();
@@ -14402,7 +14552,7 @@ impl super::GroupGeneratorApp {
         // Scrambles take Active at once credits like sorties.
         pack.notes.extend(crate::scramble::link_activation(
             &mut pack.root,
-            &self.air_options,
+            &self.air_options.for_generate(),
         ));
         let terrain_note = self.apply_terrain(&mut pack.root);
         // Each following group waits 0.5 s so zone arming and timers do not share a tick.
@@ -14431,6 +14581,7 @@ impl super::GroupGeneratorApp {
         // Sorties keep their saved logic: put right what older versions wrote.
         crate::template::repair_home_prox(&mut pack.root);
         crate::template::end_strikes_once(&mut pack.root);
+        crate::template::no_wait_going_home(&mut pack.root);
         let (_, kept) = crate::template::ground_ai_rtb(&mut pack.root);
         if kept > 0 {
             pack.notes.push(format!(
@@ -14444,6 +14595,11 @@ impl super::GroupGeneratorApp {
         if self.random_marks {
             let seed = self.marks_seed.unwrap_or_else(Self::placement_seed);
             crate::marks::shuffle_flight_marks(&mut pack.root, seed);
+        }
+        // The game frames its map from what the mission places: keep the
+        // logic inside the AO. Units, waypoints and icons stay where they are.
+        if !self.ao_covers_the_whole_map() {
+            crate::ao_inside::pull_logic_inside(&mut pack.root, self.front_aabb);
         }
         let text = serialize_group(&pack.root);
         for ext in LANG_EXTS {
@@ -14838,6 +14994,10 @@ impl super::GroupGeneratorApp {
         for mission in self.map_missions.iter_mut().filter(|m| m.air_task) {
             mission.air_start_min =
                 crate::airtask::recall_sortie_start(&entity, &mission.root).unwrap_or(first_wait);
+            mission.air_slots =
+                crate::airtask::recall_sortie_slots(&entity, &mission.root).unwrap_or_default();
+            mission.air_weight =
+                crate::airtask::recall_sortie_pref(&entity, &mission.root).unwrap_or(5);
         }
 
         let mut parts = Vec::new();
@@ -15906,6 +16066,7 @@ mod tests {
             air_runs: 1,
             air_spread: crate::airtask::AirSpread::Even,
             air_start_min: crate::airtask::DEFAULT_START_MIN,
+            air_slots: Vec::new(),
             air_enabled: true,
             air_path: None,
             hidden: false,
@@ -16090,6 +16251,7 @@ mod tests {
             air_runs: 1,
             air_spread: crate::airtask::AirSpread::Even,
             air_start_min: crate::airtask::DEFAULT_START_MIN,
+            air_slots: Vec::new(),
             air_enabled: true,
             air_path: None,
             hidden: false,
@@ -16796,6 +16958,7 @@ mod tests {
             air_runs: 1,
             air_spread: crate::airtask::AirSpread::Even,
             air_start_min: crate::airtask::DEFAULT_START_MIN,
+            air_slots: Vec::new(),
             air_enabled: true,
             air_path: None,
             hidden: false,
@@ -17005,6 +17168,7 @@ mod tests {
             target: None,
             home: PackageHome::Rear,
             altitude_m: 3000,
+            strike_altitude_m: 0,
             duration_min: 20,
             targets: Vec::new(),
             editing: None,
@@ -17049,6 +17213,7 @@ mod tests {
                 target: None,
                 home: PackageHome::Rear,
                 altitude_m: 4000,
+                strike_altitude_m: 0,
                 duration_min: 20,
                 targets: Vec::new(),
                 editing: None,
@@ -17341,6 +17506,7 @@ mod tests {
             air_runs: runs,
             air_spread: crate::airtask::AirSpread::Even,
             air_start_min: 1,
+            air_slots: Vec::new(),
             air_enabled: true,
             air_path: None,
             hidden: false,
@@ -17402,6 +17568,44 @@ mod tests {
         let mut both = vec![placed_strike("Raid", 1), ticked];
         super::merge_matching_sorties(&mut both);
         assert_eq!(both.len(), 2);
+    }
+
+    /// The game frames its map from what the mission places. Logic far
+    /// outside the AO moves in; the aircraft and their route stay where the
+    /// user put them (Erik, 2026-12-18).
+    #[test]
+    fn logic_moves_inside_the_ao_and_placed_things_stay() {
+        let mut strike = placed_strike("Raid", 1);
+        strike.start_x = 60_000.0;
+        strike.objective_mission = true;
+        let mut app = map_app(vec![strike]);
+        app.objective_dprk_mission = 2;
+        let ao = app.front_aabb;
+        let built = app.build_base_map().unwrap();
+        let root = crate::parser::parse_group_file(&built.text).unwrap();
+        let mut planes_outside = 0;
+        let mut home_outside = false;
+        let mut logic = 0;
+        root.for_each(&mut |e| {
+            let Some((x, z)) = e.pos_xz() else {
+                return;
+            };
+            match e.block_type.as_str() {
+                "Plane" if !ao.contains(x, z) => planes_outside += 1,
+                "MCU_Waypoint" if e.name() == Some("WP 2") => {
+                    home_outside |= (x - 60_000.0).abs() < 1.0 && !ao.contains(x, z);
+                }
+                "MCU_Timer" | "MCU_Counter" | "MCU_Activate" | "MCU_Deactivate"
+                | "MCU_Delete" | "MCU_Proximity" | "MCU_TR_MissionBegin" => {
+                    logic += 1;
+                    assert!(ao.contains(x, z), "{} {:?} at ({x}, {z})", e.block_type, e.name());
+                }
+                _ => {}
+            }
+        });
+        assert!(logic > 20);
+        assert!(planes_outside > 0, "the aircraft start where they were placed");
+        assert!(home_outside, "the home waypoint was not moved");
     }
 
     /// The sorties were copied out of the file before its objective links were

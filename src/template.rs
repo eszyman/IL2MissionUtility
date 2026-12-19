@@ -2886,6 +2886,56 @@ fn desc_text(entity: &Il2Entity) -> &str {
     entity.property("Desc").unwrap_or("").trim().trim_matches('"')
 }
 
+/// Re-forms for home that wait for wingmen, in sorties saved with older
+/// logic: a Formation command reached through timers (at most four hops)
+/// from a timer that also gives a Force Complete. They are written with
+/// `WaitForWingmen 0`, as [`is_return_formation`] writes new ones. Returns
+/// how many changed.
+pub fn no_wait_going_home(root: &mut Il2Entity) -> usize {
+    use std::collections::{HashMap, HashSet};
+    let mut kind: HashMap<i32, String> = HashMap::new();
+    let mut targets: HashMap<i32, Vec<i32>> = HashMap::new();
+    root.for_each(&mut |e| {
+        if let Some(i) = e.index {
+            kind.insert(i, e.block_type.clone());
+            targets.insert(i, e.targets.clone());
+        }
+    });
+    let is = |i: &i32, k: &str| kind.get(i).is_some_and(|b| b == k);
+    let mut hit: HashSet<i32> = HashSet::new();
+    for (id, out) in &targets {
+        if !is(id, "MCU_Timer") || !out.iter().any(|t| is(t, "MCU_CMD_ForceComplete")) {
+            continue;
+        }
+        let mut frontier: Vec<i32> = out.clone();
+        let mut seen: HashSet<i32> = HashSet::new();
+        for _ in 0..4 {
+            let mut next = Vec::new();
+            for t in frontier {
+                if !seen.insert(t) {
+                    continue;
+                }
+                if is(&t, "MCU_CMD_Formation") {
+                    hit.insert(t);
+                } else if is(&t, "MCU_Timer") {
+                    next.extend(targets.get(&t).into_iter().flatten().copied());
+                }
+            }
+            frontier = next;
+        }
+    }
+    let mut changed = 0;
+    root.for_each_mut(&mut |e| {
+        if e.index.is_some_and(|i| hit.contains(&i))
+            && e.property("WaitForWingmen").map(str::trim) != Some("0")
+        {
+            e.set_property("WaitForWingmen", "0");
+            changed += 1;
+        }
+    });
+    changed
+}
+
 /// Turn AI RTB off on every aircraft under `root` that the user did not tick
 /// it for. With it on, an aircraft that is damaged, or out of fuel or
 /// ammunition, leaves its orders and lands at the nearest runway of either
@@ -3005,14 +3055,9 @@ pub fn end_strikes_once(root: &mut Il2Entity) -> usize {
     walk(root, &mut next)
 }
 
-/// Put right every [`WP2_PROX`] in a saved group. Until 2026-12-16 it also
-/// carried `PlaneCoalitions`, and any friendly aircraft near the lead ended
-/// the strike and took its aircraft away. The distance was the waypoint's area
-/// without the flight's height, so the mark on the ground was out of reach or
-/// the circle around it too small. Returns how many changed.
-pub fn repair_home_prox(root: &mut Il2Entity) -> usize {
-    let mut fixed = 0usize;
-    // The home order arms the proximity and gives the waypoint: same timer.
+/// The waypoint Area each [`WP2_PROX`] goes with, by the proximity's index.
+/// The home order arms the proximity and gives the waypoint: same timer.
+fn home_prox_areas(root: &Il2Entity) -> HashMap<i32, f64> {
     let mut area: HashMap<i32, f64> = HashMap::new();
     root.for_each(&mut |e| {
         if e.block_type == "MCU_Waypoint"
@@ -3029,6 +3074,92 @@ pub fn repair_home_prox(root: &mut Il2Entity) -> usize {
             bubble.extend(e.targets.iter().map(|id| (*id, *reach)));
         }
     });
+    bubble
+}
+
+/// Lowest height [`set_strike_altitude`] puts a strike at, metres.
+pub const STRIKE_MIN_ALTITUDE_M: f64 = 300.0;
+
+fn ypos(e: &Il2Entity) -> Option<f64> {
+    e.property("YPos").and_then(|v| v.trim().parse::<f64>().ok())
+}
+
+fn plane_starts_in_air(e: &Il2Entity) -> bool {
+    e.property("StartType")
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .is_none_or(|v| PlaneStart::from_i32(v) == PlaneStart::Air)
+}
+
+/// The height a strike package flies at: its first airborne aircraft, or,
+/// when every aircraft starts on the ground, its first waypoint.
+pub fn strike_altitude_m(root: &Il2Entity) -> Option<f64> {
+    let mut plane = None;
+    let mut waypoint = None;
+    root.for_each(&mut |e| {
+        if plane.is_none() && e.block_type == "Plane" && plane_starts_in_air(e) {
+            plane = ypos(e);
+        }
+        if waypoint.is_none() && e.block_type == "MCU_Waypoint" {
+            waypoint = ypos(e);
+        }
+    });
+    plane.or(waypoint)
+}
+
+/// Move a strike package up or down so it flies at `altitude_m`. Everything
+/// airborne moves by the same amount, so escorts and stacked boxes keep
+/// their spacing: air-started aircraft (never above their ceiling), the
+/// waypoints, and the [`WP2_PROX`] above home, whose reach is worked out
+/// again for the new height. Aircraft on the ground and the marks stay.
+/// Returns false when nothing moved.
+pub fn set_strike_altitude(root: &mut Il2Entity, altitude_m: f64) -> bool {
+    let Some(now) = strike_altitude_m(root) else {
+        return false;
+    };
+    let delta = altitude_m.max(STRIKE_MIN_ALTITUDE_M) - now;
+    if delta.abs() < 0.5 {
+        return false;
+    }
+    let moved = |y: f64| (y + delta).max(STRIKE_MIN_ALTITUDE_M);
+    root.for_each_mut(&mut |e| {
+        let Some(y) = ypos(e) else {
+            return;
+        };
+        let to = match e.block_type.as_str() {
+            "Plane" if plane_starts_in_air(e) => {
+                let ceiling = e
+                    .property("Script")
+                    .map(|s| f64::from(crate::model_spec::ceiling_m(s.trim().trim_matches('"'))))
+                    .unwrap_or(f64::MAX);
+                moved(y).min(ceiling)
+            }
+            "MCU_Waypoint" => moved(y),
+            "MCU_Proximity" if e.name().is_some_and(|n| n.starts_with(WP2_PROX)) => moved(y),
+            _ => return,
+        };
+        e.set_property("YPos", format!("{to:.3}"));
+    });
+    let areas = home_prox_areas(root);
+    root.for_each_mut(&mut |e| {
+        if e.block_type != "MCU_Proximity" || !e.name().is_some_and(|n| n.starts_with(WP2_PROX)) {
+            return;
+        }
+        let (Some(height), Some(area)) = (ypos(e), e.index.and_then(|id| areas.get(&id))) else {
+            return;
+        };
+        e.set_property("Distance", format!("{:.0}", (area + 100.0).hypot(height)));
+    });
+    true
+}
+
+/// Put right every [`WP2_PROX`] in a saved group. Until 2026-12-16 it also
+/// carried `PlaneCoalitions`, and any friendly aircraft near the lead ended
+/// the strike and took its aircraft away. The distance was the waypoint's area
+/// without the flight's height, so the mark on the ground was out of reach or
+/// the circle around it too small. Returns how many changed.
+pub fn repair_home_prox(root: &mut Il2Entity) -> usize {
+    let mut fixed = 0usize;
+    let bubble = home_prox_areas(root);
     root.for_each_mut(&mut |e| {
         if e.block_type != "MCU_Proximity"
             || e.objects.len() < 2
@@ -6175,6 +6306,13 @@ pub fn generate_template(opts: &TemplateOptions) -> Result<Il2Entity, String> {
                 oz,
             );
             cmd.set_objects(command_object_ids(order, si, &placed));
+            if is_return_formation(&seat.orders, orig_i) {
+                // On the way home nobody waits for the formation: the lead
+                // flies on and the others catch up. A lead that waited
+                // circled the target while bombers still on their own runs
+                // came back.
+                cmd.set_property("WaitForWingmen", "0");
+            }
             if order.kind == OrderKind::Cover {
                 wire_other_unit(&mut cmd, &placed, &opts.seats, si, order.cover_lead);
                 let group = i32::from(lead_has_followers(&opts.seats, si));
@@ -8798,6 +8936,20 @@ fn wire_other_unit(
         return;
     }
     cmd.set_targets(vec![placed[other].entity_id]);
+}
+
+/// A Formation order after the flight's attack (an Attack Area, Time on
+/// Target or Force Complete earlier in its orders): the re-form for home.
+fn is_return_formation(orders: &[OrderSpec], index: usize) -> bool {
+    orders
+        .get(index)
+        .is_some_and(|o| o.kind == OrderKind::Formation)
+        && orders[..index].iter().any(|o| {
+            matches!(
+                o.kind,
+                OrderKind::AttackArea | OrderKind::TimeOnTarget | OrderKind::ForceComplete
+            )
+        })
 }
 
 fn build_order(

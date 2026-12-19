@@ -444,8 +444,6 @@ struct FlightEstimate {
     /// Preference (1–10) when marks share a minute.
     chance: u32,
     runs: u32,
-    spread: airtask::AirSpread,
-    start: u32,
 }
 
 fn waypoint_kmh(group: &crate::ast::Il2Entity) -> f64 {
@@ -499,8 +497,6 @@ fn flight_estimates(missions: &[map::PlacedMission]) -> Vec<FlightEstimate> {
             secs: mission_flight_secs(mission),
             chance: mission.air_weight.max(1) as u32,
             runs: mission.air_runs.max(1),
-            spread: mission.air_spread,
-            start: mission.air_start_min,
         })
         .collect()
 }
@@ -508,74 +504,621 @@ fn flight_estimates(missions: &[map::PlacedMission]) -> Vec<FlightEstimate> {
 /// Timer mode: each included mission's marks after the launch gap pushes
 /// close ones apart, the way Generate writes them. Same order as
 /// `flight_estimates`.
-fn timer_schedules(options: &AirOptions, flights: &[FlightEstimate]) -> Vec<Vec<f64>> {
-    airtask::stagger_marks(
+fn timer_schedules(
+    options: &AirOptions,
+    missions: &[map::PlacedMission],
+    flights: &[FlightEstimate],
+) -> Vec<Vec<f64>> {
+    airtask::dot_marks_by(
         &flights
             .iter()
             .map(|flight| {
-                airtask::sortie_marks_from(options, Some(flight.start), flight.runs, flight.spread)
+                map::sortie_slots(options, &missions[flight.index])
+                    .into_iter()
+                    .map(|slot| airtask::slot_secs(options, slot))
+                    .collect()
             })
             .collect::<Vec<_>>(),
+        &airtask::dot_sides(
+            options,
+            &flights
+                .iter()
+                .map(|flight| !flight.eastern)
+                .collect::<Vec<_>>(),
+        ),
+        &|t| options.launches_at(t),
     )
 }
 
-/// "1:30" for 90 seconds.
-fn clock_text(secs: f64) -> String {
-    let total = secs.round().max(0.0) as u64;
-    format!("{}:{:02}", total / 60, total % 60)
+/// `text` cut to `max` characters with an ellipsis.
+fn short_label(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let cut: String = text.chars().take(max.saturating_sub(1)).collect();
+        format!("{cut}…")
+    }
 }
 
-/// Where mission `i` actually launches, and who pushed it back.
-fn start_note(options: &AirOptions, missions: &[map::PlacedMission], i: usize) -> String {
-    let flights = flight_estimates(missions);
-    let Some(row) = flights.iter().position(|flight| flight.index == i) else {
-        return "Left out of the mission, so it never launches.".into();
-    };
-    let staggered = timer_schedules(options, &flights);
-    let asked = airtask::sortie_marks_from(
-        options,
-        Some(flights[row].start),
-        flights[row].runs,
-        flights[row].spread,
-    );
-    let got = &staggered[row];
-    let first = got.first().copied().unwrap_or(0.0);
-    let moved = got
-        .iter()
-        .zip(asked.iter())
-        .filter(|(a, b)| (*a - *b).abs() >= 0.5)
-        .count();
-    if moved == 0 {
-        return format!("First launch at {}.", clock_text(first));
+/// Chance that entry `i` is among `k` drawn one after another by weight,
+/// without repeats (the in-game draw: a winner leaves, the rest draw again).
+fn drawn_chance(weights: &[f64], i: usize, k: usize) -> f64 {
+    if k == 0 || weights.is_empty() {
+        return 0.0;
     }
-    // The mark it waited behind: the latest one before it, from any mission.
-    let behind = staggered
+    if k >= weights.len() {
+        return 1.0;
+    }
+    let total: f64 = weights.iter().sum();
+    if total <= 0.0 {
+        return 0.0;
+    }
+    let mut p = weights[i] / total;
+    for j in 0..weights.len() {
+        if j == i {
+            continue;
+        }
+        let rest: Vec<f64> = weights
+            .iter()
+            .enumerate()
+            .filter(|(m, _)| *m != j)
+            .map(|(_, w)| *w)
+            .collect();
+        let at = if i > j { i - 1 } else { i };
+        p += weights[j] / total * drawn_chance(&rest, at, k - 1);
+    }
+    p
+}
+
+/// One time slot where several sorties of a side wait: who is in it, how
+/// many launch, and each one's chance.
+struct SlotDraw {
+    slot: u32,
+    eastern: bool,
+    /// (mission, run, chance 0..1)
+    members: Vec<(usize, usize, f64)>,
+    launches: u32,
+}
+
+/// Every slot shared by more than one launch of a side, with the chances
+/// from Preference and the slot's launch count.
+fn slot_draws(options: &AirOptions, missions: &[map::PlacedMission]) -> Vec<SlotDraw> {
+    let mut groups: Vec<SlotDraw> = Vec::new();
+    for (i, mission) in missions.iter().enumerate() {
+        if !mission.air_task || !mission.air_enabled {
+            continue;
+        }
+        let eastern = mission.eastern && !options.dots_shared;
+        for (run, slot) in map::sortie_slots(options, mission).into_iter().enumerate() {
+            match groups.iter_mut().find(|g| g.slot == slot && g.eastern == eastern) {
+                Some(g) => g.members.push((i, run, 1.0)),
+                None => groups.push(SlotDraw {
+                    slot,
+                    eastern,
+                    members: vec![(i, run, 1.0)],
+                    launches: options.launches_in_slot(slot),
+                }),
+            }
+        }
+    }
+    groups.retain(|g| g.members.len() > 1);
+    for g in &mut groups {
+        let draws = airtask::dot_draws(g.launches, g.members.len());
+        let weights: Vec<f64> = g
+            .members
+            .iter()
+            .map(|(i, _, _)| f64::from(missions[*i].air_weight.clamp(1, 10)))
+            .collect();
+        for k in 0..g.members.len() {
+            g.members[k].2 = drawn_chance(&weights, k, draws);
+        }
+    }
+    groups.sort_by_key(|g| (g.slot, g.eastern));
+    groups
+}
+
+/// Launches that find their side full (row, run), and the (launch, back)
+/// times of the ones that fly.
+type SlotOccupancy = (std::collections::HashSet<(usize, usize)>, Vec<(f64, f64)>);
+
+/// Which launches find their side full (they miss their slot), and the
+/// (launch, back) times of the ones that fly, as the credits work in game.
+fn slot_occupancy(
+    options: &AirOptions,
+    missions: &[map::PlacedMission],
+    flights: &[FlightEstimate],
+    schedules: &[Vec<f64>],
+    draws: &[SlotDraw],
+    slot_s: f64,
+) -> SlotOccupancy {
+    // Who is airborne when, for the side-full check (as the credits work).
+    // A slot that draws k of its packages takes k places at most, for as
+    // long as its longest flight (whichever wins); left-out sorties take none.
+    let mut group_of: std::collections::HashMap<(usize, usize), usize> = Default::default();
+    for (g, d) in draws.iter().enumerate() {
+        if (airtask::dot_draws(d.launches, d.members.len())) < d.members.len() {
+            for (m, run, _) in &d.members {
+                group_of.insert((*m, *run), g);
+            }
+        }
+    }
+    let mut events: Vec<(f64, usize, usize)> = Vec::new();
+    for (row, marks) in schedules.iter().enumerate() {
+        if !missions[flights[row].index].air_enabled {
+            continue;
+        }
+        for (run, mark) in marks.iter().enumerate() {
+            events.push((*mark, row, run));
+        }
+    }
+    events.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut misses: std::collections::HashSet<(usize, usize)> = Default::default();
+    let mut airborne: Vec<(f64, bool)> = Vec::new();
+    let mut flown: Vec<(f64, f64)> = Vec::new();
+    let mut groups_done: std::collections::HashSet<usize> = Default::default();
+    let row_of: std::collections::HashMap<usize, usize> =
+        flights.iter().enumerate().map(|(row, f)| (f.index, row)).collect();
+    for (time, row, run) in &events {
+        airborne.retain(|(done, _)| *done > *time);
+        let flight = &flights[*row];
+        let room = |airborne: &Vec<(f64, bool)>| -> u32 {
+            if options.one_at_a_time {
+                1u32.saturating_sub(airborne.len() as u32)
+            } else {
+                let cap = if flight.eastern {
+                    options.dprk_active
+                } else {
+                    options.nato_active
+                };
+                let out = airborne
+                    .iter()
+                    .filter(|(_, e)| *e == flight.eastern)
+                    .count() as u32;
+                cap.max(1).saturating_sub(out)
+            }
+        };
+        if let Some(&g) = group_of.get(&(flight.index, *run)) {
+            if !groups_done.insert(g) {
+                continue;
+            }
+            let d = &draws[g];
+            let take = (airtask::dot_draws(d.launches, d.members.len()) as u32).min(room(&airborne));
+            if take == 0 {
+                for (m, r, _) in &d.members {
+                    if let Some(row) = row_of.get(m) {
+                        misses.insert((*row, *r));
+                    }
+                }
+                continue;
+            }
+            let longest = d
+                .members
+                .iter()
+                .filter_map(|(m, _, _)| row_of.get(m).map(|row| flights[*row].secs))
+                .fold(0.0, f64::max);
+            for _ in 0..take {
+                airborne.push((time + longest.max(slot_s.min(600.0)), flight.eastern));
+            }
+            flown.push((*time, time + longest));
+            continue;
+        }
+        if room(&airborne) == 0 {
+            misses.insert((*row, *run));
+        } else {
+            let back = time + flight.secs.max(slot_s.min(600.0));
+            airborne.push((back, flight.eastern));
+            flown.push((*time, time + flight.secs));
+        }
+    }
+    (misses, flown)
+}
+
+/// One scramble row on the slot timeline: its label and side.
+struct ScrambleRow {
+    label: String,
+    eastern: bool,
+}
+
+/// What the slot timeline did this frame.
+#[derive(Default)]
+struct SlotTimelineOut {
+    /// A row or block was clicked: that mission.
+    clicked: Option<usize>,
+    /// A block was dragged to another slot.
+    moved: bool,
+    /// A slot's launch count was clicked: (slot, new count, 0 = all).
+    launches: Option<(u32, u32)>,
+    /// A slot's count was dragged: every launch in it moves (from, to).
+    column: Option<(u32, u32)>,
+}
+
+/// Width of the name column on the slot timeline.
+const SLOT_LABEL_W: f32 = 150.0;
+/// Height of the launches-per-slot strip above the rows.
+const SLOT_STRIP_H: f32 = 20.0;
+
+/// The timer timeline: the mission split into time slots, one row per
+/// sortie with a block for every firing in its slot (drag a block to move
+/// it), and a row per side for airbase scrambles showing the windows they
+/// may go up in. A block drawn hollow misses its slot: its side is full.
+fn slot_timeline(
+    ui: &mut egui::Ui,
+    options: &AirOptions,
+    missions: &mut [map::PlacedMission],
+    selected: Option<usize>,
+    scrambles: &[ScrambleRow],
+    hold_s: f64,
+) -> SlotTimelineOut {
+    let mut out = SlotTimelineOut::default();
+    let count = airtask::slot_count(options);
+    let slot_s = airtask::slot_len_secs(options);
+    let window_s = slot_s * f64::from(count);
+    let flights = flight_estimates(missions);
+    let schedules = timer_schedules(options, missions, &flights);
+    let window_label = format!("{count} slots of {} min", options.slot_min);
+    shell::section_title(ui, "Timeline", Some(&window_label));
+    let rows = flights.len() + scrambles.len();
+    let draws = slot_draws(options, missions);
+    let chance: std::collections::HashMap<(usize, usize), f64> = draws
         .iter()
-        .enumerate()
-        .filter(|(other, _)| *other != row)
-        .flat_map(|(other, marks)| marks.iter().map(move |mark| (*mark, other)))
-        .filter(|(mark, _)| *mark < first && first - *mark <= airtask::LAUNCH_GAP_S + 0.5)
-        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(_, other)| flights[other].name.clone());
-    let lead = match (asked.first(), behind) {
-        (Some(want), Some(name)) if (first - want).abs() >= 0.5 => format!(
-            "First launch at {}, not {}: it waits {} s after {name} so the game loads one flight at a time.",
-            clock_text(first),
-            clock_text(*want),
-            airtask::LAUNCH_GAP_S as u32
-        ),
-        _ => format!("First launch at {}.", clock_text(first)),
-    };
-    let later = if got.len() > 1 && moved > usize::from((first - asked[0]).abs() >= 0.5) {
+        .flat_map(|g| g.members.iter().map(|(i, run, p)| ((*i, *run), *p)))
+        .collect();
+    let height = 24.0 + SLOT_STRIP_H + rows.max(1) as f32 * TIMELINE_ROW + 22.0;
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let label = FontId::new(12.0, FontFamily::Proportional);
+    let bold = FontId::new(12.0, theme::bold_family());
+    let x0 = rect.left() + SLOT_LABEL_W;
+    let x1 = rect.right() - 6.0;
+    let top = rect.top() + 20.0 + SLOT_STRIP_H;
+    let slot_w = (x1 - x0) / count as f32;
+    let at = |secs: f64| x0 + ((secs / window_s).clamp(0.0, 1.0) as f32) * (x1 - x0);
+    let slot_of = |x: f32| (((x - x0) / slot_w).floor().max(0.0) as u32).min(count - 1);
+    let row_y = |row: usize| top + row as f32 * TIMELINE_ROW;
+    // Slot grid and time labels (every 30 min, or every slot when sparse).
+    let label_every = ((30 / options.slot_min.max(1)).max(1)) as usize;
+    for k in 0..=count {
+        let x = x0 + k as f32 * slot_w;
+        let strong = (k as usize).is_multiple_of(label_every);
+        painter.line_segment(
+            [
+                Pos2::new(x, top - 4.0),
+                Pos2::new(x, top + rows.max(1) as f32 * TIMELINE_ROW),
+            ],
+            Stroke::new(
+                1.0_f32,
+                if strong {
+                    c::NEUTRAL_700.linear_multiply(0.6)
+                } else {
+                    c::NEUTRAL_700.linear_multiply(0.2)
+                },
+            ),
+        );
+        if strong {
+            painter.text(
+                Pos2::new(x, rect.top() + 2.0),
+                Align2::CENTER_TOP,
+                mission_time(slot_s * k as f64),
+                label.clone(),
+                c::NEUTRAL_700,
+            );
+        }
+    }
+    // Launches per slot, shown where a slot holds more than one launch of a
+    // side; a click cycles all → 1 → 2 … → all.
+    let strip_y = rect.top() + 20.0;
+    let mut shown: std::collections::HashSet<u32> = Default::default();
+    for g in &draws {
+        if !shown.insert(g.slot) {
+            continue;
+        }
+        let most = draws
+            .iter()
+            .filter(|d| d.slot == g.slot)
+            .map(|d| d.members.len() as u32)
+            .max()
+            .unwrap_or(1);
+        let cell = Rect::from_min_max(
+            Pos2::new(x0 + g.slot as f32 * slot_w + 1.0, strip_y),
+            Pos2::new(x0 + (g.slot + 1) as f32 * slot_w - 1.0, strip_y + SLOT_STRIP_H - 2.0),
+        );
+        let resp = ui
+            .interact(cell, ui.id().with(("slot_cap", g.slot)), Sense::click_and_drag())
+            .on_hover_text(format!(
+                "{} launches wait in this slot. Click to set how many of each side launch from it: all, or 1, 2 … picked by Preference. Drag to move the whole slot left or right.",
+                draws
+                    .iter()
+                    .filter(|d| d.slot == g.slot)
+                    .map(|d| d.members.len())
+                    .sum::<usize>()
+            ));
+        let now = g.launches;
+        let text = if now == 0 || now >= most {
+            "all".to_string()
+        } else {
+            format!("{now} of {most}")
+        };
+        let fill = if resp.hovered() {
+            c::ACCENT.linear_multiply(0.25)
+        } else {
+            c::NEUTRAL_700.linear_multiply(0.12)
+        };
+        painter.rect_filled(cell, 3.0, fill);
+        painter.text(cell.center(), Align2::CENTER_CENTER, text, label.clone(), c::TEXT);
+        if resp.dragged()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            // The whole column moves; the user may put it anywhere.
+            let to = slot_of(pos.x);
+            // Show where the column will land; it moves on release.
+            let ghost = Rect::from_min_max(
+                Pos2::new(x0 + to as f32 * slot_w + 1.0, strip_y),
+                Pos2::new(x0 + (to + 1) as f32 * slot_w - 1.0, rect.bottom() - 20.0),
+            );
+            painter.rect_stroke(ghost, 3.0, Stroke::new(2.0_f32, c::ACCENT), egui::StrokeKind::Inside);
+            ui.ctx().data_mut(|d| d.insert_temp(ui.id().with("slot_column_to"), to));
+        }
+        if resp.drag_stopped() {
+            let to = ui
+                .ctx()
+                .data(|d| d.get_temp::<u32>(ui.id().with("slot_column_to")))
+                .unwrap_or(g.slot);
+            if to != g.slot {
+                out.column = Some((g.slot, to));
+            }
+        }
+        if resp.clicked() {
+            let next = if now == 0 || now >= most {
+                1
+            } else if now + 1 >= most {
+                0
+            } else {
+                now + 1
+            };
+            out.launches = Some((g.slot, next));
+        }
+    }
+    let (misses, flown) = slot_occupancy(options, missions, &flights, &schedules, &draws, slot_s);
+    // Every mark also rolls the overall launch chance.
+    let overall = f64::from(overall_launch_pct(options)) / 100.0;
+    let gold = Color32::from_rgba_unmultiplied(196, 148, 58, 90);
+    let hover = response.hover_pos();
+    for (row, flight) in flights.iter().enumerate() {
+        let y = row_y(row);
+        let band = Rect::from_min_max(Pos2::new(rect.left(), y), Pos2::new(x1, y + TIMELINE_ROW));
+        let is_selected = selected == Some(flight.index);
+        if is_selected {
+            painter.rect_filled(band, 2.0, c::ACCENT.linear_multiply(0.15));
+        } else if hover.is_some_and(|p| band.contains(p)) {
+            painter.rect_filled(band, 2.0, c::ACCENT.linear_multiply(0.06));
+        }
+        let side = if flight.eastern { c::DPRK } else { c::NATO };
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(rect.left(), y + 6.0),
+                Pos2::new(rect.left() + 4.0, y + 22.0),
+            ),
+            1.0,
+            side,
+        );
+        let enabled = missions[flight.index].air_enabled;
+        let name_resp = ui.interact(
+            Rect::from_min_max(
+                Pos2::new(rect.left(), y),
+                Pos2::new(x0 - 2.0, y + TIMELINE_ROW),
+            ),
+            ui.id().with(("slot_row", flight.index)),
+            Sense::click(),
+        );
+        if name_resp.clicked() {
+            out.clicked = Some(flight.index);
+        }
+        let name = if flight.runs > 1 {
+            format!("{} ×{}", flight.name, flight.runs)
+        } else {
+            flight.name.clone()
+        };
+        painter.text(
+            Pos2::new(rect.left() + 8.0, y + TIMELINE_ROW / 2.0),
+            Align2::LEFT_CENTER,
+            short_label(&name, 22),
+            if is_selected {
+                bold.clone()
+            } else {
+                label.clone()
+            },
+            if enabled { c::TEXT } else { c::NEUTRAL_700 },
+        );
+        let marks = &schedules[row];
+        // Route time behind each block, faint.
+        for mark in marks {
+            if flight.secs > 0.0 {
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(at(*mark), y + 11.0),
+                        Pos2::new(at(mark + flight.secs), y + 17.0),
+                    ),
+                    1.0,
+                    gold,
+                );
+            }
+        }
+        let mut slots = map::sortie_slots(options, &missions[flight.index]);
+        // Past this slot the sortie would still be flying at match end.
+        let last_ok = map::last_slot(options, &missions[flight.index]);
+        if last_ok + 1 < count {
+            let late = Rect::from_min_max(
+                Pos2::new(x0 + (last_ok + 1) as f32 * slot_w, y + 2.0),
+                Pos2::new(x1, y + TIMELINE_ROW - 2.0),
+            );
+            painter.rect_filled(late, 0.0, c::NEUTRAL_700.linear_multiply(0.08));
+        }
+        let mut moved = false;
+        for (run, slot) in slots.clone().iter().enumerate() {
+            let bx = x0 + *slot as f32 * slot_w;
+            let block = Rect::from_min_max(
+                Pos2::new(bx + 1.5, y + 4.0),
+                Pos2::new(bx + slot_w.max(6.0) - 1.5, y + TIMELINE_ROW - 4.0),
+            );
+            let resp = ui
+                .interact(
+                    block,
+                    ui.id().with(("slot_block", flight.index, run)),
+                    Sense::click_and_drag(),
+                )
+                .on_hover_text(format!(
+                    "{} · launch {} of {} at {}{}{}. Drag to another slot.",
+                    flight.name,
+                    run + 1,
+                    slots.len(),
+                    mission_time(marks.get(run).copied().unwrap_or(0.0)),
+                    Some(chance.get(&(flight.index, run)).copied().unwrap_or(1.0) * overall)
+                        .filter(|p| *p < 0.995)
+                        .map(|p| format!(", {:.0}% chance to launch", p * 100.0))
+                        .unwrap_or_default(),
+                    if *slot > last_ok {
+                        ". Still flying when the match ends"
+                    } else {
+                        ""
+                    }
+                ));
+            if resp.clicked() || resp.drag_started() {
+                out.clicked = Some(flight.index);
+            }
+            if resp.dragged()
+                && let Some(pos) = resp.interact_pointer_pos()
+            {
+                let to = slot_of(pos.x);
+                if to != *slot {
+                    slots[run] = to;
+                    moved = true;
+                }
+            }
+            let missed = misses.contains(&(row, run));
+            let p = chance.get(&(flight.index, run)).copied().unwrap_or(1.0) * overall;
+            // Colour weight: a sure launch is solid, a 20% one faint.
+            let strength = (0.2 + 0.8 * p as f32) * if is_selected { 1.0 } else { 0.8 };
+            let fill = if !enabled {
+                c::NEUTRAL_700.linear_multiply(0.3)
+            } else {
+                side.linear_multiply(strength)
+            };
+            if missed {
+                painter.rect_stroke(
+                    block,
+                    3.0,
+                    Stroke::new(2.0_f32, c::WARN),
+                    egui::StrokeKind::Inside,
+                );
+            } else {
+                painter.rect_filled(block, 3.0, fill);
+            }
+            if resp.hovered() || resp.dragged() {
+                painter.rect_stroke(
+                    block,
+                    3.0,
+                    Stroke::new(1.5_f32, c::ACCENT),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            if slot_w >= 18.0 {
+                let text = if p < 0.995 {
+                    format!("{:.0}%", p * 100.0)
+                } else {
+                    format!("{}", run + 1)
+                };
+                painter.text(
+                    block.center(),
+                    Align2::CENTER_CENTER,
+                    text,
+                    label.clone(),
+                    if missed { c::WARN_TEXT } else { Color32::WHITE },
+                );
+            }
+        }
+        if moved {
+            missions[flight.index].air_slots = slots;
+            out.moved = true;
+        }
+    }
+    // Scrambles: open windows between the timed launches.
+    let open = airtask::scramble_open_windows(&flown, hold_s, slot_s, window_s);
+    for (k, row) in scrambles.iter().enumerate() {
+        let y = row_y(flights.len() + k);
+        let side = if row.eastern { c::DPRK } else { c::NATO };
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(rect.left(), y + 6.0),
+                Pos2::new(rect.left() + 4.0, y + 22.0),
+            ),
+            1.0,
+            side,
+        );
+        painter.text(
+            Pos2::new(rect.left() + 8.0, y + TIMELINE_ROW / 2.0),
+            Align2::LEFT_CENTER,
+            short_label(&row.label, 22),
+            label.clone(),
+            c::TEXT,
+        );
+        for (a, b) in &open {
+            let band = Rect::from_min_max(
+                Pos2::new(at(*a) + 1.0, y + 7.0),
+                Pos2::new(at(*b) - 1.0, y + TIMELINE_ROW - 7.0),
+            );
+            painter.rect_filled(band, 3.0, side.linear_multiply(0.25));
+            painter.rect_stroke(
+                band,
+                3.0,
+                Stroke::new(1.0_f32, side.linear_multiply(0.7)),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+    if rows == 0 {
+        painter.text(
+            Pos2::new(x0 + 6.0, top + TIMELINE_ROW / 2.0),
+            Align2::LEFT_CENTER,
+            "No sorties included yet.",
+            label.clone(),
+            c::NEUTRAL_700,
+        );
+    }
+    let missed = misses.len();
+    let caption = if missed > 0 {
         format!(
-            " {} of its {} marks wait for another sortie.",
-            moved,
-            got.len()
+            "{missed} launch(es) outlined in amber miss their slot: that side is full (Active at Once)."
         )
+    } else if scrambles.is_empty() {
+        "Drag a block to another slot. Several sorties can share a slot; they launch 30 s apart."
+            .to_string()
     } else {
-        String::new()
+        "Drag a block to another slot. Shaded scramble windows are when a scramble may go up."
+            .to_string()
     };
-    format!("{lead}{later}")
+    painter.text(
+        Pos2::new(x0, rect.bottom() - 2.0),
+        Align2::LEFT_BOTTOM,
+        caption,
+        label,
+        if missed > 0 {
+            c::WARN_TEXT
+        } else {
+            c::NEUTRAL_700
+        },
+    );
+    out
+}
+
+/// Mission time for the slot timeline: "1 min", "30 min", "1 h", "2 h 50".
+fn mission_time(secs: f64) -> String {
+    let total = (secs / 60.0).round().max(0.0) as u64;
+    match (total / 60, total % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m:02}"),
+    }
 }
 
 /// Skip a turn and Launch chance both roll at a mark; this is the chance
@@ -615,11 +1158,14 @@ fn shared_marks(options: &AirOptions, missions: &[map::PlacedMission]) -> Vec<(f
         return buckets;
     }
     let flights = flight_estimates(missions);
-    let staggered = timer_schedules(options, &flights);
+    let staggered = timer_schedules(options, missions, &flights);
     for (row, flight) in flights.iter().enumerate() {
         let i = flight.index;
         for &mark in &staggered[row] {
-            if let Some((_, members)) = buckets.iter_mut().find(|(t, _)| (*t - mark).abs() < 0.5) {
+            if let Some((_, members)) = buckets.iter_mut().find(|(t, members)| {
+                (*t - mark).abs() < 0.5
+                    && (options.dots_shared || missions[members[0]].eastern == missions[i].eastern)
+            }) {
                 if !members.contains(&i) {
                     members.push(i);
                 }
@@ -682,12 +1228,56 @@ fn preference_note(options: &AirOptions, missions: &[map::PlacedMission], i: usi
             mine.len()
         )
     };
+    if options.dot_slots >= 2 {
+        return format!(
+            "{which} Up to {} fly from a shared dot; this one is drawn first {odds} of the time.",
+            options.dot_slots
+        );
+    }
     format!("{which} Only one flies at a shared mark: this one {odds} of the time.")
 }
 
+/// What Preference does for mission `i` on the slot timeline: in each slot
+/// it shares, its chance to be picked.
+fn slot_preference_note(options: &AirOptions, missions: &[map::PlacedMission], i: usize) -> String {
+    if !missions.get(i).is_some_and(|m| m.air_enabled) {
+        return "Left out of the mission, so it is never picked.".into();
+    }
+    let draws = slot_draws(options, missions);
+    let mut parts: Vec<String> = Vec::new();
+    let mut sure = 0;
+    for g in &draws {
+        for (m, _, p) in &g.members {
+            if *m != i {
+                continue;
+            }
+            if *p >= 0.995 {
+                sure += 1;
+            } else {
+                parts.push(format!(
+                    "{} {:.0}%",
+                    mission_time(airtask::slot_secs(options, g.slot)),
+                    p * 100.0
+                ));
+            }
+        }
+    }
+    if parts.is_empty() {
+        return if sure > 0 {
+            "It shares a slot, but every launch there flies, so Preference changes nothing. Click the slot's number above the timeline to launch fewer.".into()
+        } else {
+            "It has a slot to itself, so it always launches. Preference only matters when sorties share a slot that launches fewer than it holds.".into()
+        };
+    }
+    format!(
+        "Chance to be picked in its shared slots: {}. Higher preference wins more often (10 against 5 twice as often).",
+        parts.join(", ")
+    )
+}
+
 /// The mission window. Gold bars are route time. Marks are the launch attempts;
-/// a mark several missions share reads "1 of N" (and the selected mission's
-/// odds there). The selected
+/// a dot several missions share reads "1 of N" (and the selected mission's
+/// odds there), or "k of N" with k launch slots per dot. The selected
 /// mission's bar and marks are highlighted; clicking a bar returns its
 /// mission index.
 /// Height of one sortie row on the timeline: the 28 px minimum click target.
@@ -732,7 +1322,7 @@ fn task_timeline(
     let schedules: Vec<Vec<f64>> = if check_zone {
         flights.iter().map(|_| grid.clone()).collect()
     } else {
-        timer_schedules(options, &flights)
+        timer_schedules(options, missions, &flights)
     };
     let gold = Color32::from_rgba_unmultiplied(196, 148, 58, 110);
     let mut past_window = false;
@@ -844,7 +1434,8 @@ fn task_timeline(
         }
         airborne.retain(|(done, _)| *done > time);
         if group.len() > 1 {
-            // A shared mark: only one of these flies, picked by preference.
+            // A shared dot: `draws` of these fly, picked by preference.
+            let draws = airtask::dot_draws(options.dot_slots, group.len());
             let total: u32 = group
                 .iter()
                 .filter_map(|(_, index, _)| flights.get(*index))
@@ -856,12 +1447,12 @@ fn task_timeline(
                     .filter(|flight| selected == Some(flight.index))
             });
             let text = match mine {
-                Some(flight) => format!(
+                Some(flight) if draws == 1 => format!(
                     "1 of {} · {}%",
                     group.len(),
                     (100 * flight.chance.clamp(1, 10) + total / 2) / total.max(1)
                 ),
-                None => format!("1 of {}", group.len()),
+                _ => format!("{draws} of {}", group.len()),
             };
             painter.text(
                 Pos2::new(at(time), baseline - 8.0),
@@ -970,7 +1561,7 @@ const AIR_CONTROLS: &[(&str, &str)] = &[
     ),
     (
         "Preference",
-        "1 to 10. Only matters when this mission's mark falls on the same minute as another mission's: then only one of them flies, picked by preference. 10 against 5 is picked twice as often. The line under the slider shows the real odds.",
+        "1 to 10. Only matters when this mission's dot is shared with other missions of its side and Launches per dot is lower than how many share it: then the ones that fly are picked by preference. 10 against 5 is picked twice as often. The line under the slider shows the real odds.",
     ),
     (
         "Scheduled launches",
@@ -1002,11 +1593,19 @@ const AIR_CONTROLS: &[(&str, &str)] = &[
     ),
     (
         "Altitude, metres",
-        "How high this CAP flies. The aircraft and the patrol points use this height.",
+        "How high the flight goes. A CAP's aircraft and patrol points all fly this height. A strike moves up or down as a whole: escorts and bomber boxes keep their spacing, no aircraft goes above its ceiling, and aircraft starting on the ground stay there. The attack run itself is flown at the height the AI picks.",
     ),
     (
-        "Start, minutes",
-        "Minutes into the mission before this sortie's first mark. Its other marks follow at the minutes between. If another sortie's mark lands within 30 s, the later one waits, so two flights never load at once.",
+        "Bump, first slot",
+        "Slides all of this sortie's launches along the timeline together, keeping their spacing. The number is the slot its first launch is in (0 = the first slot, which launches 1 minute in).",
+    ),
+    (
+        "Launches per slot (0 = all)",
+        "When several sorties of one side share a time slot, how many of them launch, 30 s apart, picked by Preference. 0 launches every one. A slot can have its own number: click it above the timeline.",
+    ),
+    (
+        "Time slot, minutes",
+        "The mission is cut into slots this long (10 min: 18 slots in 3 hours). A sortie placed in a slot launches at the slot's start; several in one slot launch 30 s apart.",
     ),
 ];
 
@@ -4507,25 +5106,61 @@ impl GroupGeneratorApp {
             shell::hint(ui, "No .Group files at the top of the Air Support Library folder.", false);
         }
         let mut open = None;
+        let mut update = None;
+        // The mission Update applies to: the one open for editing, else the
+        // one selected in Missions.
+        let current = self
+            .air_draft
+            .as_ref()
+            .and_then(|draft| draft.editing)
+            .or(self.air_selected)
+            .filter(|i| *i < self.map_missions.len());
         for path in &files {
             let name = path.file_stem().and_then(|n| n.to_str()).unwrap_or("package");
             let selected = self
                 .air_draft
                 .as_ref()
                 .is_some_and(|draft| draft.path.as_ref() == Some(path));
-            if ui
-                .add_sized(
-                    [ui.available_width(), 28.0],
-                    egui::Button::selectable(selected, name).truncate(),
-                )
-                .on_hover_text(format!("Open {} in the middle", path.display()))
-                .clicked()
-            {
-                open = Some(path.clone());
-            }
+            ui.horizontal(|ui| {
+                let update_w = 64.0;
+                let width = (ui.available_width() - update_w - ui.spacing().item_spacing.x).max(60.0);
+                if ui
+                    .add_sized(
+                        [width, 28.0],
+                        egui::Button::selectable(selected, name).truncate(),
+                    )
+                    .on_hover_text(format!("Open {} in the middle", path.display()))
+                    .clicked()
+                {
+                    open = Some(path.clone());
+                }
+                let hint = match current {
+                    Some(i) => format!(
+                        "Fly {} with {name}: new aircraft, loadout and orders. Its target, home, time slots and launch settings stay.",
+                        self.map_missions[i].name
+                    ),
+                    None => "Select a mission under Missions first, then Update it with this package.".to_string(),
+                };
+                if ui
+                    .add_enabled(current.is_some(), egui::Button::new("Update").min_size(Vec2::new(update_w, 28.0)))
+                    .on_hover_text(hint.clone())
+                    .on_disabled_hover_text(hint)
+                    .clicked()
+                {
+                    update = Some(path.clone());
+                }
+            });
         }
         if let Some(path) = open {
             self.add_air_paths(vec![path]);
+        }
+        if let (Some(path), Some(index)) = (update, current) {
+            match load_group(&path) {
+                Ok(root) => {
+                    self.update_mission_from_package(index, &path, root);
+                }
+                Err(err) => self.status = Status::Error(err),
+            }
         }
         ui.add_space(4.0);
         if ui
@@ -4650,11 +5285,22 @@ impl GroupGeneratorApp {
         response.on_hover_text(start_hint);
         ui.add_space(6.0);
         air_control(ui, 7, &mut self.air_options.window_min, 5..=360);
-        if self.air_options.trigger == airtask::AirTrigger::Zone {
-            // On a timer each sortie has its own Start, minutes.
+        let timer = self.air_options.trigger == airtask::AirTrigger::Clock;
+        if timer {
+            air_control(ui, 16, &mut self.air_options.slot_min, 5..=30);
+            ui.label(
+                RichText::new(format!(
+                    "{} time slots. A sortie in a slot launches at its start.",
+                    airtask::slot_count(&self.air_options)
+                ))
+                .small()
+                .color(c::NEUTRAL_700),
+            );
+            air_control(ui, 15, &mut self.air_options.dot_slots, 0..=6);
+        } else {
             air_control(ui, 0, &mut self.air_options.first_delay_min, 0..=120);
+            air_control(ui, 1, &mut self.air_options.period_min, 1..=60);
         }
-        air_control(ui, 1, &mut self.air_options.period_min, 1..=60);
         // Skip a turn and Launch chance multiply in the mission; one number here.
         let before = overall_launch_pct(&self.air_options);
         let mut overall = before;
@@ -4668,39 +5314,139 @@ impl GroupGeneratorApp {
                 .small()
                 .color(c::NEUTRAL_700),
         );
-        if self.air_options.trigger == airtask::AirTrigger::Clock {
-            ui.checkbox(
-                &mut self.air_options.launch_while_active,
-                "Launch while a sortie is still out",
-            )
-            .on_hover_text("Off: a mark is missed while any sortie is out. On: each side keeps its own number of sorties out.");
-            if self.air_options.launch_while_active {
-                ui.add_space(4.0);
-                ui.label(RichText::new("Active at Once"));
-                let side_runs = |eastern: bool| {
-                    self.map_missions
-                        .iter()
-                        .filter(|mission| {
-                            mission.air_task && mission.air_enabled && mission.eastern == eastern
-                        })
-                        .map(|mission| mission.air_runs.max(1))
-                        .sum::<u32>()
-                        .max(1)
-                };
-                // Scrambles take credits from the same pool.
-                let nato_max = side_runs(false) + self.scramble_requests(false);
-                let dprk_max = side_runs(true) + self.scramble_requests(true);
-                self.air_options.nato_active = self.air_options.nato_active.clamp(1, nato_max);
-                self.air_options.dprk_active = self.air_options.dprk_active.clamp(1, dprk_max);
-                air_control(ui, 10, &mut self.air_options.nato_active, 1..=nato_max);
-                air_control(ui, 11, &mut self.air_options.dprk_active, 1..=dprk_max);
+        if timer {
+            // On the slot timeline each side has its own capacity; several
+            // sorties may launch in one slot, 30 s apart.
+            self.air_options.dots_shared = false;
+            ui.add_space(4.0);
+            ui.checkbox(&mut self.air_options.one_at_a_time, "Only one package at a time")
+                .on_hover_text("On: one package of either side in the air at a time (scrambles included). A launch that comes up while one is out misses its slot. Off: each side has its own Active at Once.");
+            if self.air_options.one_at_a_time {
+                ui.label(
+                    RichText::new("One package in the air at a time, NATO and DPRK together.")
+                        .small()
+                        .color(c::NEUTRAL_700),
+                );
+                return;
             }
+            ui.label(RichText::new("Active at Once"));
+            let side_runs = |eastern: bool| {
+                self.map_missions
+                    .iter()
+                    .filter(|mission| {
+                        mission.air_task && mission.air_enabled && mission.eastern == eastern
+                    })
+                    .map(|mission| mission.air_runs.max(1))
+                    .sum::<u32>()
+                    .max(1)
+            };
+            // Scrambles take credits from the same pool.
+            let nato_max = side_runs(false) + self.scramble_requests(false);
+            let dprk_max = side_runs(true) + self.scramble_requests(true);
+            self.air_options.nato_active = self.air_options.nato_active.clamp(1, nato_max);
+            self.air_options.dprk_active = self.air_options.dprk_active.clamp(1, dprk_max);
+            // One scale for both sides, so the same number sits at the same
+            // place (a 1..=1 slider draws its knob in the middle).
+            let scale = nato_max.max(dprk_max).max(2);
+            air_control(ui, 10, &mut self.air_options.nato_active, 1..=scale);
+            air_control(ui, 11, &mut self.air_options.dprk_active, 1..=scale);
+            self.air_options.nato_active = self.air_options.nato_active.min(nato_max);
+            self.air_options.dprk_active = self.air_options.dprk_active.min(dprk_max);
         } else {
             air_control(ui, 3, &mut self.air_options.budget, 1..=6);
             air_control(ui, 4, &mut self.air_options.extension_min, 0..=30);
             let period = self.air_options.period_min.max(1);
             air_control(ui, 8, &mut self.air_options.zone_open_min, 0..=period);
         }
+    }
+
+    /// Every launch in slot `from` moves to slot `to`, and the slot's own
+    /// launch count goes with it.
+    fn move_slot_column(&mut self, from: u32, to: u32) {
+        for mission in self.map_missions.iter_mut() {
+            if !mission.air_task {
+                continue;
+            }
+            let slots = map::sortie_slots(&self.air_options, mission);
+            if slots.contains(&from) {
+                mission.air_slots = slots
+                    .into_iter()
+                    .map(|s| if s == from { to } else { s })
+                    .collect();
+            }
+        }
+        let launches = self.air_options.launches_in_slot(from);
+        let had_own = self.air_options.slot_caps.iter().any(|(s, _)| *s == from);
+        if had_own {
+            self.air_options.set_launches_in_slot(from, self.air_options.dot_slots);
+            self.air_options.set_launches_in_slot(to, launches);
+        }
+        self.status = Status::Info(format!(
+            "Moved the launches at {} to {}.",
+            mission_time(airtask::slot_secs(&self.air_options, from)),
+            mission_time(airtask::slot_secs(&self.air_options, to))
+        ));
+    }
+
+    /// Timer mode, the selected sortie: how many launches, where they drop on
+    /// the timeline (Even, Front, Middle, Rear) and a bump that slides them
+    /// all along. Dragging a block on the timeline fine-tunes one launch.
+    fn slot_controls(&mut self, ui: &mut egui::Ui, i: usize) {
+        let count = airtask::slot_count(&self.air_options);
+        let mut runs = self.map_missions[i].air_runs.clamp(1, count);
+        air_control(ui, 6, &mut runs, 1..=count);
+        if runs != self.map_missions[i].air_runs {
+            self.map_missions[i].air_runs = runs;
+            let spread = self.map_missions[i].air_spread;
+            let fit = map::last_slot(&self.air_options, &self.map_missions[i]) + 1;
+            self.map_missions[i].air_slots = airtask::lay_slots(fit, runs, spread, 0);
+        }
+        ui.add_space(6.0);
+        ui.label("Drop on the timeline");
+        ui.horizontal(|ui| {
+            ui.set_min_height(28.0);
+            for spread in airtask::AirSpread::ALL {
+                let label = if spread == airtask::AirSpread::End {
+                    "Rear"
+                } else {
+                    spread.label()
+                };
+                let selected = self.map_missions[i].air_spread == spread;
+                if ui
+                    .add_sized([68.0, 28.0], egui::Button::selectable(selected, label))
+                    .on_hover_text(
+                        "Lays this sortie's launches onto the time slots again: spread evenly over the mission, packed at the front, in the middle or at the rear. Drag a block afterwards to fine-tune.",
+                    )
+                    .clicked()
+                {
+                    self.map_missions[i].air_spread = spread;
+                    let fit = map::last_slot(&self.air_options, &self.map_missions[i]) + 1;
+                    self.map_missions[i].air_slots = airtask::lay_slots(fit, runs, spread, 0);
+                }
+            }
+        });
+        // Bump: slide every launch of this sortie along the timeline.
+        let slots = map::sortie_slots(&self.air_options, &self.map_missions[i]);
+        let first = slots.iter().copied().min().unwrap_or(0);
+        let last = slots.iter().copied().max().unwrap_or(0);
+        let room = (count - 1).saturating_sub(last - first);
+        let mut bump = first;
+        air_control(ui, 14, &mut bump, 0..=room);
+        if bump != first {
+            self.map_missions[i].air_slots = slots.iter().map(|s| s - first + bump).collect();
+        }
+        let times: Vec<String> = map::sortie_slots(&self.air_options, &self.map_missions[i])
+            .iter()
+            .map(|s| mission_time(airtask::slot_secs(&self.air_options, *s)))
+            .collect();
+        ui.label(
+            RichText::new(format!(
+                "Launches at {}. Generate builds {runs} flight{} on this path.",
+                times.join(", "),
+                if runs == 1 { "" } else { "s" }
+            ))
+            .color(c::NEUTRAL_700),
+        );
     }
 
     fn air_center(&mut self, ui: &mut egui::Ui) {
@@ -4714,7 +5460,32 @@ impl GroupGeneratorApp {
             .filter(|mission| !mission.air_task)
             .count()
             + self.bomber_slots.len();
-        if let Some(i) = task_timeline(
+        if self.air_options.trigger == airtask::AirTrigger::Clock {
+            let (rows, hold) = self.scramble_timeline_rows();
+            let done = slot_timeline(
+                ui,
+                &self.air_options,
+                &mut self.map_missions,
+                self.air_selected,
+                &rows,
+                hold,
+            );
+            if let Some(i) = done.clicked {
+                if self.air_selected != Some(i) {
+                    self.drop_mission_edit();
+                }
+                self.air_selected = Some(i);
+            }
+            if done.moved {
+                self.status = Status::Info("Moved a launch to another time slot.".into());
+            }
+            if let Some((slot, n)) = done.launches {
+                self.air_options.set_launches_in_slot(slot, n);
+            }
+            if let Some((from, to)) = done.column {
+                self.move_slot_column(from, to);
+            }
+        } else if let Some(i) = task_timeline(
             ui,
             &self.air_options,
             zone_plans,
@@ -4821,17 +5592,15 @@ impl GroupGeneratorApp {
         if air {
             ui.checkbox(&mut self.map_missions[i].air_enabled, "Include in the mission")
                 .on_hover_text("Turn this off to keep the sortie on the map but leave it out of the file Generate writes.");
-            // On a timer every mark launches its own sortie (close ones are
-            // pushed apart), so there is nothing to pick between.
-            if self.air_options.trigger == airtask::AirTrigger::Zone {
-                let mut weight = self.map_missions[i].air_weight.clamp(1, 10) as u32;
-                air_control(ui, 5, &mut weight, 1..=10);
-                self.map_missions[i].air_weight = weight as i32;
-                ui.label(
-                    RichText::new(preference_note(&self.air_options, &self.map_missions, i))
-                        .color(c::NEUTRAL_700),
-                );
-            }
+            let mut weight = self.map_missions[i].air_weight.clamp(1, 10) as u32;
+            air_control(ui, 5, &mut weight, 1..=10);
+            self.map_missions[i].air_weight = weight as i32;
+            let note = if self.air_options.trigger == airtask::AirTrigger::Zone {
+                preference_note(&self.air_options, &self.map_missions, i)
+            } else {
+                slot_preference_note(&self.air_options, &self.map_missions, i)
+            };
+            ui.label(RichText::new(note).color(c::NEUTRAL_700));
             let cap = crate::template::is_cap_group(&self.map_missions[i].root);
             if cap {
                 let mut shift = self.map_missions[i].cap_minutes.clamp(1, 180);
@@ -4848,6 +5617,15 @@ impl GroupGeneratorApp {
                         .color(c::NEUTRAL_700),
                 );
             } else {
+                let current = map::strike_altitude(&self.map_missions[i].root);
+                let mut altitude = current;
+                air_control(ui, 13, &mut altitude, map::STRIKE_ALTITUDE_RANGE);
+                if altitude != current {
+                    crate::template::set_strike_altitude(
+                        &mut self.map_missions[i].root,
+                        f64::from(altitude),
+                    );
+                }
                 let minutes = (mission_flight_secs(&self.map_missions[i]) / 60.0).round() as u32;
                 ui.label(
                     RichText::new(format!("The route on the map is about {minutes} min."))
@@ -4856,46 +5634,7 @@ impl GroupGeneratorApp {
             }
             if self.air_options.trigger == airtask::AirTrigger::Clock {
                 ui.add_space(8.0);
-                let last = self.air_options.window_min.clamp(5, 360).saturating_sub(1);
-                let mut start = self.map_missions[i].air_start_min.min(last);
-                air_control(ui, 14, &mut start, 0..=last);
-                self.map_missions[i].air_start_min = start;
-                ui.label(
-                    RichText::new(start_note(&self.air_options, &self.map_missions, i))
-                        .color(c::NEUTRAL_700),
-                );
-                ui.add_space(8.0);
-                ui.label("Launch distribution");
-                ui.horizontal(|ui| {
-                    ui.set_min_height(28.0);
-                    for spread in airtask::AirSpread::ALL {
-                        let selected = self.map_missions[i].air_spread == spread;
-                        if ui
-                            .add_sized(
-                                [72.0, 28.0],
-                                egui::Button::selectable(selected, spread.label()),
-                            )
-                            .on_hover_text(
-                                "Where this sortie's firings sit in the mission. Even uses the whole window. Front, middle, and end pack them into that part.",
-                            )
-                            .clicked()
-                        {
-                            self.map_missions[i].air_spread = spread;
-                        }
-                    }
-                });
-                let cap = airtask::marks_that_fit(&airtask::starting_at(
-                    &self.air_options,
-                    Some(self.map_missions[i].air_start_min),
-                ))
-                .max(1);
-                let mut times = self.map_missions[i].air_runs.clamp(1, cap);
-                air_control(ui, 6, &mut times, 1..=cap);
-                self.map_missions[i].air_runs = times;
-                ui.label(
-                    RichText::new(format!("Generate builds {times} flights on this path."))
-                        .color(c::NEUTRAL_700),
-                );
+                self.slot_controls(ui, i);
             }
         }
         if let Some(path) = &self.map_missions[i].air_path {
@@ -5173,6 +5912,23 @@ impl GroupGeneratorApp {
     }
 
     fn air_strike_parameters(&mut self, ui: &mut egui::Ui) {
+        if let Some(draft) = self.air_draft.as_mut() {
+            let mut altitude = if draft.strike_altitude_m > 0 {
+                draft.strike_altitude_m
+            } else {
+                draft
+                    .roots
+                    .first()
+                    .map(map::strike_altitude)
+                    .unwrap_or(crate::template::AIR_START_ALTITUDE_M as u32)
+            };
+            let before = altitude;
+            labeled_slider(ui, "Altitude", &mut altitude, map::STRIKE_ALTITUDE_RANGE);
+            if altitude != before {
+                draft.strike_altitude_m = altitude;
+            }
+            ui.add_space(6.0);
+        }
         if self.air_needs_area(ui) {
             return;
         }
@@ -5408,7 +6164,8 @@ impl GroupGeneratorApp {
             );
             return;
         }
-        let mut generated = match airtask::link_air_task(&inputs, &self.air_options) {
+        let mut generated = match airtask::link_air_task(&inputs, &self.air_options.for_generate())
+        {
             Ok(g) => g,
             Err(err) => {
                 self.status = Status::Error(err);
