@@ -9766,8 +9766,10 @@ impl super::GroupGeneratorApp {
                 || i.smooth_scroll_delta.length_sq() > 0.0
                 || i.raw_scroll_delta.length_sq() > 0.0
         });
+        // Up to four decodes at once: a WebP tile (the small Map photos set)
+        // takes longer to decode than a PNG, and each decode has its own thread.
         let busy = self.overview_inflight.len() + self.editor_inflight.len();
-        if request && !interacting && busy < 2 {
+        if request && !interacting && busy < 4 {
             let next = tiles.iter().find_map(|(row, col, path, _)| {
                 let key = (*row, *col);
                 let fresh = if overview {

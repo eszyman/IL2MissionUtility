@@ -96,27 +96,22 @@ The **Harvester** part has the game Missions folder, **Radius** and **Keep AI pl
 
 ### Map photos (high detail)
 
-The detailed Korea map on the Map page is made of photographs of the IL-2 mission editor map. They are about 1.5 GB, so they are **not built into the utility and not in the GitHub download**. Without them the Map page uses a built-in picture and **stops zooming at 12×** (zooming further says so once). With them it opens on the editor map and zooms to **48×**, with the close-up photos from 8×.
+The detailed Korea map on the Map page is made of photographs of the IL-2 mission editor map. They are **not built into the utility**: download **IL2MissionUtility-MapPhotos.zip** (about 180 MB) from the GitHub release. Without them the Map page uses a built-in picture and **stops zooming at 12×** (zooming further says so once). With them it opens on the editor map and zooms to **48×**, with the close-up photos from 8×.
 
 **Settings › Map photos** shows a ✔ or ✖ for each of the two photo sets and where each was found. To get the high-detail map:
 
-1. Get the **MapCapture** folder. It is `References\MapCapture` in the IL2MissionUtility source folder (captured from the mission editor with `tools\mapcapture`, see its README), or a copy from whoever gave you the utility.
-2. Only these parts are used (about 1.5 GB); the rest of the folder (12 GB) can be left out:
-   - `MapCapture\calibration.json` and `MapCapture\tiles\` (the close-up photos)
-   - `MapCapture\lod0\calibration.json`, `lod0\korea_editor_map.json`, `lod0\korea_editor_map_extents.png` and `lod0\tiles\` (the zoomed-out photos)
+1. Download **IL2MissionUtility-MapPhotos.zip** from the release. It holds `References\MapCapture`: the close-up photos (`calibration.json`, `tiles\`) and the zoomed-out photos (`lod0\`).
+2. Either unzip it next to `IL2MissionUtility.exe` (the exe's folder then holds `References\MapCapture`) and leave Map photos empty, or unzip it anywhere, click **Browse…** next to **Map photos** and pick that MapCapture folder (or the folder that holds it, or the one that holds `References\MapCapture`).
+3. The Map page picks the photos up at once. If a set was already loaded from another folder, the new folder is used the next time the utility starts.
 
-   The `.tif` and big `.png` mosaics, `lod1`, `lod1_old`, `sample`, `clouds_origianl` and `debug` are not read. From the source folder this copies just the needed parts:
+The zip is a small copy of the capture with the same detail: the tiles are WebP (quality 90) at full resolution, with the overlap between neighbouring captures trimmed off. The full capture, `References\MapCapture` in the source folder (about 1.5 GB of PNG tiles; 12 GB with the mosaics and old captures, which are not read), works the same way. After a new capture, remake the zip with:
 
-   ```
-   set SRC=C:\IL2MissionUtility\References\MapCapture
-   set DST=D:\Wherever\MapCapture
-   robocopy "%SRC%" "%DST%" calibration.json
-   robocopy "%SRC%\tiles" "%DST%\tiles" /E
-   robocopy "%SRC%\lod0" "%DST%\lod0" calibration.json korea_editor_map.json korea_editor_map_extents.png
-   robocopy "%SRC%\lod0\tiles" "%DST%\lod0\tiles" /E
-   ```
-3. Either click **Browse…** next to **Map photos** and pick that MapCapture folder (or the folder that holds it, or the one that holds `References\MapCapture`), or put it next to `IL2MissionUtility.exe` as `References\MapCapture` and leave Map photos empty.
-4. The Map page picks the photos up at once. If a set was already loaded from another folder, the new folder is used the next time the utility starts.
+```
+cd C:\IL2MissionUtility
+py -3 tools\mapcapture\compact_tiles.py
+```
+
+It reads `References\MapCapture` without changing it, writes the small set to `References\MapPhotos\MapCapture` and `References\MapPhotos\IL2MissionUtility-MapPhotos.zip`, and can be run again if it is stopped. Attach the zip to the release.
 
 Running the utility from the source folder (for example `cargo run`) finds `References\MapCapture` there by itself, which is why a debug build zooms further than a release exe copied somewhere else.
 

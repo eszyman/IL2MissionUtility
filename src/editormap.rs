@@ -1,8 +1,8 @@
 //! Editor map tiles photographed from the mission editor.
 //!
 //! The stitched TIFF and PNG are the same picture at full resolution and are
-//! too large to keep open. This module reads an index only: one PNG per view,
-//! plus the calibration that places it on the Korea square. `References/MapCapture`
+//! too large to keep open. This module reads an index only: one picture per
+//! view (PNG as captured, WebP in the small set), plus the calibration that places it on the Korea square. `References/MapCapture`
 //! is the close-up set. `References/MapCapture/lod0` is the zoomed-out set
 //! (about 70 m per pixel). `korea_editor_map_extents.png` in that folder is one
 //! small picture of the whole set; this module records its path and the bounds
@@ -13,7 +13,11 @@
 //! (`py -3 tools/mapcapture/bake_woods.py`), using the same olive and beige
 //! test as `classify_rgb`.
 //!
-//! The photographs are not built into the exe (about 1.5 GB). They are looked
+//! The small set (`py -3 tools/mapcapture/compact_tiles.py`, about 180 MB) is
+//! WebP with the overlap between neighbouring captures trimmed off; each of
+//! its index lines gives the tile's own `w` / `h`. Tiles keep full resolution.
+//!
+//! The photographs are not built into the exe (about 1.5 GB as captured). They are looked
 //! for under the folder chosen in Settings › Map photos, then
 //! `References/MapCapture` in the working folder and next to the exe
 //! (`capture_dirs`). Without them the Map tab uses the built-in JPEG and stops
@@ -40,14 +44,17 @@ pub struct TileRef {
     pub col: i32,
     pub z_left: f64,
     pub x_top: f64,
+    /// Picture size in pixels. The small set trims the capture overlap, so
+    /// its tiles are smaller than the calibration's view and the index says
+    /// so with `w` / `h`. A line without them is the full view.
+    pub w: u32,
+    pub h: u32,
     pub path: PathBuf,
 }
 
 pub struct EditorMap {
     pub mpp_z: f64,
     pub mpp_x: f64,
-    pub tile_w: u32,
-    pub tile_h: u32,
     tiles: Vec<TileRef>,
     buckets: HashMap<(i32, i32), Vec<usize>>,
     /// The folder the set was read from.
@@ -179,11 +186,18 @@ impl EditorMap {
             let Some(x_top) = json_number(line, "x_top") else {
                 continue;
             };
+            let size = |key: &str, full: u32| {
+                json_number(line, key)
+                    .filter(|v| *v >= 1.0)
+                    .map_or(full, |v| v as u32)
+            };
             tiles.push(TileRef {
                 row: row as i32,
                 col: col as i32,
                 z_left,
                 x_top,
+                w: size("w", tile_w),
+                h: size("h", tile_h),
                 path: dir.join("tiles").join(file),
             });
         }
@@ -194,8 +208,6 @@ impl EditorMap {
         let map = Self {
             mpp_z,
             mpp_x,
-            tile_w,
-            tile_h,
             tiles,
             buckets: HashMap::new(),
             dir: dir.to_path_buf(),
@@ -217,8 +229,8 @@ impl EditorMap {
     }
 
     pub fn tile_bounds(&self, tile: &TileRef) -> (f64, f64, f64, f64) {
-        let z1 = tile.z_left + f64::from(self.tile_w) * self.mpp_z;
-        let x0 = tile.x_top - f64::from(self.tile_h) * self.mpp_x;
+        let z1 = tile.z_left + f64::from(tile.w) * self.mpp_z;
+        let x0 = tile.x_top - f64::from(tile.h) * self.mpp_x;
         (x0, tile.x_top, tile.z_left, z1)
     }
 
@@ -383,13 +395,13 @@ mod tests {
         let map = EditorMap {
             mpp_z: 10.0,
             mpp_x: 10.0,
-            tile_w: 100,
-            tile_h: 50,
             tiles: vec![TileRef {
                 row: 0,
                 col: 1,
                 z_left: 1_000.0,
                 x_top: 5_000.0,
+                w: 100,
+                h: 50,
                 path: PathBuf::new(),
             }],
             buckets: HashMap::new(),
@@ -399,6 +411,34 @@ mod tests {
         assert_eq!((x0, x1, z0, z1), (4_500.0, 5_000.0, 1_000.0, 2_000.0));
         assert!(map.tiles_touching(4_600.0, 4_700.0, 1_100.0, 1_200.0).len() == 1);
         assert!(map.tiles_touching(100.0, 200.0, 100.0, 200.0).is_empty());
+    }
+
+    #[test]
+    fn trimmed_tiles_carry_their_own_size() {
+        let dir = std::env::temp_dir().join(format!("il2mu_trimmed_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("tiles")).unwrap();
+        std::fs::write(
+            dir.join("calibration.json"),
+            r#"{"mpp_z": 10.0, "mpp_x": 5.0, "viewport": [0, 0, 100, 60]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("tiles").join("index.jsonl"),
+            concat!(
+                r#"{"row": 0, "col": 0, "file": "r0000_c0000.png", "z_left": 0.0, "x_top": 300.0}"#,
+                "\n",
+                r#"{"row": 0, "col": 1, "file": "r0000_c0001.webp", "z_left": 950.0, "x_top": 290.0, "w": 90, "h": 56}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let map = EditorMap::load(&dir).unwrap();
+        // A line without w / h is the full view.
+        assert_eq!(map.tile_bounds(&map.tiles[0]), (0.0, 300.0, 0.0, 1_000.0));
+        // A trimmed tile uses its own size.
+        assert_eq!((map.tiles[1].w, map.tiles[1].h), (90, 56));
+        assert_eq!(map.tile_bounds(&map.tiles[1]), (10.0, 290.0, 950.0, 1_850.0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

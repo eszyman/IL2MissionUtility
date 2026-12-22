@@ -80,7 +80,7 @@ impl super::GroupGeneratorApp {
         shell::section_title(ui, "Map photos (high detail)", None);
         shell::hint(
             ui,
-            "The detailed Korea map is made of photographs of the IL-2 mission editor map. They are about 1.5 GB, so they are not built into the utility or included in the GitHub download. Without them the map uses a built-in picture and stops zooming at 12×; with them it zooms to 48×.",
+            "The detailed Korea map is made of photographs of the IL-2 mission editor map. They are not built into the utility: download IL2MissionUtility-MapPhotos.zip (about 180 MB) from the GitHub release. Without them the map uses a built-in picture and stops zooming at 12×; with them it zooms to 48×.",
             false,
         );
         ui.add_space(4.0);
@@ -513,9 +513,9 @@ impl super::GroupGeneratorApp {
 /// How to get the editor map photos, shown in Settings › Map photos while a
 /// set is missing. USER_MANUAL.md › Settings › Map photos says the same.
 const MAP_PHOTO_STEPS: [&str; 4] = [
-    "Get the MapCapture folder: it is References\\MapCapture in the IL2MissionUtility source folder (made with tools\\mapcapture), or a copy shared by whoever gave you the utility.",
-    "Only these parts are used (about 1.5 GB): calibration.json and the tiles folder, and in lod0 the same two plus korea_editor_map.json and korea_editor_map_extents.png. The big .tif and .png mosaics, lod1 and the old captures can be left out.",
-    "Click Browse… above and pick that MapCapture folder (or the folder that holds it), or put it next to IL2MissionUtility.exe as References\\MapCapture and leave Map photos empty.",
+    "Download IL2MissionUtility-MapPhotos.zip (about 180 MB) from the utility's GitHub release. It has the same detail as the full capture (References\\MapCapture in the source folder, about 1.5 GB), which works too.",
+    "Unzip it next to IL2MissionUtility.exe, so the exe's folder holds References\\MapCapture, and leave Map photos empty.",
+    "Or unzip it anywhere, click Browse… above and pick that MapCapture folder (or the folder that holds it).",
     "The Map page picks the photos up at once; the two lines above turn to ✔ when each set is found.",
 ];
 

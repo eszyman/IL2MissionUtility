@@ -1156,14 +1156,20 @@ roughly 78 km by 499 km, and is not either of those files.
 **Command line (`--height-run`, `--height-merge`).**
 
 ### `editormap.rs` — editor map tiles
-The mission-editor photographs (one PNG per view, not the stitched mosaic).
+The mission-editor photographs (one picture per view, not the stitched mosaic):
+PNG as captured, or WebP in the small set (`tools/mapcapture/compact_tiles.py`,
+~180 MB, shipped as `IL2MissionUtility-MapPhotos.zip` on the release). The small
+set trims the overlap between neighbouring captures, so its index lines carry
+the tile's own `w` / `h` (`TileRef::w` / `h`; a line without them is the full
+calibration view) and `tile_bounds` uses them. `image` has the `webp` feature.
+The Map tab decodes up to four tiles at once (`paint_map_tiles`).
 `References/MapCapture/lod0` is the zoomed-out set, about 70 m per pixel.
 `korea_editor_map_extents.png` in that folder is one small picture of the
 whole set. `korea_editor_map.json` places it on the Korea square. The Map
 tab draws that picture at the opening scale, lod0 tiles after the view
 zooms until 8×, and the close-up tiles in `References/MapCapture` from 8×
 to 48×. `lod1` did not stitch and is not read. Pictures decode on a worker.
-The photos are not built into the exe (about 1.5 GB). `capture_dirs` lists
+The photos are not built into the exe (about 1.5 GB as captured). `capture_dirs` lists
 where they are looked for: the Settings › Map photos folder (the MapCapture
 folder itself, or one holding `MapCapture` or `References\MapCapture`), then
 `References\MapCapture` in the working folder and next to the exe.
