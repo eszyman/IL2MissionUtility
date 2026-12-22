@@ -597,6 +597,10 @@ const MAP_PALETTE_ORDER: [Option<usize>; 8] =
 /// How close (px) the eraser must come to a drawing to remove it.
 const ERASE_PX: f32 = 12.0;
 
+/// Shown once when zoom stops at 12× because the editor map photos are missing.
+pub(super) const MAP_ZOOM_CAP_NOTE: &str =
+    "The map stops at 12× without the editor map photos. Settings › Map photos says how to get the high-detail map.";
+
 /// What a Map Clear or Remove can take away (README §6.3).
 pub(super) struct MapForces {
     ships: Option<MapShipLayout>,
@@ -9302,7 +9306,12 @@ impl super::GroupGeneratorApp {
                         self.map_zoom = 1.0;
                         self.map_pan = Pos2::new(0.5, 0.5);
                     }
-                    if ui.button("+").on_hover_text("Zoom in").clicked() {
+                    let zoom_in_tip = if self.editor_map_on {
+                        "Zoom in"
+                    } else {
+                        "Zoom in (up to 12× without the map photos; see Settings › Map photos)"
+                    };
+                    if ui.button("+").on_hover_text(zoom_in_tip).clicked() {
                         self.bump_map_zoom(1.25, None);
                     }
                     ui.label(RichText::new(format!("{:.0}%", self.map_zoom * 100.0)).monospace());
@@ -9482,9 +9491,27 @@ impl super::GroupGeneratorApp {
         }
     }
 
-    fn map_zoom_max(&mut self) -> f32 {
+    pub(super) fn map_zoom_max(&mut self) -> f32 {
         self.ensure_editor_map();
         if self.editor_map_on { 48.0 } else { 12.0 }
+    }
+
+    /// Settings › Map photos, or None to look only in the default places.
+    pub(super) fn map_photos_dir(&self) -> Option<std::path::PathBuf> {
+        let text = self.map_photos_folder.trim();
+        (!text.is_empty()).then(|| std::path::PathBuf::from(text))
+    }
+
+    /// The Map photos folder changed: look again for any set not loaded yet.
+    /// A set already loaded stays until the utility starts again.
+    pub(super) fn rearm_map_photos(&mut self) {
+        if !self.editor_map_on {
+            self.editor_map_tried = false;
+        }
+        if !self.overview_map_on && self.overview_extents.is_none() {
+            self.overview_map_tried = false;
+        }
+        self.map_zoom_cap_noted = false;
     }
 
     fn ensure_editor_map(&mut self) {
@@ -9492,7 +9519,7 @@ impl super::GroupGeneratorApp {
             return;
         }
         self.editor_map_tried = true;
-        if let Some(map) = crate::editormap::EditorMap::load_default() {
+        if let Some(map) = crate::editormap::EditorMap::load_default(self.map_photos_dir().as_deref()) {
             crate::editormap::install(map);
             self.editor_map_on = true;
         }
@@ -9506,13 +9533,14 @@ impl super::GroupGeneratorApp {
         }
         self.overview_map_tried = true;
         if self.overview_extents.is_none() {
-            self.overview_extents = crate::editormap::OverviewExtents::load();
+            self.overview_extents =
+                crate::editormap::OverviewExtents::load(self.map_photos_dir().as_deref());
         }
         if crate::editormap::with_overview(|_| ()).is_some() {
             self.overview_map_on = true;
             return;
         }
-        if let Some(map) = crate::editormap::EditorMap::load_overview() {
+        if let Some(map) = crate::editormap::EditorMap::load_overview(self.map_photos_dir().as_deref()) {
             crate::editormap::install_overview(map);
             self.overview_map_on = true;
         }
@@ -9817,9 +9845,13 @@ impl super::GroupGeneratorApp {
         }
     }
 
-    fn bump_map_zoom(&mut self, factor: f32, toward_uv: Option<Pos2>) {
+    pub(super) fn bump_map_zoom(&mut self, factor: f32, toward_uv: Option<Pos2>) {
         let old = self.map_zoom;
         let max_zoom = self.map_zoom_max();
+        if factor > 1.0 && old + 0.01 >= max_zoom && !self.editor_map_on && !self.map_zoom_cap_noted {
+            self.map_zoom_cap_noted = true;
+            self.status = Status::Info(MAP_ZOOM_CAP_NOTE.into());
+        }
         self.map_zoom = (self.map_zoom * factor).clamp(1.0, max_zoom);
         if let Some(uv) = toward_uv {
             if old > 1.0 || self.map_zoom > 1.0 {

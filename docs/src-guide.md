@@ -72,7 +72,12 @@ file when the page changed, `load_settings` reopens it, and a file that
 exists but could not be read is never written over by a page change
 (`settings_unreadable`). Reset all stays on the page. `version_section`
 shows `release::ReleaseCheck` (this copy vs the latest GitHub release),
-the release link and Check again. **Settings.**
+the release link and Check again. `map_photos_section` is Map photos
+(`map_photos_folder`, key `map_photos`): a folder row, a ✔ / ✖ line for each
+photo set from `editormap::PhotoCheck::find`, a note when the loaded set is
+from another folder (it stays until restart), and `MAP_PHOTO_STEPS` while a
+set is missing. A change calls `rearm_map_photos` (map.rs), which looks again
+for any set not loaded yet. **Settings.**
 
 ### How a mission ends (`ending.rs`, 2026-12-16)
 `objectives::apply_objectives` wires kills to one counter per goal, each with
@@ -1158,6 +1163,14 @@ whole set. `korea_editor_map.json` places it on the Korea square. The Map
 tab draws that picture at the opening scale, lod0 tiles after the view
 zooms until 8×, and the close-up tiles in `References/MapCapture` from 8×
 to 48×. `lod1` did not stitch and is not read. Pictures decode on a worker.
+The photos are not built into the exe (about 1.5 GB). `capture_dirs` lists
+where they are looked for: the Settings › Map photos folder (the MapCapture
+folder itself, or one holding `MapCapture` or `References\MapCapture`), then
+`References\MapCapture` in the working folder and next to the exe.
+`PhotoCheck::find` reports which sets are there without reading them;
+`EditorMap::dir` is where a loaded set came from. Without the close-up set
+`map_zoom_max` is 12× (48× with it), and zooming past it shows
+`MAP_ZOOM_CAP_NOTE` once.
 Ground placement does not read them. Open ground and woods are the packed
 mask. `classify_rgb` is the olive and beige test used when that mask is baked.
 **Map mode.**

@@ -1882,6 +1882,11 @@ struct GroupGeneratorApp {
     /// Editor-tile index has been looked for. Textures load as the view needs them.
     editor_map_tried: bool,
     editor_map_on: bool,
+    /// Settings › Map photos: where the editor map photographs are (empty =
+    /// `References\MapCapture` in the working folder or next to the exe).
+    map_photos_folder: String,
+    /// The zoom-limit note has been shown once on the Map page.
+    map_zoom_cap_noted: bool,
     editor_tex: HashMap<(i32, i32), TextureHandle>,
     editor_miss: std::collections::HashSet<(i32, i32)>,
     /// Close-up tiles decode on a worker. The UI only uploads a finished one.
@@ -2302,6 +2307,8 @@ impl Default for GroupGeneratorApp {
             overview_extents_rx: None,
             editor_map_tried: false,
             editor_map_on: false,
+            map_photos_folder: String::new(),
+            map_zoom_cap_noted: false,
             editor_tex: HashMap::new(),
             editor_miss: std::collections::HashSet::new(),
             editor_tx: None,

@@ -6923,6 +6923,67 @@ fn the_rail_shows_the_version_and_a_newer_release_opens_settings() {
 }
 
 #[test]
+fn settings_point_the_map_at_its_photos() {
+    // A close-up set only: a lod0 set would be shared by every test's map.
+    let root = std::env::temp_dir().join(format!("il2mu_ui_photos_{}", std::process::id()));
+    let capture = root.join("References").join("MapCapture");
+    std::fs::create_dir_all(capture.join("tiles")).unwrap();
+    std::fs::write(
+        capture.join("calibration.json"),
+        r#"{"mpp_z": 10.0, "mpp_x": 10.0, "viewport": [0, 0, 100, 100]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        capture.join("tiles").join("index.jsonl"),
+        r#"{"file": "r0000_c0000.png", "row": 0, "col": 0, "z_left": 1000.0, "x_top": 2000.0}"#,
+    )
+    .unwrap();
+
+    let mut h = Harness::new("mapphotos");
+    assert!(h.app.settings_text().contains("map_photos=\n"), "empty by default");
+    h.app.apply_settings_text(&format!("map_photos={}\n", root.display()));
+    assert_eq!(h.app.map_photos_folder, root.display().to_string());
+    assert!(
+        h.app
+            .settings_text()
+            .contains(&format!("map_photos={}\n", root.display())),
+        "kept in settings.ini"
+    );
+    h.nav("Settings");
+    h.settle();
+    assert!(h.has("MAP PHOTOS (HIGH DETAIL)"), "{:?}", h.labels());
+    assert!(
+        h.has(&format!(
+            "Close-up photos (zoom 8× to 48×): {}",
+            capture.display()
+        )),
+        "{:?}",
+        h.labels()
+    );
+    assert_eq!(h.app.map_zoom_max(), 48.0, "the Map page found the close-up set");
+    assert!(h.app.editor_map_on);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn zoom_stops_at_12x_without_the_photos_and_says_why() {
+    if crate::editormap::PhotoCheck::find(None).close_up.is_some() {
+        return; // References\\MapCapture is here (a dev checkout): no cap.
+    }
+    let mut h = Harness::new("zoomcap");
+    h.app.map_zoom = 12.0;
+    h.app.bump_map_zoom(1.25, None);
+    assert_eq!(h.app.map_zoom, 12.0);
+    assert!(
+        matches!(&h.app.status, Status::Info(text) if text == super::map::MAP_ZOOM_CAP_NOTE),
+        "the cap note is shown"
+    );
+    h.app.status = Status::Idle;
+    h.app.bump_map_zoom(1.25, None);
+    assert!(matches!(h.app.status, Status::Idle), "said once");
+}
+
+#[test]
 fn settings_keep_random_flight_names() {
     let mut h = Harness::new("randmarks");
     assert!(h.app.random_marks, "on by default");

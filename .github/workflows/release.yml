@@ -11,8 +11,10 @@
 # Run it by hand from the Actions tab (Run workflow) to do a build only: the
 # exe is uploaded as a workflow artifact and no release is touched.
 #
-# Every asset (maps, SVGs, Models.Group, Payloads.txt, terrain mask, manual)
-# is compiled into the exe, so the exe alone is the whole app.
+# Every asset (SVGs, Models.Group, Payloads.txt, terrain mask, manual, the
+# low-quality Korea map) is compiled into the exe. The editor map photos
+# (References/MapCapture, about 1.5 GB, not in the repo) are not: without them
+# the map stops at 12x. See USER_MANUAL.md, Settings > Map photos.
 
 name: Release build
 

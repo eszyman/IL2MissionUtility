@@ -12,6 +12,12 @@
 //! packed terrain mask. Woods are baked into that mask offline
 //! (`py -3 tools/mapcapture/bake_woods.py`), using the same olive and beige
 //! test as `classify_rgb`.
+//!
+//! The photographs are not built into the exe (about 1.5 GB). They are looked
+//! for under the folder chosen in Settings › Map photos, then
+//! `References/MapCapture` in the working folder and next to the exe
+//! (`capture_dirs`). Without them the Map tab uses the built-in JPEG and stops
+//! zooming at 12×.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -44,6 +50,8 @@ pub struct EditorMap {
     pub tile_h: u32,
     tiles: Vec<TileRef>,
     buckets: HashMap<(i32, i32), Vec<usize>>,
+    /// The folder the set was read from.
+    pub dir: PathBuf,
 }
 
 pub fn install(map: EditorMap) {
@@ -62,7 +70,17 @@ pub fn with_overview<R>(f: impl FnOnce(&EditorMap) -> R) -> Option<R> {
     OVERVIEW.get().map(f)
 }
 
-fn candidate_dirs(parts: &[&str]) -> Vec<PathBuf> {
+/// `MapCapture` folders to try, best first. `chosen` is the Settings › Map
+/// photos folder: the MapCapture folder itself, or a folder holding
+/// `MapCapture` or `References\MapCapture` (the repo, or the exe's folder).
+/// Then `References\MapCapture` in the working folder and next to the exe.
+pub fn capture_dirs(chosen: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(dir) = chosen.filter(|dir| !dir.as_os_str().is_empty()) {
+        out.push(dir.to_path_buf());
+        out.push(dir.join("MapCapture"));
+        out.push(dir.join("References").join("MapCapture"));
+    }
     let mut roots = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
         roots.push(cwd);
@@ -72,10 +90,39 @@ fn candidate_dirs(parts: &[&str]) -> Vec<PathBuf> {
             roots.push(dir.to_path_buf());
         }
     }
-    roots
-        .into_iter()
-        .map(|root| parts.iter().fold(root, |path, part| path.join(part)))
-        .collect()
+    out.extend(
+        roots
+            .into_iter()
+            .map(|root| root.join("References").join("MapCapture")),
+    );
+    out
+}
+
+/// A folder holds a tile set when it has `calibration.json` and `tiles\index.jsonl`.
+fn has_tile_set(dir: &Path) -> bool {
+    dir.join("calibration.json").is_file() && dir.join("tiles").join("index.jsonl").is_file()
+}
+
+/// Where the two photo sets would be read from, without reading them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PhotoCheck {
+    /// The close-up set (zoom past 8×, up to 48×).
+    pub close_up: Option<PathBuf>,
+    /// The zoomed-out `lod0` set.
+    pub overview: Option<PathBuf>,
+}
+
+impl PhotoCheck {
+    pub fn find(chosen: Option<&Path>) -> Self {
+        let dirs = capture_dirs(chosen);
+        Self {
+            close_up: dirs.iter().find(|dir| has_tile_set(dir)).cloned(),
+            overview: dirs
+                .iter()
+                .map(|dir| dir.join("lod0"))
+                .find(|dir| has_tile_set(dir)),
+        }
+    }
 }
 
 fn bucket_key(m: f64) -> i32 {
@@ -83,17 +130,18 @@ fn bucket_key(m: f64) -> i32 {
 }
 
 impl EditorMap {
-    pub fn load_default() -> Option<Self> {
-        candidate_dirs(&["References", "MapCapture"])
+    pub fn load_default(chosen: Option<&Path>) -> Option<Self> {
+        capture_dirs(chosen)
             .into_iter()
             .find_map(|dir| Self::load(&dir).ok())
     }
 
     /// Zoomed-out editor capture. Same `z_left` / `x_top` placement as the
     /// close-up tiles. The stitched mosaic in that folder is not opened.
-    pub fn load_overview() -> Option<Self> {
-        candidate_dirs(&["References", "MapCapture", "lod0"])
+    pub fn load_overview(chosen: Option<&Path>) -> Option<Self> {
+        capture_dirs(chosen)
             .into_iter()
+            .map(|dir| dir.join("lod0"))
             .find_map(|dir| Self::load(&dir).ok())
     }
 
@@ -150,6 +198,7 @@ impl EditorMap {
             tile_h,
             tiles,
             buckets: HashMap::new(),
+            dir: dir.to_path_buf(),
         };
         let mut buckets: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
         for (i, tile) in map.tiles.iter().enumerate() {
@@ -221,9 +270,10 @@ pub struct OverviewExtents {
 }
 
 impl OverviewExtents {
-    pub fn load() -> Option<Self> {
-        candidate_dirs(&["References", "MapCapture", "lod0"])
+    pub fn load(chosen: Option<&Path>) -> Option<Self> {
+        capture_dirs(chosen)
             .into_iter()
+            .map(|dir| dir.join("lod0"))
             .find_map(|dir| Self::from_dir(&dir).ok())
     }
 
@@ -343,6 +393,7 @@ mod tests {
                 path: PathBuf::new(),
             }],
             buckets: HashMap::new(),
+            dir: PathBuf::new(),
         };
         let (x0, x1, z0, z1) = map.tile_bounds(&map.tiles[0]);
         assert_eq!((x0, x1, z0, z1), (4_500.0, 5_000.0, 1_000.0, 2_000.0));
@@ -396,6 +447,47 @@ mod tests {
         assert!(south.abs() < 1.0, "south {south}");
         assert!(west < 100.0, "west {west}");
         assert!(east > 499_200.0, "east {east}");
+    }
+
+    #[test]
+    fn map_photos_are_found_from_the_chosen_folder_or_its_parents() {
+        let root = std::env::temp_dir().join(format!("il2mu_photos_{}", std::process::id()));
+        let capture = root.join("References").join("MapCapture");
+        let tile_set = |dir: &Path| {
+            std::fs::create_dir_all(dir.join("tiles")).unwrap();
+            std::fs::write(
+                dir.join("calibration.json"),
+                r#"{"mpp_z": 10.0, "mpp_x": 10.0, "viewport": [0, 0, 100, 100]}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("tiles").join("index.jsonl"),
+                r#"{"file": "r0000_c0000.png", "row": 0, "col": 0, "z_left": 1000.0, "x_top": 2000.0}"#,
+            )
+            .unwrap();
+        };
+        tile_set(&capture);
+        tile_set(&capture.join("lod0"));
+        for chosen in [root.clone(), root.join("References"), capture.clone()] {
+            let found = PhotoCheck::find(Some(&chosen));
+            assert_eq!(found.close_up.as_deref(), Some(capture.as_path()), "{chosen:?}");
+            assert_eq!(
+                found.overview,
+                Some(capture.join("lod0")),
+                "{chosen:?}"
+            );
+            let map = EditorMap::load_default(Some(&chosen)).expect("close-up set");
+            assert_eq!(map.dir, capture);
+            assert_eq!(map.tiles.len(), 1);
+        }
+        // A folder without the set falls through to the default places.
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_ne!(
+            PhotoCheck::find(Some(&empty)).close_up.as_deref(),
+            Some(empty.as_path())
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

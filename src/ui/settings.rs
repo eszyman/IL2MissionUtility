@@ -1,7 +1,8 @@
 //! # settings.rs — Settings page
 //!
 //! The four folders the utility reads and exports to, the harvester's
-//! options, whether the map draws and exports the Warden marks, and this
+//! options, whether the map draws and exports the Warden marks, where the
+//! editor map photos are (Map photos, `crate::editormap::PhotoCheck`), and this
 //! copy's version against the latest GitHub release (`crate::release`).
 //! Each folder's page lists the `.Group` files at the top of it
 //! (Template, Army Generator, Air Support Library) or loads them
@@ -73,6 +74,69 @@ pub(super) fn in_folder(dialog: dialog::FileDialog, folder: &str) -> dialog::Fil
 }
 
 impl super::GroupGeneratorApp {
+    /// Settings › Map photos: where the editor map photographs are, whether
+    /// each set is found, and how to get them.
+    fn map_photos_section(&mut self, ui: &mut egui::Ui) {
+        shell::section_title(ui, "Map photos (high detail)", None);
+        shell::hint(
+            ui,
+            "The detailed Korea map is made of photographs of the IL-2 mission editor map. They are about 1.5 GB, so they are not built into the utility or included in the GitHub download. Without them the map uses a built-in picture and stops zooming at 12×; with them it zooms to 48×.",
+            false,
+        );
+        ui.add_space(4.0);
+        let mut changed = false;
+        egui::Grid::new("settings_map_photos")
+            .num_columns(3)
+            .spacing([10.0, 8.0])
+            .show(ui, |ui| {
+                changed = folder_row(
+                    ui,
+                    (ui.available_width() - 290.0).clamp(300.0, 800.0),
+                    "Map photos",
+                    "Map",
+                    &mut self.map_photos_folder,
+                );
+            });
+        if changed {
+            self.rearm_map_photos();
+        }
+        let found = crate::editormap::PhotoCheck::find(self.map_photos_dir().as_deref());
+        let line = |ui: &mut egui::Ui, dir: &Option<PathBuf>, what: &str| {
+            ui.horizontal_wrapped(|ui| match dir {
+                Some(dir) => {
+                    ui.label(RichText::new("✔").color(c::ACCENT_700));
+                    ui.label(format!("{what}: {}", dir.display()));
+                }
+                None => {
+                    ui.label(RichText::new("✖").color(c::WARN_TEXT));
+                    ui.label(RichText::new(format!("{what}: not found")).strong());
+                }
+            });
+        };
+        line(ui, &found.close_up, "Close-up photos (zoom 8× to 48×)");
+        line(ui, &found.overview, "Zoomed-out photos (lod0)");
+        let loaded = crate::editormap::with_installed(|map| map.dir.clone());
+        if let (Some(now), Some(want)) = (&loaded, &found.close_up)
+            && now != want
+        {
+            shell::hint(
+                ui,
+                &format!(
+                    "The map is using the photos in {}. The new folder is used the next time the utility starts.",
+                    now.display()
+                ),
+                false,
+            );
+        }
+        if found.close_up.is_none() || found.overview.is_none() {
+            ui.add_space(4.0);
+            ui.label(RichText::new("To get the high-detail map").strong());
+            for step in MAP_PHOTO_STEPS {
+                ui.label(format!("• {step}"));
+            }
+        }
+    }
+
     /// `.Group` files at the top of `folder`, read at most every few seconds.
     pub(super) fn folder_groups(&self, folder: &str) -> Vec<PathBuf> {
         let dir = PathBuf::from(folder.trim());
@@ -90,7 +154,7 @@ impl super::GroupGeneratorApp {
     /// Everything Settings keeps, one `key=value` line each.
     pub(super) fn settings_text(&self) -> String {
         format!(
-            "templates={}\narmy={}\nlibrary={}\nairfields={}\nmissions={}\nradius={}\nkeep_ai={}\nwarden={}\nrandom_marks={}\n",
+            "templates={}\narmy={}\nlibrary={}\nairfields={}\nmissions={}\nradius={}\nkeep_ai={}\nwarden={}\nrandom_marks={}\nmap_photos={}\n",
             self.tpl_folder.trim(),
             self.army_folder.trim(),
             self.library_folder.trim(),
@@ -100,6 +164,7 @@ impl super::GroupGeneratorApp {
             self.harvest_cfg.keep_ai_planes,
             self.warden_marks,
             self.random_marks,
+            self.map_photos_folder.trim(),
         )
     }
 
@@ -211,6 +276,10 @@ impl super::GroupGeneratorApp {
                 "keep_ai" => self.harvest_cfg.keep_ai_planes = value == "true",
                 "warden" => self.warden_marks = value != "false",
                 "random_marks" => self.random_marks = value != "false",
+                "map_photos" if value != self.map_photos_folder.trim() => {
+                    self.map_photos_folder = value;
+                    self.rearm_map_photos();
+                }
                 _ => {}
             }
         }
@@ -357,6 +426,9 @@ impl super::GroupGeneratorApp {
         );
         ui.add_space(12.0);
         ui.separator();
+        self.map_photos_section(ui);
+        ui.add_space(12.0);
+        ui.separator();
         self.version_section(ui);
         ui.add_space(12.0);
         ui.label(
@@ -437,6 +509,15 @@ impl super::GroupGeneratorApp {
         );
     }
 }
+
+/// How to get the editor map photos, shown in Settings › Map photos while a
+/// set is missing. USER_MANUAL.md › Settings › Map photos says the same.
+const MAP_PHOTO_STEPS: [&str; 4] = [
+    "Get the MapCapture folder: it is References\\MapCapture in the IL2MissionUtility source folder (made with tools\\mapcapture), or a copy shared by whoever gave you the utility.",
+    "Only these parts are used (about 1.5 GB): calibration.json and the tiles folder, and in lod0 the same two plus korea_editor_map.json and korea_editor_map_extents.png. The big .tif and .png mosaics, lod1 and the old captures can be left out.",
+    "Click Browse… above and pick that MapCapture folder (or the folder that holds it), or put it next to IL2MissionUtility.exe as References\\MapCapture and leave Map photos empty.",
+    "The Map page picks the photos up at once; the two lines above turn to ✔ when each set is found.",
+];
 
 /// One folder row: label, path, Browse…. Returns true when Browse picked a
 /// folder or the typed path was committed (focus left the field).
